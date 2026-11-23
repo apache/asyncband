@@ -16,7 +16,6 @@
 // under the License.
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::future::poll_fn;
 use std::mem;
 use std::task::Context;
@@ -102,7 +101,7 @@ impl<T> State<T> {
 }
 
 /// A grant assigns capacity to a detached waiter node until its future claims or releases it.
-enum SendWaiter {
+pub enum SendWaiter {
     Waiting(Waker),
     Granted,
 }
@@ -110,7 +109,7 @@ enum SendWaiter {
 impl WaitList<SendWaiter> {
     /// Registers an operation waiting for capacity or refreshes its waker without losing its place.
     #[must_use = "drop the replaced waker after releasing the queue lock"]
-    fn register_waiter(&mut self, id: &mut Option<WaiterId>, current: &Waker) -> Option<Waker> {
+    pub fn register_waiter(&mut self, id: &mut Option<WaiterId>, current: &Waker) -> Option<Waker> {
         if let Some(queued) = *id {
             let SendWaiter::Waiting(waker) = self.waiter_mut(queued) else {
                 unreachable!("a granted waiter must be claimed before registration");
@@ -121,7 +120,7 @@ impl WaitList<SendWaiter> {
         None
     }
 
-    fn grant_one(&mut self) -> Option<Waker> {
+    pub fn grant_one(&mut self) -> Option<Waker> {
         let (_, waiter) = self.unlink_first_waiter()?;
         let SendWaiter::Waiting(waker) = mem::replace(waiter, SendWaiter::Granted) else {
             unreachable!("only waiting operations remain linked");
@@ -129,7 +128,7 @@ impl WaitList<SendWaiter> {
         Some(waker)
     }
 
-    fn take_waiting_waker(&mut self) -> Option<Waker> {
+    pub fn take_waiting_waker(&mut self) -> Option<Waker> {
         let (id, _) = self.unlink_first_waiter()?;
         let SendWaiter::Waiting(waker) = self.remove_unlinked_waiter(id) else {
             unreachable!("only waiting operations remain linked");
@@ -240,22 +239,42 @@ impl<T> Shared<T> {
             Err(TrySendError::Full(value)) => value,
         };
         match self.reserve().await {
-            Ok(permit) => permit.send(value),
+            Ok(()) => self.send_reserved(value),
             Err(_) => Err(SendError::new(value)),
         }
     }
 
-    pub fn try_reserve(&self) -> Result<Permit<'_, T>, TrySendError<()>> {
-        self.state.lock().acquire()?;
-        Ok(Permit { shared: self })
+    pub fn try_reserve(&self) -> Result<(), TrySendError<()>> {
+        self.state.lock().acquire()
     }
 
-    pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>> {
+    pub async fn reserve(&self) -> Result<(), SendError<()>> {
         let mut reserve = Reserve {
             shared: self,
             waiter: None,
         };
         poll_fn(|cx| reserve.poll(cx)).await
+    }
+
+    pub fn send_reserved(&self, value: T) -> Result<(), SendError<T>> {
+        let waker = {
+            let mut state = self.state.lock();
+            if state.receivers == 0 {
+                return Err(SendError::new(value));
+            }
+            state.push(value)
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    pub fn release_reserved(&self) {
+        let waker = self.state.lock().release();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
@@ -280,63 +299,13 @@ impl<T> Shared<T> {
     }
 }
 
-/// Capacity reserved for one value on a bounded MPMC queue.
-///
-/// A permit does not keep any receiver alive or claim message order. Dropping it without sending
-/// passes its capacity to the next waiting sender or makes it available again.
-#[must_use = "dropping the permit releases its reserved capacity"]
-pub struct Permit<'a, T> {
-    shared: &'a Shared<T>,
-}
-
-impl<T> fmt::Debug for Permit<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Permit").finish_non_exhaustive()
-    }
-}
-
-impl<T> Permit<'_, T> {
-    /// Publishes a value using this reserved capacity without waiting for space.
-    ///
-    /// This consumes the permit, including when sending fails.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] containing the unsent value if all receivers have been dropped.
-    pub fn send(self, value: T) -> Result<(), SendError<T>> {
-        let waker = {
-            let mut state = self.shared.state.lock();
-            if state.receivers == 0 {
-                return Err(SendError::new(value));
-            }
-            let waker = state.push(value);
-            // The queued value now owns this capacity.
-            mem::forget(self);
-            waker
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        Ok(())
-    }
-}
-
-impl<T> Drop for Permit<'_, T> {
-    fn drop(&mut self) {
-        let waker = self.shared.state.lock().release();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
 struct Reserve<'a, T> {
     shared: &'a Shared<T>,
     waiter: Option<WaiterId>,
 }
 
-impl<'a, T> Reserve<'a, T> {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, T>, SendError<()>>> {
+impl<T> Reserve<'_, T> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SendError<()>>> {
         let mut state = self.shared.state.lock();
         // The last receiver may have dropped while this reservation was waiting or granted.
         if state.receivers == 0 {
@@ -350,19 +319,14 @@ impl<'a, T> Reserve<'a, T> {
                 self.waiter = None;
                 drop(state);
                 drop(retired);
-                return Poll::Ready(Ok(Permit {
-                    shared: self.shared,
-                }));
+                return Poll::Ready(Ok(()));
             }
         } else if state.has_capacity() {
             // This reservation has not queued yet and can claim unassigned capacity immediately.
             if let Some(available) = &mut state.available {
                 *available -= 1;
             }
-            drop(state);
-            return Poll::Ready(Ok(Permit {
-                shared: self.shared,
-            }));
+            return Poll::Ready(Ok(()));
         }
         // Otherwise, wait for a slot or refresh the waker of the queued reservation.
         let retired = state
