@@ -33,6 +33,7 @@ use std::task::Poll;
 use std::task::Waker;
 
 use crate::internal::cache_padded::CachePadded;
+use crate::internal::grant_waiter::GrantWaiter;
 use crate::internal::mutex::Mutex;
 use crate::internal::retry_waiter::RetryWaiter;
 use crate::internal::ring::RingSlots;
@@ -42,7 +43,6 @@ use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
 use crate::mpmc::TryRecvError;
 use crate::mpmc::TrySendError;
-use crate::mpmc::queue::SendWaiter;
 
 /// Each side owns the waiters it can satisfy. A producer publishes and selects a receiver
 /// under one lock. A consumer moves a value out and grants capacity under the other.
@@ -76,7 +76,7 @@ struct Consumer {
     head: usize,
     cached_tail: usize,
     limit: usize,
-    send_waiters: WaitList<SendWaiter>,
+    send_waiters: WaitList<GrantWaiter>,
 }
 
 // SAFETY: Each lock serializes its own side's slot accesses. Publication orders reads after
@@ -346,7 +346,7 @@ impl<T> Reserve<'_, T> {
                 self.waiter = None;
                 return Poll::Ready(Err(SendError::new(())));
             }
-            if matches!(consumer.send_waiters.waiter_mut(id), SendWaiter::Granted) {
+            if matches!(consumer.send_waiters.waiter_mut(id), GrantWaiter::Granted) {
                 consumer.send_waiters.remove_unlinked_waiter(id);
                 self.waiter = None;
                 return Poll::Ready(Ok(()));
@@ -388,7 +388,7 @@ impl<T> Drop for Reserve<'_, T> {
                 return;
             }
             let retired = consumer.send_waiters.remove(id);
-            let wake = if matches!(retired, SendWaiter::Granted) {
+            let wake = if matches!(retired, GrantWaiter::Granted) {
                 self.shared.release(&mut consumer)
             } else {
                 None
