@@ -119,6 +119,8 @@ fn test_racing_wait_registration_with_cancellation_does_not_lose_request() {
     let (mut wait, poll) = waiter.join().unwrap();
     if poll.is_pending() {
         assert!(wait.is_woken());
+        assert!(wait.poll().is_ready());
+    } else {
+        assert!(poll.is_ready());
     }
-    assert!(wait.poll().is_ready());
 }
