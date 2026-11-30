@@ -25,7 +25,7 @@ All significant changes to this project will be documented in this file.
 
 ### New features
 
-* Add an opt-in `cancellation` feature with explicit cancellation sources and cloneable tokens for sticky, cooperative stop requests.
+* Add an opt-in `cancellation` feature with explicit cancellation sources and cloneable tokens for sticky, cooperative stop requests; convert `ShutdownWatch` into a token when both features are enabled to share the same request with cancellation-aware libraries.
 
 ### Performance improvements
 

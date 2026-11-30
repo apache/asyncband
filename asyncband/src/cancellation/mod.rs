@@ -115,6 +115,11 @@ pub struct CancellationToken {
 }
 
 impl CancellationToken {
+    #[cfg(feature = "shutdown")]
+    pub(crate) fn from_latch(latch: Arc<Latch>) -> Self {
+        Self { latch }
+    }
+
     /// Returns whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.latch.try_wait().is_ok()

@@ -20,6 +20,7 @@ use std::sync::Barrier;
 use std::thread;
 
 use asyncband::cancellation::CancellationSource;
+use asyncband::cancellation::CancellationToken;
 use tests_integration::TestTask;
 
 #[test]
@@ -91,12 +92,26 @@ fn test_owned_wait_outlives_token() {
 fn test_dropping_uncancelled_source_does_not_cancel_or_wake_tokens() {
     let source = CancellationSource::new();
     let token = source.token();
+    let mut wait = TestTask::new(token.cancelled());
+    assert!(wait.poll().is_pending());
+
     drop(source);
 
     assert!(!token.is_cancelled());
-    let mut wait = TestTask::new(token.cancelled());
-    assert!(wait.poll().is_pending());
     assert!(!wait.is_woken());
+}
+
+#[test]
+fn test_cancellation_token_from_shutdown_watch_observes_same_request() {
+    let (shutdown, guard) = asyncband::shutdown::new();
+    let token: CancellationToken = guard.watch().into();
+    let mut wait = TestTask::new(token.cancelled());
+
+    assert!(wait.poll().is_pending());
+    shutdown.request_shutdown();
+
+    assert!(wait.is_woken());
+    assert!(wait.poll().is_ready());
 }
 
 #[test]
