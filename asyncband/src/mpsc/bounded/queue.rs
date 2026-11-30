@@ -596,6 +596,11 @@ impl<T> Shared<T> {
         control.recv_waker.take()
     }
 
+    #[cold]
+    pub fn cancel_recv_wait(&self) {
+        drop(self.take_recv_waker());
+    }
+
     pub fn drop_receiver(&self, head: u64) {
         let (final_tail, recv_waker, mut waiters) = {
             let mut control = self.endpoint.0.control.lock();
@@ -1397,6 +1402,37 @@ mod tests {
 
         tx.try_send(100).unwrap();
         assert_eq!(rx.try_recv(), Ok(100));
+    }
+
+    #[test]
+    fn cancelled_inflight_slot_recv_does_not_wake_cancelled_waker() {
+        let shared = Shared::<u64>::new(NonZeroUsize::new(4).unwrap());
+        let _tx = BoundedSender::new(shared.clone());
+        let mut rx = BoundedReceiver::new(shared.clone());
+
+        shared.try_acquire_capacity().unwrap();
+        let raw = shared.tail.0.claim();
+        assert_eq!(raw & TICKET_MASK, 0);
+
+        let wake = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        {
+            let mut fut = pin!(rx.recv());
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        }
+
+        let base = shared.ring.slot_base(0);
+        let prev_slot = unsafe {
+            SlotRing::<u64>::slot_value_at(base).write(42);
+            SlotRing::<u64>::slot_state_at(base).swap(SLOT_READY, Ordering::AcqRel)
+        };
+        assert_eq!(prev_slot, SLOT_RX_WAITING);
+        shared.wake_receiver_for_slot(0);
+
+        assert_eq!(wake.0.load(Ordering::SeqCst), 0);
+        assert_eq!(rx.try_recv(), Ok(42));
     }
 
     #[test]
