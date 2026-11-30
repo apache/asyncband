@@ -49,10 +49,12 @@ impl<T: ?Sized> RwLock<T> {
 
     /// Returns an owned read guard immediately, or `None` when no reader slot is available.
     ///
-    /// This consumes the passed `Arc` even when acquisition fails.
-    pub fn try_read_owned(self: Arc<Self>) -> Option<OwnedRwLockReadGuard<T>> {
+    /// Only a successful acquisition clones the `Arc`; a `None` result leaves its reference count
+    /// unchanged.
+    pub fn try_read_owned(self: &Arc<Self>) -> Option<OwnedRwLockReadGuard<T>> {
+        let access = ReadAccess::try_acquire(&**self)?;
         Some(OwnedRwLockReadGuard {
-            access: ReadAccess::try_acquire(self)?,
+            access: access.into_owned(Arc::clone(self)),
         })
     }
 }
