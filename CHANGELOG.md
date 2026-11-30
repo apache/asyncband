@@ -52,6 +52,7 @@ All significant changes to this project will be documented in this file.
 * Preserve cached `OnceMap` entries when a cancelled waiter cleans up concurrently with publication on weakly ordered architectures.
 * Prevent deadlocks when formatting `pool::bounded::Pool` and `pool::unbounded::Pool` with `Debug`. Pooled objects no longer need to implement `Debug`. Use `Pool::status` for object counts.
 * Prevent deadlocks when a predicate passed to `pool::bounded::Pool::retain` or `pool::unbounded::Pool::retain` reenters the pool on drop, including during panic unwinding.
+* Unregister the receiver waker immediately when a pending `mpsc::BoundedReceiver::recv` or `mpsc::UnboundedReceiver::recv` future is dropped, and make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
 
 ## v0.8.1 (2026-11-30)
 
