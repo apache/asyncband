@@ -28,6 +28,10 @@ All significant changes to this project will be documented in this file.
 * Shrink `mpsc::BoundedSender::{send, reserve}` and `mpsc::BoundedReceiver::recv` futures, make them `Unpin`, and speed up `mpsc::bounded` across single- and multi-producer sends, receives, reservation roundtrips, and backpressure handoffs and cancellations; capacity-1 task handoffs are roughly unchanged, and each channel uses more baseline and per-slot memory.
 * Shrink `broadcast::mpmc::UnboundedReceiver::{recv, recv_cloned}` futures, make them `Unpin`, and speed up `broadcast::mpmc::unbounded` publishing, shared and cloned receiving, zero-receiver discards, empty probes, and waiting receiver deliveries and cancellations across single- and multi-subscriber workloads; active channels retain more memory per channel even at low backlog, and dropping a lagging receiver while other subscriptions remain active scales with its unread messages.
 
+### Bug fixes
+
+* Saturate `pool::ObjectStatus::recycle_count` at `usize::MAX` instead of overflowing during checkout.
+
 ## v0.8.1 (2026-11-30)
 
 ### New features

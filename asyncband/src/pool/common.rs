@@ -52,13 +52,13 @@ impl ObjectStatus {
         self.last_returned.unwrap_or(self.created)
     }
 
-    /// Returns the number of successful checkouts from the idle queue.
+    /// Returns the number of successful checkouts from the idle queue, saturating at `usize::MAX`.
     pub fn recycle_count(&self) -> usize {
         self.recycle_count
     }
 
     pub(crate) fn mark_recycled(&mut self) {
-        self.recycle_count += 1;
+        self.recycle_count = self.recycle_count.saturating_add(1);
     }
 
     pub(crate) fn mark_returned(&mut self) {
@@ -162,4 +162,19 @@ pub enum RecycleCancelledStrategy {
     /// This assumes that interrupting the check does not invalidate the object. The object is put
     /// back into the pool.
     ReturnToPool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_count_saturates_at_usize_max() {
+        let mut status = ObjectStatus {
+            recycle_count: usize::MAX,
+            ..ObjectStatus::default()
+        };
+        status.mark_recycled();
+        assert_eq!(status.recycle_count(), usize::MAX);
+    }
 }
