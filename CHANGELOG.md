@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+* `watch::Sender<T>` and `watch::Receiver<T>` are now `Send` and `Sync` only when `T: Send + Sync`, matching the other shared-read primitives. Cross-thread payloads that are not `Sync`, such as `Cell`, no longer allow their endpoints to cross threads; migrate them to `Sync` alternatives such as `Arc<Mutex<_>>` or atomics.
+
 ### Performance improvements
 
 * Shrink `mpsc::BoundedSender::{send, reserve}` and `mpsc::BoundedReceiver::recv` futures, make them `Unpin`, and speed up `mpsc::bounded` across single- and multi-producer sends, receives, reservation roundtrips, and backpressure handoffs and cancellations; capacity-1 task handoffs are roughly unchanged, and each channel uses more baseline and per-slot memory.
