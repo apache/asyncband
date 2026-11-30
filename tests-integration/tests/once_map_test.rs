@@ -16,12 +16,17 @@
 // under the License.
 
 use std::borrow::Borrow;
+use std::future::poll_fn;
 use std::hash::BuildHasherDefault;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
+use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
+use std::thread;
 
 use asyncband::once::OnceMap;
 use tests_integration::poll_once;
@@ -320,6 +325,45 @@ async fn entries_with_a_long_common_hash_prefix_remain_accessible() {
         assert_eq!(map.compute(key, async move || key).await, key);
     }
     for key in 0..32 {
+        assert_eq!(map.get(&key), Some(key));
+    }
+}
+
+#[test]
+fn cancelled_waiter_racing_with_completion_keeps_cached_entry() {
+    let rounds = if cfg!(miri) { 16 } else { 256 };
+    let map = OnceMap::new();
+
+    for key in 0..rounds {
+        let ready = AtomicBool::new(false);
+        let mut leader = Box::pin(map.compute(key, async || {
+            poll_fn(|_| {
+                if ready.load(Ordering::Acquire) {
+                    Poll::Ready(key)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }));
+        assert!(poll_once(leader.as_mut()).is_pending());
+
+        let mut follower = Box::pin(map.compute(key, async || unreachable!()));
+        assert!(poll_once(follower.as_mut()).is_pending());
+
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let cancel = scope.spawn(|| {
+                start.wait();
+                drop(follower);
+            });
+            start.wait();
+            ready.store(true, Ordering::Release);
+            assert_eq!(poll_once(leader.as_mut()), Poll::Ready(key));
+            drop(leader);
+            cancel.join().unwrap();
+        });
+
         assert_eq!(map.get(&key), Some(key));
     }
 }

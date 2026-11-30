@@ -31,6 +31,7 @@ All significant changes to this project will be documented in this file.
 ### Bug fixes
 
 * Saturate `pool::ObjectStatus::recycle_count` at `usize::MAX` instead of overflowing during checkout.
+* Preserve cached `OnceMap` entries when a cancelled waiter cleans up concurrently with publication on weakly ordered architectures.
 
 ## v0.8.1 (2026-11-30)
 

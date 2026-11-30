@@ -22,6 +22,8 @@ use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::MutexGuard;
+use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 
 use hashbrown::HashTable;
 
@@ -217,17 +219,23 @@ where
         };
 
         // With table ownership confirmed and new callers excluded, two owners means the table and
-        // this guard are the only remaining references.
-        if Arc::strong_count(&entry) == 2 && !entry.cell.initialized() {
-            let (stored, _) = occupied.remove();
-            drop(entries);
-            drop(entry);
-            drop(stored);
-        } else {
-            // A concurrent cleanup must observe this reference being released while no new caller
-            // can clone the table's reference.
-            drop(entry);
+        // this guard are the only remaining references. `Arc::strong_count` uses `Relaxed`, while
+        // callers that observe publication drop their `EntryGuard` outside this mutex (releasing
+        // their `Arc` with `Release`), so fence `Acquire` before re-checking `initialized()`.
+        if Arc::strong_count(&entry) == 2 {
+            fence(Ordering::Acquire);
+            if !entry.cell.initialized() {
+                let (stored, _) = occupied.remove();
+                drop(entries);
+                drop(entry);
+                drop(stored);
+                return;
+            }
         }
+
+        // A concurrent cleanup must observe this reference being released while no new caller
+        // can clone the table's reference.
+        drop(entry);
     }
 }
 
