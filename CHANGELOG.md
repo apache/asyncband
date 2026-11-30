@@ -32,6 +32,7 @@ All significant changes to this project will be documented in this file.
 
 * Saturate `pool::ObjectStatus::recycle_count` at `usize::MAX` instead of overflowing during checkout.
 * Prevent deadlocks when a custom output writer queries the same `Phaser` during `Debug` formatting.
+* Unregister the receiver waker immediately when a pending `mpsc::BoundedReceiver::recv` or `mpsc::UnboundedReceiver::recv` future is dropped, and make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
 
 ## v0.8.1 (2026-11-30)
 

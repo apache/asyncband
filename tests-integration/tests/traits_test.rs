@@ -371,6 +371,9 @@ fn public_types_are_unpin() {
     assert_unpin_value(bounded_tx.reserve());
     assert_unpin_value(bounded_rx.recv());
 
+    let (_unbounded_tx, mut unbounded_rx) = mpsc::unbounded::<PhantomPinned>();
+    assert_unpin_value(unbounded_rx.recv());
+
     let (broadcast_tx, mut broadcast_rx) = broadcast::mpmc::unbounded::<PinnedClone>();
     let mut broadcast_rx2 = broadcast_tx.subscribe();
     assert_unpin_value(broadcast_rx.recv());
