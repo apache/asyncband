@@ -87,9 +87,6 @@ impl<T> OnceCell<T> {
     }
 
     /// Returns whether the cell contains a value.
-    // `OnceMap` and `singleflight` inspect this state, while a standalone `OnceCell` build does
-    // not need the internal helper.
-    #[allow(dead_code)]
     pub(crate) fn initialized(&self) -> bool {
         self.value.is_published()
     }
@@ -354,11 +351,16 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn try_insert(&self, value: T) -> Result<&T, (&T, T)> {
-        let mut value = Some(value);
-        let res = self.get_or_init(async || value.take().unwrap()).await;
-        match value {
-            None => Ok(res),
-            Some(value) => Err((res, value)),
+        if let Some(existing) = self.get() {
+            return Err((existing, value));
+        }
+
+        match self.state.acquire_init().await {
+            Some(guard) => Ok(self.set_value(value, guard)),
+            None => Err((
+                self.get().expect("completed OnceCell must contain a value"),
+                value,
+            )),
         }
     }
 
@@ -399,9 +401,19 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn set(&self, value: T) -> Result<(), T> {
-        match self.try_insert(value).await {
-            Ok(_) => Ok(()),
-            Err((_, value)) => Err(value),
+        if self.initialized() {
+            return Err(value);
+        }
+
+        match self.state.acquire_init().await {
+            Some(guard) => {
+                self.set_value(value, guard);
+                Ok(())
+            }
+            None => {
+                debug_assert!(self.initialized());
+                Err(value)
+            }
         }
     }
 
