@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::future::Future;
 use std::mem;
@@ -217,7 +218,11 @@ impl AutoResetEvent {
     /// # }
     /// ```
     pub async fn wait_owned(self: Arc<Self>) {
-        self.wait().await;
+        Wait {
+            event: self,
+            waiter: None,
+        }
+        .await
     }
 
     fn poll_wait(&self, waiter_id: &mut Option<WaiterId>, cx: &mut Context<'_>) -> Poll<()> {
@@ -298,24 +303,24 @@ impl State {
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-struct Wait<'a> {
-    event: &'a AutoResetEvent,
+struct Wait<E: Borrow<AutoResetEvent>> {
+    event: E,
     waiter: Option<WaiterId>,
 }
 
-impl Future for Wait<'_> {
+impl<E: Borrow<AutoResetEvent> + Unpin> Future for Wait<E> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.event.poll_wait(&mut this.waiter, cx)
+        this.event.borrow().poll_wait(&mut this.waiter, cx)
     }
 }
 
-impl Drop for Wait<'_> {
+impl<E: Borrow<AutoResetEvent>> Drop for Wait<E> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter.take() {
-            self.event.unregister_waiter(id);
+            self.event.borrow().unregister_waiter(id);
         }
     }
 }
