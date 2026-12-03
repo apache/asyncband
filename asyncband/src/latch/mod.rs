@@ -60,6 +60,9 @@ use crate::internal::mutex::Mutex;
 use crate::internal::wakerset::WakerSet;
 use crate::internal::wakerset::WakerToken;
 
+#[cfg(test)]
+mod tests;
+
 /// A one-shot countdown that can wake any number of waiting tasks.
 ///
 /// See the [module level documentation](self) for more.

@@ -15,9 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
 use asyncband::barrier::Barrier;
 use tests_integration::TestTask;
+use tests_integration::WakeCounter;
+use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
+use tests_integration::poll_once;
+use tests_integration::poll_with;
+use tests_integration::waker_on_drop;
+use tests_integration::waker_on_wake;
 
 #[test]
 fn barrier_can_be_constructed_in_const_context() {
@@ -52,6 +63,7 @@ fn one_leader_completes_each_two_participant_generation() {
 
     let mut f2 = TestTask::new(b.wait());
     let f2_leader = expect_ready(f2.poll()).is_leader();
+    assert!(f1.is_woken());
     let f1_leader = expect_ready(f1.poll()).is_leader();
 
     assert!(f1_leader || f2_leader);
@@ -102,6 +114,7 @@ fn repeated_generations_elect_exactly_one_leader() {
         }
 
         for f in &mut wait {
+            assert!(!f.is_woken());
             assert!(f.poll().is_pending());
         }
 
@@ -109,6 +122,7 @@ fn repeated_generations_elect_exactly_one_leader() {
         let mut f = TestTask::new(b.wait());
         let mut found_leader = expect_ready(f.poll()).is_leader();
         for mut f in wait {
+            assert!(f.is_woken());
             let leader = expect_ready(f.poll());
             if leader.is_leader() {
                 assert!(!found_leader);
@@ -117,4 +131,70 @@ fn repeated_generations_elect_exactly_one_leader() {
         }
         assert!(found_leader);
     }
+}
+
+#[test]
+fn polling_with_a_new_waker_replaces_the_registration() {
+    let barrier = Barrier::new(2);
+    let (first_waker, first_wakes) = WakeCounter::new();
+    let (second_waker, second_wakes) = WakeCounter::new();
+    let baseline = Arc::strong_count(&first_wakes);
+    let mut follower = pin!(barrier.wait());
+
+    assert!(poll_with(follower.as_mut(), &first_waker).is_pending());
+    assert_eq!(Arc::strong_count(&first_wakes), baseline + 1);
+
+    assert!(poll_with(follower.as_mut(), &second_waker).is_pending());
+    assert_eq!(Arc::strong_count(&first_wakes), baseline);
+
+    assert!(expect_ready(poll_once(pin!(barrier.wait()))).is_leader());
+    assert_eq!(first_wakes.count(), 0);
+    assert_eq!(second_wakes.count(), 1);
+    assert!(!expect_ready(poll_with(follower.as_mut(), &second_waker)).is_leader());
+}
+
+#[test]
+fn wake_and_waker_destruction_happen_outside_the_barrier_lock() {
+    assert_completes_without_deadlock(|| {
+        let barrier = Arc::new(Barrier::new(2));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_waker = waker_on_wake({
+            let barrier = barrier.clone();
+            let wakes = wakes.clone();
+            move || {
+                // Completes the current generation before waking followers, so this enters the
+                // next generation without deadlocking on the barrier lock.
+                assert!(poll_once(pin!(barrier.wait())).is_pending());
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut follower = pin!(barrier.wait());
+        assert!(poll_with(follower.as_mut(), &wake_waker).is_pending());
+
+        assert!(expect_ready(poll_once(pin!(barrier.wait()))).is_leader());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(!expect_ready(poll_once(follower.as_mut())).is_leader());
+        assert!(expect_ready(poll_once(pin!(barrier.wait()))).is_leader());
+
+        let barrier = Arc::new(Barrier::new(4));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut cancelled = Box::pin(barrier.wait());
+        for expected_drops in 0..2 {
+            let waker = waker_on_drop({
+                let barrier = barrier.clone();
+                let drops = drops.clone();
+                move || {
+                    assert!(poll_once(pin!(barrier.wait())).is_pending());
+                    drops.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(poll_with(cancelled.as_mut(), &waker).is_pending());
+            drop(waker);
+            assert_eq!(drops.load(Ordering::Relaxed), expected_drops);
+        }
+
+        drop(cancelled);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(expect_ready(poll_once(pin!(barrier.wait()))).is_leader());
+    });
 }
