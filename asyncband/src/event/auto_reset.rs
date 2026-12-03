@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::borrow::Borrow;
 use std::fmt;
 use std::future::Future;
 use std::mem;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -303,24 +303,24 @@ impl State {
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-struct Wait<E: Borrow<AutoResetEvent>> {
+struct Wait<E: Deref<Target = AutoResetEvent>> {
     event: E,
     waiter: Option<WaiterId>,
 }
 
-impl<E: Borrow<AutoResetEvent> + Unpin> Future for Wait<E> {
+impl<E: Deref<Target = AutoResetEvent> + Unpin> Future for Wait<E> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.event.borrow().poll_wait(&mut this.waiter, cx)
+        this.event.poll_wait(&mut this.waiter, cx)
     }
 }
 
-impl<E: Borrow<AutoResetEvent>> Drop for Wait<E> {
+impl<E: Deref<Target = AutoResetEvent>> Drop for Wait<E> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter.take() {
-            self.event.borrow().unregister_waiter(id);
+            self.event.unregister_waiter(id);
         }
     }
 }

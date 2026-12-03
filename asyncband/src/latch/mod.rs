@@ -48,8 +48,8 @@
 //! # }
 //! ```
 
-use std::borrow::Borrow;
 use std::mem;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
@@ -282,24 +282,24 @@ impl Latch {
     }
 }
 
-struct LatchWait<L: Borrow<Latch>> {
+struct LatchWait<L: Deref<Target = Latch>> {
     latch: L,
     token: Option<WakerToken>,
 }
 
-impl<L: Borrow<Latch> + Unpin> Future for LatchWait<L> {
+impl<L: Deref<Target = Latch> + Unpin> Future for LatchWait<L> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        this.latch.borrow().poll_wait(&mut this.token, cx)
+        this.latch.poll_wait(&mut this.token, cx)
     }
 }
 
-impl<L: Borrow<Latch>> Drop for LatchWait<L> {
+impl<L: Deref<Target = Latch>> Drop for LatchWait<L> {
     fn drop(&mut self) {
         if self.token.is_some() {
-            self.latch.borrow().unregister_waiter(&mut self.token);
+            self.latch.unregister_waiter(&mut self.token);
         }
     }
 }
