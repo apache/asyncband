@@ -25,7 +25,11 @@ All significant changes to this project will be documented in this file.
 
 ### New features
 
-* Add `disconnected` to `mpsc`, `mpmc`, and `spmc` senders to wait asynchronously until all receivers have been dropped; each channel retains a small inline disconnect-wait slot without extra heap allocation until `disconnected` is polled.
+* Add `disconnected` to `mpsc`, `mpmc`, and `spmc` senders, `oneshot::Sender`, and `completion::Completer` to wait asynchronously until all receiving endpoints or observers have been dropped; each primitive retains a small inline disconnect-wait slot without extra heap allocation until `disconnected` is polled, and `completion` tracks live observers separately while retaining its shared state until `Completer` completes or drops.
+
+### Improvements
+
+* Relax `oneshot::Sender<T>` to implement `Sync` unconditionally rather than requiring `T: Sync`, allowing shared references to senders with non-`Sync` payloads across tasks.
 
 ### Performance improvements
 

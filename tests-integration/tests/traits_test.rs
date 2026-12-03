@@ -22,6 +22,7 @@ use std::future::Ready;
 use std::marker::PhantomPinned;
 use std::panic::RefUnwindSafe;
 use std::panic::UnwindSafe;
+use std::rc::Rc;
 
 use asyncband::barrier::Barrier;
 use asyncband::broadcast;
@@ -125,6 +126,7 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<broadcast::mpmc::TrySendError<i64>>();
     assert_send_and_sync::<oneshot::SendError<i64>>();
     assert_send_and_sync::<oneshot::Sender<i64>>();
+    assert_send_and_sync::<oneshot::Sender<Cell<u8>>>();
     assert_send_and_sync::<Closed>();
     assert_send_and_sync::<Phaser>();
     assert_send_and_sync::<PhaserParticipant>();
@@ -180,7 +182,11 @@ fn public_types_are_send_and_sync() {
 #[test]
 fn movable_public_types_are_send() {
     fn assert_send<T: Send>() {}
+    fn assert_sync<T: Sync>() {}
     fn assert_send_value<T: Send>(_: T) {}
+
+    assert_sync::<oneshot::Sender<std::sync::MutexGuard<'static, ()>>>();
+    assert_sync::<oneshot::Sender<Rc<u8>>>();
 
     assert_send::<UpgradableRwLock<Cell<u8>>>();
     assert_send::<RwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
@@ -205,6 +211,13 @@ fn movable_public_types_are_send() {
 
     let (_completer, completion) = completion::new::<i64>();
     assert_send_value(completion.wait());
+    let (completer, _completion) = completion::new::<Cell<u8>>();
+    assert_send_value(completer.disconnected());
+
+    let (oneshot_tx, _oneshot_rx) = oneshot::channel::<Cell<u8>>();
+    assert_send_value(oneshot_tx.disconnected());
+    let (oneshot_rc_tx, _oneshot_rc_rx) = oneshot::channel::<Rc<u8>>();
+    assert_send_value(oneshot_rc_tx.disconnected());
 
     let once = Once::new();
     assert_send_value(once.wait());
@@ -388,6 +401,10 @@ fn public_types_are_unpin() {
     assert_unpin_value(spmc_b_tx.disconnected());
     let (spmc_u_tx, _spmc_u_rx) = spmc::unbounded::<PhantomPinned>();
     assert_unpin_value(spmc_u_tx.disconnected());
+    let (oneshot_tx, _oneshot_rx) = oneshot::channel::<PhantomPinned>();
+    assert_unpin_value(oneshot_tx.disconnected());
+    let (completer, _completion) = completion::new::<PhantomPinned>();
+    assert_unpin_value(completer.disconnected());
 
     let (broadcast_tx, mut broadcast_rx) = broadcast::mpmc::unbounded::<PinnedClone>();
     let mut broadcast_rx2 = broadcast_tx.subscribe();
