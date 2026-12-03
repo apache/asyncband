@@ -16,6 +16,7 @@
 // under the License.
 
 use std::future::Future;
+use std::future::IntoFuture;
 #[cfg(panic = "unwind")]
 use std::panic::AssertUnwindSafe;
 #[cfg(panic = "unwind")]
@@ -29,8 +30,10 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::thread;
 
+use asyncband::completion;
 use asyncband::mpmc;
 use asyncband::mpsc;
+use asyncband::oneshot;
 use asyncband::spmc;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
@@ -127,6 +130,20 @@ impl_endpoint!(
     spmc::unbounded(),
     |p: &spmc::UnboundedReceiver<usize>| Some(p.clone()),
     |s| assert_eq!(s.send(1).unwrap_err().into_inner(), 1)
+);
+impl_endpoint!(
+    oneshot::Sender<usize>,
+    oneshot::Receiver<usize>,
+    oneshot::channel(),
+    |_| None,
+    |s| assert_eq!(s.send(1).unwrap_err().into_inner(), 1)
+);
+impl_endpoint!(
+    completion::Completer<usize>,
+    completion::Completion<usize>,
+    completion::new(),
+    |p: &completion::Completion<usize>| Some(p.clone()),
+    |s| assert_eq!(s.complete(1), Err(1))
 );
 
 fn verify_endpoint<E: Endpoint>() {
@@ -253,6 +270,54 @@ fn sender_disconnected_contracts() {
     verify_endpoint::<mpmc::UnboundedSender<usize>>();
     verify_endpoint::<spmc::BoundedSender<usize>>();
     verify_endpoint::<spmc::UnboundedSender<usize>>();
+    verify_endpoint::<oneshot::Sender<usize>>();
+    verify_endpoint::<completion::Completer<usize>>();
+}
+
+#[test]
+fn oneshot_polled_recv_drop_wakes_and_cancel_keeps_endpoints_live() {
+    let (tx, rx) = oneshot::channel();
+    let (waker, _) = WakeCounter::new();
+    let mut wait = tx.disconnected();
+    assert!(poll_with(Pin::new(&mut wait), &waker).is_pending());
+    drop(wait);
+    tx.send(7).unwrap();
+    assert_eq!(rx.try_recv(), Ok(7));
+
+    let (completer, completion) = completion::new();
+    let mut wait = completer.disconnected();
+    assert!(poll_with(Pin::new(&mut wait), &waker).is_pending());
+    drop(wait);
+    completer.complete(9).unwrap();
+    assert_eq!(completion.get(), Some(Ok(&9)));
+
+    for _ in 0..if cfg!(miri) { 16 } else { 200 } {
+        let (tx, rx) = oneshot::channel::<usize>();
+        let mut rx = rx.into_future();
+        assert!(poll_once(Pin::new(&mut rx)).is_pending());
+        let start = Barrier::new(2);
+        let (waker, wakes) = WakeCounter::new();
+        let mut wait = tx.disconnected();
+        let poll = thread::scope(|scope| {
+            let (start, tx_ref) = (&start, &tx);
+            let dropper = scope.spawn(move || {
+                start.wait();
+                drop(rx);
+                assert!(tx_ref.is_disconnected());
+            });
+            start.wait();
+            let poll = poll_with(Pin::new(&mut wait), &waker);
+            dropper.join().unwrap();
+            poll
+        });
+        if poll.is_pending() {
+            assert!(wakes.count() > 0);
+            assert_eq!(poll_once(Pin::new(&mut wait)), Poll::Ready(()));
+        }
+        assert!(tx.is_disconnected());
+        drop(wait);
+        assert_eq!(tx.send(1).unwrap_err().into_inner(), 1);
+    }
 }
 
 #[cfg(panic = "unwind")]
