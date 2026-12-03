@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::borrow::Borrow;
 use std::fmt;
 use std::future::Future;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -300,27 +300,27 @@ struct Registration {
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-struct Wait<E: Borrow<ManualResetEvent>> {
+struct Wait<E: Deref<Target = ManualResetEvent>> {
     event: E,
     registration: Option<Registration>,
 }
 
-impl<E: Borrow<ManualResetEvent> + Unpin> Future for Wait<E> {
+impl<E: Deref<Target = ManualResetEvent> + Unpin> Future for Wait<E> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.event.borrow().poll_wait(&mut this.registration, cx)
+        this.event.poll_wait(&mut this.registration, cx)
     }
 }
 
-impl<E: Borrow<ManualResetEvent>> Drop for Wait<E> {
+impl<E: Deref<Target = ManualResetEvent>> Drop for Wait<E> {
     fn drop(&mut self) {
-        if let Some(reg) = self.registration.take() {
-            let event = self.event.borrow();
-            if !event.is_set() {
-                event.unregister_waiter(reg);
-            }
+        let Some(reg) = self.registration.take() else {
+            return;
+        };
+        if !self.event.is_set() {
+            self.event.unregister_waiter(reg);
         }
     }
 }

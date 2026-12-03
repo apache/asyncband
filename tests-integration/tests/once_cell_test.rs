@@ -366,3 +366,97 @@ fn wait_stays_pending_across_aborted_attempts_and_wakes_on_publication() {
     assert_eq!(cell.take(), Some(77));
     assert!(poll_once(pin!(cell.wait())).is_pending());
 }
+
+#[test]
+fn contended_try_insert_and_set_return_unused_values_after_winner_publishes() {
+    let cell = OnceCell::new();
+    let (finish, ready) = tokio::sync::oneshot::channel();
+    let mut leader = pin!(cell.get_or_init(async || {
+        ready.await.unwrap();
+        10_u32
+    }));
+    let mut cancelled_insert = Box::pin(cell.try_insert(11));
+    let mut losing_insert = pin!(cell.try_insert(12));
+    let mut losing_set = pin!(cell.set(13));
+    let (insert_waker, insert_wakes) = WakeCounter::new();
+    let (set_waker, set_wakes) = WakeCounter::new();
+
+    assert!(poll_once(leader.as_mut()).is_pending());
+    assert!(poll_once(cancelled_insert.as_mut()).is_pending());
+    assert!(poll_with(losing_insert.as_mut(), &insert_waker).is_pending());
+    assert!(poll_with(losing_set.as_mut(), &set_waker).is_pending());
+
+    drop(cancelled_insert);
+    assert_eq!(insert_wakes.count(), 0);
+    assert_eq!(set_wakes.count(), 0);
+
+    finish.send(()).unwrap();
+    assert_eq!(expect_ready(poll_once(leader.as_mut())), &10);
+    assert_eq!(insert_wakes.count(), 1);
+    assert_eq!(set_wakes.count(), 1);
+    assert_eq!(
+        expect_ready(poll_with(losing_insert.as_mut(), &insert_waker)),
+        Err((&10, 12))
+    );
+    assert_eq!(
+        expect_ready(poll_with(losing_set.as_mut(), &set_waker)),
+        Err(13)
+    );
+    assert_eq!(
+        expect_ready(poll_once(pin!(cell.try_insert(14)))),
+        Err((&10, 14))
+    );
+    assert_eq!(expect_ready(poll_once(pin!(cell.set(15)))), Err(15));
+}
+
+#[test]
+fn try_insert_and_set_acquire_handoff_and_drop_cancelled_inputs() {
+    let cancelled_dropped = Arc::new(AtomicBool::new(false));
+    let winner_dropped = Arc::new(AtomicBool::new(false));
+
+    let mut cell = OnceCell::new();
+    {
+        let mut aborted = Box::pin(cell.get_or_init(async || pending::<DropFlag>().await));
+        let mut cancelled_set = Box::pin(cell.set(DropFlag(cancelled_dropped.clone())));
+        let mut winning_insert = pin!(cell.try_insert(DropFlag(winner_dropped.clone())));
+        let (cancelled_waker, cancelled_wakes) = WakeCounter::new();
+        let (winner_waker, winner_wakes) = WakeCounter::new();
+
+        assert!(poll_once(aborted.as_mut()).is_pending());
+        assert!(poll_with(cancelled_set.as_mut(), &cancelled_waker).is_pending());
+        assert!(poll_with(winning_insert.as_mut(), &winner_waker).is_pending());
+
+        drop(aborted);
+        assert_eq!(cancelled_wakes.count(), 1);
+        assert_eq!(winner_wakes.count(), 0);
+
+        drop(cancelled_set);
+        assert!(cancelled_dropped.load(Ordering::Acquire));
+        assert_eq!(winner_wakes.count(), 1);
+        assert!(expect_ready(poll_with(winning_insert.as_mut(), &winner_waker)).is_ok());
+        assert!(!winner_dropped.load(Ordering::Acquire));
+    }
+
+    drop(cell.take());
+    assert!(winner_dropped.load(Ordering::Acquire));
+
+    let replacement_dropped = Arc::new(AtomicBool::new(false));
+    {
+        let (finish, ready) = tokio::sync::oneshot::channel();
+        let mut failing = pin!(cell.get_or_try_init(async || {
+            ready.await.unwrap();
+            Err::<DropFlag, _>("failed")
+        }));
+        let mut winning_set = pin!(cell.set(DropFlag(replacement_dropped.clone())));
+        let (set_waker, set_wakes) = WakeCounter::new();
+
+        assert!(poll_once(failing.as_mut()).is_pending());
+        assert!(poll_with(winning_set.as_mut(), &set_waker).is_pending());
+        finish.send(()).unwrap();
+        assert!(expect_ready(poll_once(failing.as_mut())).is_err());
+        assert_eq!(set_wakes.count(), 1);
+        assert!(expect_ready(poll_with(winning_set.as_mut(), &set_waker)).is_ok());
+        assert!(cell.get().is_some());
+        assert!(!replacement_dropped.load(Ordering::Acquire));
+    }
+}

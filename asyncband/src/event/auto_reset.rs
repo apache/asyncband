@@ -18,6 +18,7 @@
 use std::fmt;
 use std::future::Future;
 use std::mem;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -217,7 +218,11 @@ impl AutoResetEvent {
     /// # }
     /// ```
     pub async fn wait_owned(self: Arc<Self>) {
-        self.wait().await;
+        Wait {
+            event: self,
+            waiter: None,
+        }
+        .await
     }
 
     fn poll_wait(&self, waiter_id: &mut Option<WaiterId>, cx: &mut Context<'_>) -> Poll<()> {
@@ -298,12 +303,12 @@ impl State {
 }
 
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-struct Wait<'a> {
-    event: &'a AutoResetEvent,
+struct Wait<E: Deref<Target = AutoResetEvent>> {
+    event: E,
     waiter: Option<WaiterId>,
 }
 
-impl Future for Wait<'_> {
+impl<E: Deref<Target = AutoResetEvent> + Unpin> Future for Wait<E> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -312,7 +317,7 @@ impl Future for Wait<'_> {
     }
 }
 
-impl Drop for Wait<'_> {
+impl<E: Deref<Target = AutoResetEvent>> Drop for Wait<E> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter.take() {
             self.event.unregister_waiter(id);

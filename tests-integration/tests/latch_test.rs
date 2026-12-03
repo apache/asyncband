@@ -113,6 +113,27 @@ async fn owned_wait_can_move_to_another_task() {
     waiter.await.unwrap();
 }
 
+#[test]
+fn cancelling_an_owned_wait_releases_its_waker_and_latch_handle() {
+    let latch = Arc::new(Latch::new(1));
+    let tracker = Arc::new(WakeCounter::default());
+    let waker = Waker::from(tracker.clone());
+    let baseline = Arc::strong_count(&tracker);
+    let mut context = Context::from_waker(&waker);
+    let mut wait = Box::pin(latch.clone().wait_owned());
+
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    assert_eq!(Arc::strong_count(&latch), 2);
+
+    drop(wait);
+    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(Arc::strong_count(&latch), 1);
+
+    latch.count_down();
+    assert_eq!(tracker.count(), 0);
+}
+
 #[cfg_attr(miri, ignore = "requires an OS-backed Tokio runtime")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_arrivals_complete_the_latch() {
