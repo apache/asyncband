@@ -241,20 +241,17 @@ pub struct Pool<T, M: ManageObject<Object = T> = NeverManageObject<T>> {
     core: PoolCore<T, M>,
 }
 
-impl<T, M> fmt::Debug for Pool<T, M>
-where
-    T: fmt::Debug,
-    M: ManageObject<Object = T>,
-{
+impl<T, M: ManageObject<Object = T>> fmt::Debug for Pool<T, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = PoolConfig {
             queue_strategy: self.core.queue_strategy,
             recycle_cancelled_strategy: self.core.recycle_cancelled_strategy,
         };
+        let status = self.status();
         f.debug_struct("Pool")
-            .field("slots", &self.core.slots)
             .field("config", &config)
-            .finish()
+            .field("status", &status)
+            .finish_non_exhaustive()
     }
 }
 

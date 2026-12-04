@@ -17,8 +17,13 @@
 
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::fmt;
+use std::fmt::Write;
+use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -29,6 +34,7 @@ use asyncband::pool::ObjectStatus;
 use asyncband::pool::QueueStrategy;
 use asyncband::pool::bounded;
 use asyncband::pool::unbounded;
+use tests_integration::assert_completes_without_deadlock;
 
 use crate::support::Manager;
 use crate::support::ready;
@@ -249,4 +255,97 @@ fn panicking_detach_hook_still_releases_bounded_pool_capacity() {
     assert_eq!(pool.status().current_size, 0);
     assert_eq!(pool.status().idle_count, 0);
     assert_eq!(*ready(pool.get()).unwrap(), 7);
+}
+
+#[test]
+fn debug_formatting_does_not_require_debug_objects_or_lock_user_fmt() {
+    struct DefaultManager<T>(PhantomData<fn() -> T>);
+
+    impl<T: Default + Send + 'static> ManageObject for DefaultManager<T> {
+        type Object = T;
+        type Error = Infallible;
+
+        async fn create(&self) -> Result<T, Infallible> {
+            Ok(T::default())
+        }
+
+        async fn is_recyclable(&self, _: &mut T, _: &ObjectStatus) -> Result<(), Infallible> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct NonDebug;
+
+    let bounded_pool = bounded::Pool::new(
+        bounded::PoolConfig::new(2),
+        DefaultManager::<NonDebug>(PhantomData),
+    );
+    drop(ready(bounded_pool.get()).unwrap());
+    let _ = format!("{bounded_pool:?}");
+
+    let unbounded_pool = unbounded::Pool::<NonDebug>::never_manage(unbounded::PoolConfig::new());
+    unbounded_pool.extend_one(NonDebug);
+    let _ = format!("{unbounded_pool:?}");
+
+    assert_completes_without_deadlock(|| {
+        struct ReentrantWrite<F> {
+            on_write: F,
+            writes: usize,
+        }
+
+        impl<F: FnMut()> Write for ReentrantWrite<F> {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                (self.on_write)();
+                self.writes += 1;
+                Ok(())
+            }
+        }
+
+        struct ReentrantDebug(Weak<unbounded::Pool<Self>>);
+
+        impl fmt::Debug for ReentrantDebug {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                if let Some(pool) = self.0.upgrade() {
+                    let _ = pool.status();
+                }
+                panic!("Pool::fmt must not format idle objects")
+            }
+        }
+
+        #[derive(Default)]
+        struct PanicOnDebug;
+
+        impl fmt::Debug for PanicOnDebug {
+            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+                panic!("Pool::fmt must not format idle objects")
+            }
+        }
+
+        let bounded_pool = bounded::Pool::new(
+            bounded::PoolConfig::new(1),
+            DefaultManager::<PanicOnDebug>(PhantomData),
+        );
+        drop(ready(bounded_pool.get()).unwrap());
+        let mut sink = ReentrantWrite {
+            on_write: || {
+                let _ = bounded_pool.status();
+            },
+            writes: 0,
+        };
+        write!(&mut sink, "{bounded_pool:?}").unwrap();
+        assert!(sink.writes > 0);
+
+        let unbounded_pool =
+            unbounded::Pool::<ReentrantDebug>::never_manage(unbounded::PoolConfig::new());
+        unbounded_pool.extend_one(ReentrantDebug(Arc::downgrade(&unbounded_pool)));
+        let mut sink = ReentrantWrite {
+            on_write: || {
+                let _ = unbounded_pool.status();
+            },
+            writes: 0,
+        };
+        write!(&mut sink, "{unbounded_pool:?}").unwrap();
+        assert!(sink.writes > 0);
+    });
 }

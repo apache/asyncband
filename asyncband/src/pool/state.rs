@@ -48,7 +48,6 @@ impl<T> ObjectState<T> {
     }
 }
 
-#[derive(Debug)]
 pub struct PoolState<T> {
     idle: VecDeque<ObjectState<T>>,
     current_size: usize,

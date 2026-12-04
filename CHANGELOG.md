@@ -31,6 +31,7 @@ All significant changes to this project will be documented in this file.
 ### Bug fixes
 
 * Saturate `pool::ObjectStatus::recycle_count` at `usize::MAX` instead of overflowing during checkout.
+* Format `pool::bounded::Pool` and `pool::unbounded::Pool` with `Debug` without requiring `Debug` on pooled objects or formatting idle objects while holding internal locks.
 
 ## v0.8.1 (2026-11-30)
 

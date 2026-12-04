@@ -165,22 +165,19 @@ pub struct Pool<M: ManageObject> {
     core: PoolCore<M::Object, M>,
 }
 
-impl<M> fmt::Debug for Pool<M>
-where
-    M: ManageObject,
-    M::Object: fmt::Debug,
-{
+impl<M: ManageObject> fmt::Debug for Pool<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = PoolConfig {
             max_size: self.max_size,
             queue_strategy: self.core.queue_strategy,
             recycle_cancelled_strategy: self.core.recycle_cancelled_strategy,
         };
+        let status = self.status();
         f.debug_struct("Pool")
-            .field("slots", &self.core.slots)
             .field("config", &config)
-            .field("permits", &self.permits)
-            .finish()
+            .field("status", &status)
+            .field("available_permits", &self.permits.available_permits())
+            .finish_non_exhaustive()
     }
 }
 
