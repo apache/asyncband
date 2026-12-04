@@ -49,6 +49,9 @@ pub mod arena;
 #[allow(dead_code)]
 pub mod coalesce;
 
+#[cfg(any(feature = "mpmc", feature = "mpsc"))]
+pub mod grant_waiter;
+
 #[cfg(any(
     feature = "barrier",
     feature = "blocking",
