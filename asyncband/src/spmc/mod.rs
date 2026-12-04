@@ -65,4 +65,6 @@ pub use self::unbounded::UnboundedReceiver;
 pub use self::unbounded::UnboundedSender;
 pub use self::unbounded::unbounded;
 
+mod atomic_ring;
+mod bounded_queue;
 mod queue;
