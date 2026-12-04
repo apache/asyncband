@@ -233,9 +233,10 @@ impl<T: ?Sized> Mutex<T> {
         OwnedMutexGuard { lock: self }
     }
 
-    /// Acquires the mutex without waiting and returns a guard that owns this [`Arc`].
+    /// Acquires the mutex without waiting and returns a guard that owns a clone of this [`Arc`].
     ///
-    /// Returns `None` when another guard currently holds the mutex.
+    /// Returns `None` when another guard currently holds the mutex. Only a successful acquisition
+    /// clones the `Arc`; a `None` result leaves its reference count unchanged.
     ///
     /// # Examples
     ///
@@ -245,15 +246,17 @@ impl<T: ?Sized> Mutex<T> {
     /// use asyncband::mutex::Mutex;
     ///
     /// let shared = Arc::new(Mutex::new(vec!["a"]));
-    /// let mut guard = shared.clone().try_lock_owned().unwrap();
+    /// let mut guard = shared.try_lock_owned().unwrap();
     /// guard.push("b");
-    /// assert!(shared.clone().try_lock_owned().is_none());
+    /// assert!(shared.try_lock_owned().is_none());
     /// drop(guard);
     /// assert_eq!(shared.try_lock_owned().unwrap().len(), 2);
     /// ```
-    pub fn try_lock_owned(self: Arc<Self>) -> Option<OwnedMutexGuard<T>> {
+    pub fn try_lock_owned(self: &Arc<Self>) -> Option<OwnedMutexGuard<T>> {
         if self.s.try_acquire(PERMITS_PER_LOCK) {
-            let guard = OwnedMutexGuard { lock: self };
+            let guard = OwnedMutexGuard {
+                lock: Arc::clone(self),
+            };
             Some(guard)
         } else {
             None

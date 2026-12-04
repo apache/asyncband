@@ -34,7 +34,7 @@ fn test_try_lock_never_blocks() {
     let result = mutex.try_lock();
     assert!(result.is_none());
 
-    let result = mutex.clone().try_lock_owned();
+    let result = mutex.try_lock_owned();
     assert!(result.is_none());
 }
 
@@ -211,7 +211,7 @@ fn guard_mutex_returns_underlying_lock_without_shadowing_deref() {
     assert!(ptr::eq(borrowed_lock, &*slice_lock));
     drop(borrowed);
 
-    let owned = slice_lock.clone().try_lock_owned().unwrap();
+    let owned = slice_lock.try_lock_owned().unwrap();
     let owned_lock = OwnedMutexGuard::mutex(&owned).clone();
     assert!(Arc::ptr_eq(&owned_lock, &slice_lock));
     drop(owned);

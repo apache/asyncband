@@ -126,9 +126,9 @@ fn merge_overflow_panics_without_losing_borrowed_permits() {
 #[test]
 fn merge_overflow_panics_without_losing_owned_permits() {
     let s = Arc::new(Semaphore::new(usize::MAX));
-    let mut first = s.clone().try_acquire_owned(usize::MAX).unwrap();
+    let mut first = s.try_acquire_owned(usize::MAX).unwrap();
     s.release(1);
-    let second = s.clone().try_acquire_owned(1).unwrap();
+    let second = s.try_acquire_owned(1).unwrap();
 
     let result = catch_unwind(AssertUnwindSafe(|| {
         first.merge(second);
