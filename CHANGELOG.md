@@ -31,6 +31,7 @@ All significant changes to this project will be documented in this file.
 ### Bug fixes
 
 * Saturate `pool::ObjectStatus::recycle_count` at `usize::MAX` instead of overflowing during checkout.
+* Unregister the receiver waker immediately when a pending `mpsc::BoundedReceiver::recv` or `mpsc::UnboundedReceiver::recv` future is dropped, and make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
 
 ## v0.8.1 (2026-11-30)
 

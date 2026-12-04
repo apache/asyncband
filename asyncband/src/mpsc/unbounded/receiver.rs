@@ -17,8 +17,9 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::future::poll_fn;
+use std::future::Future;
 use std::mem;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -126,8 +127,12 @@ impl<T> UnboundedReceiver<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future does not remove a value from the queue. A later call on this
-    /// receiver can still receive the next value.
+    /// Dropping a pending future unregisters this wait without removing a value from the queue. A
+    /// later call on this receiver can still receive the next value.
+    ///
+    /// # Panics
+    ///
+    /// Polling the returned future after it has returned [`Poll::Ready`] panics.
     ///
     /// # Examples
     ///
@@ -146,8 +151,8 @@ impl<T> UnboundedReceiver<T> {
     /// assert_eq!(rx.recv().await, Err(mpsc::RecvError::Disconnected));
     /// # }
     /// ```
-    pub async fn recv(&mut self) -> Result<T, RecvError> {
-        poll_fn(|cx| self.poll_recv(cx)).await
+    pub fn recv(&mut self) -> impl Future<Output = Result<T, RecvError>> {
+        Recv(RecvState::Idle(self))
     }
 
     /// Returns `true` if every sender has been dropped.
@@ -221,7 +226,49 @@ impl<T> UnboundedReceiver<T> {
         drop(old);
         Poll::Pending
     }
+
+    #[cold]
+    fn cancel_recv_wait(&mut self) {
+        let waker = self.shared.lock().recv_waker.take();
+        drop(waker);
+    }
 }
 
 // No operation relies on a pinned location for the receiver batch or its values.
 impl<T> Unpin for UnboundedReceiver<T> {}
+
+enum RecvState<'a, T> {
+    Idle(&'a mut UnboundedReceiver<T>),
+    Registered(&'a mut UnboundedReceiver<T>),
+    Done,
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct Recv<'a, T>(RecvState<'a, T>);
+
+impl<T> Future for Recv<'_, T> {
+    type Output = Result<T, RecvError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let receiver = match mem::replace(&mut this.0, RecvState::Done) {
+            RecvState::Idle(receiver) | RecvState::Registered(receiver) => receiver,
+            RecvState::Done => panic!("unbounded mpsc recv polled after completion"),
+        };
+        match receiver.poll_recv(cx) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => {
+                this.0 = RecvState::Registered(receiver);
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl<T> Drop for Recv<'_, T> {
+    fn drop(&mut self) {
+        if let RecvState::Registered(receiver) = &mut self.0 {
+            receiver.cancel_recv_wait();
+        }
+    }
+}

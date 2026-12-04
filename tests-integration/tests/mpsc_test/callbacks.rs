@@ -16,8 +16,11 @@
 // under the License.
 
 use std::array;
+use std::future::Future;
+use std::mem;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -60,12 +63,15 @@ fn bounded_receiver_drop_releases_registered_waker() {
     let holder = Arc::new(HoldSender { sender: tx });
     let retained = Arc::downgrade(&holder);
     let waker = Waker::from(holder);
+    let mut recv = rx.recv();
     assert!(
-        pin!(rx.recv())
+        Pin::new(&mut recv)
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
+    mem::forget(recv);
     drop(waker);
+    assert!(retained.upgrade().is_some());
     drop(rx);
     assert!(retained.upgrade().is_none());
 }
@@ -76,14 +82,101 @@ fn unbounded_receiver_drop_releases_registered_waker() {
     let holder = Arc::new(HoldSender { sender: tx });
     let retained = Arc::downgrade(&holder);
     let waker = Waker::from(holder);
+    let mut recv = rx.recv();
     assert!(
-        pin!(rx.recv())
+        Pin::new(&mut recv)
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
+    mem::forget(recv);
     drop(waker);
+    assert!(retained.upgrade().is_some());
     drop(rx);
     assert!(retained.upgrade().is_none());
+}
+
+#[test]
+fn cancelled_recv_releases_waker_and_avoids_spurious_wake() {
+    assert_completes_without_deadlock(|| {
+        // Bounded: dropping a pending `recv()` releases an owning waker while `rx` stays alive.
+        let (tx, mut rx) = mpsc::bounded::<()>(1);
+        let holder = Arc::new(HoldSender { sender: tx });
+        let retained = Arc::downgrade(&holder);
+        let waker = Waker::from(holder);
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &waker).is_pending());
+            drop(waker);
+            assert!(retained.upgrade().is_some());
+        }
+        assert!(retained.upgrade().is_none());
+        assert!(rx.is_disconnected());
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+
+        // Bounded: cancelling drops the waker outside the control lock and prevents spurious wakes.
+        let (tx, mut rx) = mpsc::bounded(1);
+        let reenter = waker_on_drop({
+            let tx = tx.clone();
+            move || {
+                tx.try_send(7).unwrap();
+                // Polling `reserve` on a now-full channel enters the control lock, deadlocking if
+                // cancelling the receiver still held that lock.
+                assert!(poll_once(pin!(tx.reserve())).is_pending());
+            }
+        });
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &reenter).is_pending());
+            drop(reenter);
+        }
+        assert_eq!(rx.try_recv(), Ok(7));
+
+        let (waker, wakes) = WakeCounter::new();
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &waker).is_pending());
+        }
+        tx.try_send(8).unwrap();
+        assert_eq!(wakes.count(), 0);
+        assert_eq!(rx.try_recv(), Ok(8));
+
+        // Unbounded: dropping a pending `recv()` releases an owning waker while `rx` stays alive.
+        let (tx, mut rx) = mpsc::unbounded::<()>();
+        let holder = Arc::new(HoldSender { sender: tx });
+        let retained = Arc::downgrade(&holder);
+        let waker = Waker::from(holder);
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &waker).is_pending());
+            drop(waker);
+            assert!(retained.upgrade().is_some());
+        }
+        assert!(retained.upgrade().is_none());
+        assert!(rx.is_disconnected());
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+
+        // Unbounded: cancelling drops the waker outside the state lock and prevents spurious wakes.
+        let (tx, mut rx) = mpsc::unbounded();
+        let reenter = waker_on_drop({
+            let tx = tx.clone();
+            move || tx.send(7).unwrap()
+        });
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &reenter).is_pending());
+            drop(reenter);
+        }
+        assert_eq!(rx.try_recv(), Ok(7));
+
+        let (waker, wakes) = WakeCounter::new();
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &waker).is_pending());
+        }
+        tx.send(8).unwrap();
+        assert_eq!(wakes.count(), 0);
+        assert_eq!(rx.try_recv(), Ok(8));
+    });
 }
 
 #[test]
@@ -161,15 +254,18 @@ fn bounded_receiver_waker_replacement_can_send() {
     assert_completes_without_deadlock(|| {
         let (tx, mut rx) = mpsc::bounded(1);
         let waker = waker_on_drop(move || tx.try_send(7).unwrap());
-        assert!(poll_with(pin!(rx.recv()), &waker).is_pending());
-        drop(waker);
-        let (waker, wakes) = WakeCounter::new();
-        let poll = poll_with(pin!(rx.recv()), &waker);
-        if poll.is_pending() {
-            assert!(wakes.count() > 0);
-            assert_eq!(rx.try_recv(), Ok(7));
-        } else {
-            assert_eq!(poll, Poll::Ready(Ok(7)));
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &waker).is_pending());
+            drop(waker);
+            let (waker, wakes) = WakeCounter::new();
+            let poll = poll_with(recv.as_mut(), &waker);
+            if poll.is_pending() {
+                assert!(wakes.count() > 0);
+                assert_eq!(poll_with(recv.as_mut(), &waker), Poll::Ready(Ok(7)));
+            } else {
+                assert_eq!(poll, Poll::Ready(Ok(7)));
+            }
         }
         assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
     });
@@ -188,24 +284,31 @@ fn unbounded_replaced_and_disconnected_wakers_can_send() {
                     drops.fetch_add(1, Ordering::Relaxed);
                 }
             });
-            assert!(
-                pin!(rx.recv())
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-            drop(waker);
             if disconnected {
+                let mut recv = rx.recv();
+                assert!(
+                    Pin::new(&mut recv)
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                mem::forget(recv);
+                drop(waker);
                 drop(rx);
             } else {
-                // Replacing the waker can enqueue a message during this poll. Either immediate
-                // completion or a notified Pending is valid, but the message must not be lost.
-                let (waker, counter) = WakeCounter::new();
-                let poll = poll_with(pin!(rx.recv()), &waker);
-                if poll.is_pending() {
-                    assert!(counter.count() > 0);
-                    assert_eq!(rx.try_recv(), Ok(7));
-                } else {
-                    assert_eq!(poll, Poll::Ready(Ok(7)));
+                {
+                    let mut recv = pin!(rx.recv());
+                    assert!(poll_with(recv.as_mut(), &waker).is_pending());
+                    drop(waker);
+                    // Replacing the waker can enqueue a message during this poll. Either immediate
+                    // completion or a notified Pending is valid, but the message must not be lost.
+                    let (waker, counter) = WakeCounter::new();
+                    let poll = poll_with(recv.as_mut(), &waker);
+                    if poll.is_pending() {
+                        assert!(counter.count() > 0);
+                        assert_eq!(poll_with(recv.as_mut(), &waker), Poll::Ready(Ok(7)));
+                    } else {
+                        assert_eq!(poll, Poll::Ready(Ok(7)));
+                    }
                 }
                 assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
             }
