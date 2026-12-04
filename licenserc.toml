@@ -25,6 +25,8 @@ excludes = [
   "asyncband/src/blocking/parker.rs",
   "asyncband/src/pool/common.rs",
   "asyncband/src/pool/mod.rs",
+  # This path is a symlink to the root migration guide and must not receive a separate header.
+  "asyncband/MIGRATE.md",
 ]
 includes = [
   "**/*.md",
