@@ -16,12 +16,16 @@
 // under the License.
 
 use std::array;
+use std::fmt;
+use std::fmt::Write as _;
 use std::panic;
 use std::pin::pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::task::Poll;
 use std::thread;
+use std::time::Duration;
 
 use asyncband::blocking::FutureExt;
 use asyncband::phaser::Phaser;
@@ -30,6 +34,39 @@ use tests_integration::poll_once;
 use tests_integration::poll_with;
 use tests_integration::waker_on_drop;
 use tokio::sync::oneshot;
+
+#[test]
+fn debug_writer_can_query_the_same_phaser() {
+    struct PhaseWriter<'a> {
+        phaser: &'a Phaser,
+        observed: Option<u64>,
+    }
+
+    impl fmt::Write for PhaseWriter<'_> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            self.observed = Some(self.phaser.phase());
+            Ok(())
+        }
+    }
+
+    let phaser = Phaser::new();
+    let phase = phaser.phase();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut writer = PhaseWriter {
+            phaser: &phaser,
+            observed: None,
+        };
+        write!(&mut writer, "{phaser:?}").unwrap();
+        done_tx.send(writer.observed).unwrap();
+    });
+
+    let observed = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Phaser debug formatting must finish when the writer queries its phase");
+    assert_eq!(observed, Some(phase));
+    worker.join().unwrap();
+}
 
 #[test]
 fn batch_registration_joins_one_observed_phase() {
