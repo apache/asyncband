@@ -197,12 +197,15 @@ impl State {
 
 impl fmt::Debug for Phaser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.state.lock();
+        let (phase, closed, registered, unarrived) = {
+            let state = self.state.lock();
+            (state.phase, state.closed, state.registered, state.unarrived)
+        };
         f.debug_struct("Phaser")
-            .field("phase", &state.phase)
-            .field("closed", &state.closed)
-            .field("registered", &state.registered)
-            .field("unarrived", &state.unarrived)
+            .field("phase", &phase)
+            .field("closed", &closed)
+            .field("registered", &registered)
+            .field("unarrived", &unarrived)
             .finish_non_exhaustive()
     }
 }
