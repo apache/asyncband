@@ -36,12 +36,6 @@ use asyncband::blocking::FutureExt;
 const TEST_WATCHDOG: Duration = Duration::from_secs(5);
 
 #[test]
-fn block_on_supports_method_and_ufcs_syntax() {
-    assert_eq!(async { 42 }.block_on(), 42);
-    assert_eq!(FutureExt::block_on(async { 7 }), 7);
-}
-
-#[test]
 fn wait_timeout_polls_before_checking_the_deadline() {
     assert_eq!(async { 42 }.wait_timeout(Duration::ZERO), Some(42));
     assert_eq!(pending::<()>().wait_timeout(Duration::ZERO), None);

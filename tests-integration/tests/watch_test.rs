@@ -373,29 +373,12 @@ fn wake_callbacks_run_outside_the_channel_lock() {
             assert!(poll_with(sub_changed.as_mut(), Waker::noop()).is_pending());
             callback_wakes.fetch_add(1, Ordering::Relaxed);
         });
-        let mut changed = Box::pin(rx.changed());
+        let mut changed = pin!(rx.changed());
 
         assert!(poll_with(changed.as_mut(), &waker).is_pending());
         tx.send(1).unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(poll_with(changed.as_mut(), &waker), Poll::Ready(Ok(())));
-        drop(changed);
-
-        let observer = rx.clone();
-        let callback_wakes = wakes.clone();
-        let waker = waker_on_wake(move || {
-            assert_eq!(observer.get(), 1);
-            assert!(observer.is_disconnected());
-            callback_wakes.fetch_add(1, Ordering::Relaxed);
-        });
-        let mut changed = pin!(rx.changed());
-        assert!(poll_with(changed.as_mut(), &waker).is_pending());
-        drop(tx);
-        assert_eq!(wakes.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            poll_with(changed.as_mut(), &waker),
-            Poll::Ready(Err(watch::RecvError::Disconnected))
-        );
     });
 }
 

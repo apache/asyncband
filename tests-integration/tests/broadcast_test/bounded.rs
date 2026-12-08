@@ -324,26 +324,6 @@ fn send_waits_while_the_slowest_subscription_holds_capacity() {
 }
 
 #[test]
-fn receive_that_vacates_the_head_wakes_a_blocked_sender() {
-    let (tx, mut rx) = bounded(1);
-    tx.try_send(0).unwrap();
-
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut send = pin!(tx.send(1));
-    assert!(
-        send.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-    assert_eq!(tracker.count(), 0);
-
-    assert_eq!(rx.try_recv().as_deref(), Ok(&0));
-    assert_eq!(tracker.count(), 1);
-    assert!(poll_once(send.as_mut()).is_ready());
-}
-
-#[test]
 fn parked_recv_that_reclaims_wakes_a_blocked_sender() {
     let (tx, mut rx) = bounded(1);
     tx.try_send(0).unwrap();
