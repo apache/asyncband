@@ -16,6 +16,8 @@
 // under the License.
 
 use std::array;
+use std::fmt;
+use std::fmt::Write as _;
 use std::panic;
 use std::pin::pin;
 use std::sync::atomic::AtomicUsize;
@@ -26,10 +28,37 @@ use std::thread;
 use asyncband::blocking::FutureExt;
 use asyncband::phaser::Phaser;
 use tests_integration::WakeCounter;
+use tests_integration::assert_completes_without_deadlock;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
 use tests_integration::waker_on_drop;
 use tokio::sync::oneshot;
+
+#[test]
+fn debug_writer_can_query_the_same_phaser() {
+    struct PhaseWriter<'a> {
+        phaser: &'a Phaser,
+        observed: Option<u64>,
+    }
+
+    impl fmt::Write for PhaseWriter<'_> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            self.observed = Some(self.phaser.phase());
+            Ok(())
+        }
+    }
+
+    assert_completes_without_deadlock(|| {
+        let phaser = Phaser::new();
+        let phase = phaser.phase();
+        let mut writer = PhaseWriter {
+            phaser: &phaser,
+            observed: None,
+        };
+        write!(&mut writer, "{phaser:?}").unwrap();
+        assert_eq!(writer.observed, Some(phase));
+    });
+}
 
 #[test]
 fn batch_registration_joins_one_observed_phase() {
