@@ -22,14 +22,13 @@ use std::panic;
 use std::pin::pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::task::Poll;
 use std::thread;
-use std::time::Duration;
 
 use asyncband::blocking::FutureExt;
 use asyncband::phaser::Phaser;
 use tests_integration::WakeCounter;
+use tests_integration::assert_completes_without_deadlock;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
 use tests_integration::waker_on_drop;
@@ -49,23 +48,16 @@ fn debug_writer_can_query_the_same_phaser() {
         }
     }
 
-    let phaser = Phaser::new();
-    let phase = phaser.phase();
-    let (done_tx, done_rx) = mpsc::channel();
-    let worker = thread::spawn(move || {
+    assert_completes_without_deadlock(|| {
+        let phaser = Phaser::new();
+        let phase = phaser.phase();
         let mut writer = PhaseWriter {
             phaser: &phaser,
             observed: None,
         };
         write!(&mut writer, "{phaser:?}").unwrap();
-        done_tx.send(writer.observed).unwrap();
+        assert_eq!(writer.observed, Some(phase));
     });
-
-    let observed = done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("Phaser debug formatting must finish when the writer queries its phase");
-    assert_eq!(observed, Some(phase));
-    worker.join().unwrap();
 }
 
 #[test]
