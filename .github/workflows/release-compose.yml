@@ -154,7 +154,7 @@ jobs:
             | awk -v fingerprint="${SIGNING_FINGERPRINT}" \
               '$2 == "VALIDSIG" && ($3 == fingerprint || $NF == fingerprint) { valid = 1 } END { exit !valid }'
       - name: Upload to ATR compose
-        uses: apache/tooling-actions/upload-to-atr@fa721a0b176d713807b574da721b96545b587eea
+        uses: apache/tooling-actions/upload-to-atr@526e3c794e47ba6d24d0263346261ef29c530714
         with:
           project: asyncband
           version: ${{ needs.compose.outputs.version }}
