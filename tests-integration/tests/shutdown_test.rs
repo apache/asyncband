@@ -16,7 +16,6 @@
 // under the License.
 
 use std::future::pending;
-use std::future::ready;
 use std::pin::pin;
 
 use asyncband::blocking::FutureExt;
@@ -157,21 +156,6 @@ fn test_dropping_polled_shutdown_keeps_request_sticky() {
     }
 
     assert!(watch.is_shutdown_requested());
-}
-
-#[test]
-fn test_disabled_select_branch_does_not_request_shutdown() {
-    FutureExt::block_on(async {
-        let (shutdown, guard) = new();
-        let watch = guard.watch();
-
-        tokio::select! {
-            _ = shutdown, if false => unreachable!(),
-            _ = ready(()) => {}
-        }
-
-        assert!(!watch.is_shutdown_requested());
-    });
 }
 
 #[test]

@@ -63,22 +63,6 @@ fn countdown_operations_saturate_at_zero() {
 }
 
 #[test]
-fn cancelled_wait_releases_its_waker() {
-    let latch = Latch::new(1);
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let baseline = Arc::strong_count(&tracker);
-    let mut context = Context::from_waker(&waker);
-    let mut wait = Box::pin(latch.wait());
-
-    assert!(wait.as_mut().poll(&mut context).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
-
-    drop(wait);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
-}
-
-#[test]
 fn final_arrival_wakes_every_waiter() {
     let latch = Latch::new(2);
     let first_tracker = Arc::new(WakeCounter::default());

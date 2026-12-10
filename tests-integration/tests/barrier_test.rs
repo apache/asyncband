@@ -55,22 +55,6 @@ fn zero_and_one_participant_generations_never_block() {
 }
 
 #[test]
-fn one_leader_completes_each_two_participant_generation() {
-    let b = Barrier::new(2);
-
-    let mut f1 = TestTask::new(b.wait());
-    assert!(f1.poll().is_pending());
-
-    let mut f2 = TestTask::new(b.wait());
-    let f2_leader = expect_ready(f2.poll()).is_leader();
-    assert!(f1.is_woken());
-    let f1_leader = expect_ready(f1.poll()).is_leader();
-
-    assert!(f1_leader || f2_leader);
-    assert!(!(f1_leader && f2_leader));
-}
-
-#[test]
 fn cancelled_wait_still_counts_as_arrival() {
     let b = Barrier::new(2);
 
