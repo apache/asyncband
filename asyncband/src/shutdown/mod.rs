@@ -69,6 +69,8 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
+#[cfg(feature = "cancellation")]
+use crate::cancellation::CancellationToken;
 use crate::latch::Latch;
 use crate::waitgroup::Wait;
 use crate::waitgroup::WaitGroup;
@@ -242,5 +244,13 @@ impl ShutdownWatch {
     /// existing request.
     pub fn shutdown_requested_owned(&self) -> impl Future<Output = ()> + 'static {
         self.latch.clone().wait_owned()
+    }
+}
+
+#[cfg(feature = "cancellation")]
+/// Converts a shutdown observer into a token that observes the same request.
+impl From<ShutdownWatch> for CancellationToken {
+    fn from(watch: ShutdownWatch) -> Self {
+        Self::from_latch(watch.latch)
     }
 }
