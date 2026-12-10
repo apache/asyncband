@@ -251,7 +251,7 @@ fn wait_owned_reacquires_the_mutex() {
     let mutex = Arc::new(Mutex::new(0));
     let condvar = Condvar::new();
 
-    let mut wait = pin!(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    let mut wait = pin!(condvar.wait_owned(mutex.try_lock_owned().unwrap()));
     assert!(poll_once(wait.as_mut()).is_pending());
     condvar.notify_one();
 
@@ -276,7 +276,7 @@ fn predicate_waits_support_unsized_state() {
     assert!(mutex.try_lock().is_none());
     drop(guard);
 
-    let guard = mutex.clone().try_lock_owned().unwrap();
+    let guard = mutex.try_lock_owned().unwrap();
     let mut owned = pin!(condvar.wait_while_owned(guard, |bytes| bytes[1] == 0));
     assert!(poll_once(owned.as_mut()).is_pending());
     mutex.try_lock().unwrap()[1] = 2;
