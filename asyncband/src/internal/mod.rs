@@ -67,6 +67,7 @@ pub mod coalesce;
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "waitgroup",
     feature = "watch",
 ))]
 // Some primitives use only shared access, leaving `Mutex::get_mut` unused.
@@ -83,9 +84,6 @@ pub mod once_state;
 // Channel families use different subsets of single- and batch-wakeup helpers.
 #[allow(dead_code)]
 pub mod retry_waiter;
-
-#[cfg(feature = "waitgroup")]
-pub mod rwlock;
 
 #[cfg(any(
     feature = "mutex",

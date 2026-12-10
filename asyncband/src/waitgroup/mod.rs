@@ -68,8 +68,8 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use crate::internal::mutex::Mutex;
 use crate::internal::register_waker;
-use crate::internal::rwlock::RwLock;
 use crate::internal::wakerset::WakerSet;
 use crate::internal::wakerset::WakerToken;
 
@@ -148,10 +148,7 @@ struct State {
     // finishes notifying waiters; each `Wait` future owns an additional reference in `refs`.
     participants: AtomicUsize,
     refs: AtomicUsize,
-    // Waiter mutations always acquire exclusive access, but `std::sync::RwLock` keeps uncontended
-    // lock state inline on Darwin where `std::sync::Mutex` boxes a `pthread_mutex_t` on first
-    // lock.
-    waiters: RwLock<Waiters>,
+    waiters: Mutex<Waiters>,
 }
 
 impl State {
@@ -166,7 +163,7 @@ impl State {
     }
 
     fn register_wait(&self, registration: &mut Registration, waker: &Waker) -> Poll<()> {
-        let mut waiters = self.waiters.write();
+        let mut waiters = self.waiters.lock();
         // `finish` detaches waiters under this same lock after storing zero, so either it wakes our
         // registration or we observe zero here and complete immediately.
         if self.participants.load(Ordering::Acquire) == 0 {
@@ -194,7 +191,7 @@ impl State {
     }
 
     fn unregister_slow(&self, registration: &mut Registration) {
-        let mut waiters = self.waiters.write();
+        let mut waiters = self.waiters.lock();
         if self.participants.load(Ordering::Acquire) == 0 {
             *registration = Registration::Unregistered;
             return;
@@ -208,7 +205,7 @@ impl State {
 
 struct Shared(NonNull<State>, PhantomData<State>);
 
-// SAFETY: Shared state is synchronized through atomics and `RwLock<Waiters>`, and `State: Send +
+// SAFETY: Shared state is synchronized through atomics and `Mutex<Waiters>`, and `State: Send +
 // Sync`.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
@@ -229,7 +226,7 @@ impl Shared {
         let state = Box::new(State {
             participants: AtomicUsize::new(1),
             refs: AtomicUsize::new(1),
-            waiters: RwLock::new(Waiters::default()),
+            waiters: Mutex::new(Waiters::default()),
         });
         Self(NonNull::from(Box::leak(state)), PhantomData)
     }
@@ -257,7 +254,7 @@ impl Shared {
     // Keep notification and reclamation off the inline non-final participant drop path.
     #[inline(never)]
     fn finish(&mut self) {
-        let waiters = mem::take(&mut *self.waiters.write());
+        let waiters = mem::take(&mut *self.waiters.lock());
         waiters.wake_all();
         self.release_ref();
     }
