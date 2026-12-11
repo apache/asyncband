@@ -16,9 +16,14 @@
 // under the License.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
 use crate::internal::mutex::Mutex;
+use crate::internal::wakerset::WakerToken;
 use crate::mpsc::SendError;
 use crate::mpsc::unbounded::State;
 
@@ -106,5 +111,67 @@ impl<T> UnboundedSender<T> {
     /// ```
     pub fn is_disconnected(&self) -> bool {
         !self.shared.lock().receiver
+    }
+
+    /// Waits until the receiver has been dropped.
+    ///
+    /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
+    /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
+    /// continue to return `Poll::Ready(())`. Once this completes, every later [`send`](Self::send)
+    /// fails with a disconnection error.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future unregisters only this wait without changing channel state or
+    /// other senders.
+    pub fn disconnected(&self) -> impl Future<Output = ()> {
+        Disconnected {
+            shared: &self.shared,
+            token: None,
+        }
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct Disconnected<'a, T> {
+    shared: &'a Mutex<State<T>>,
+    token: Option<WakerToken>,
+}
+
+impl<T> Future for Disconnected<'_, T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let mut state = this.shared.lock();
+        if !state.receiver {
+            this.token = None;
+            return Poll::Ready(());
+        }
+        let retired = state
+            .disconnect_waiters
+            .get_or_insert_default()
+            .register(&mut this.token, cx.waker());
+        drop(state);
+        drop(retired);
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for Disconnected<'_, T> {
+    fn drop(&mut self) {
+        if self.token.is_none() {
+            return;
+        }
+        let mut state = self.shared.lock();
+        if !state.receiver {
+            return;
+        }
+        let retired = state
+            .disconnect_waiters
+            .as_mut()
+            .and_then(|waiters| waiters.unregister(&mut self.token));
+        drop(state);
+        drop(retired);
     }
 }

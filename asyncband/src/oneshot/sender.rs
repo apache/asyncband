@@ -25,18 +25,27 @@
 use std::any::type_name;
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
 use std::mem::ManuallyDrop;
+use std::pin::Pin;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::fence;
+use std::task::Context;
+use std::task::Poll;
 
+use crate::internal::wakerset::WakerToken;
 use crate::oneshot::Channel;
 use crate::oneshot::DISCONNECTED;
+use crate::oneshot::DisconnectWaiters;
 use crate::oneshot::EMPTY;
 use crate::oneshot::MESSAGE;
 use crate::oneshot::RECEIVING;
 #[cfg(doc)]
 use crate::oneshot::Receiver;
+#[cfg(doc)]
+use crate::oneshot::Recv;
 use crate::oneshot::deallocate_empty_channel;
 use crate::oneshot::drop_message_and_deallocate_channel;
 
@@ -52,7 +61,10 @@ impl<T> fmt::Debug for Sender<T> {
 }
 
 unsafe impl<T: Send> Send for Sender<T> {}
-unsafe impl<T: Sync> Sync for Sender<T> {}
+// SAFETY: Shared `&Sender<T>` operations only inspect the channel state and disconnect registry;
+// `Channel::message` remains uninitialized until `send(self)` consumes the sender, and `&self`
+// never drops `T` or the channel allocation.
+unsafe impl<T> Sync for Sender<T> {}
 
 impl<T> Sender<T> {
     /// Sends `message` to the paired [`Receiver`], consuming this sender.
@@ -127,8 +139,85 @@ impl<T> Sender<T> {
         matches!(channel.state.load(Ordering::Relaxed), DISCONNECTED)
     }
 
+    /// Waits until the paired [`Receiver`] (or its [`Recv`] future) has been dropped.
+    ///
+    /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
+    /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
+    /// continue to return `Poll::Ready(())`. Once this completes, [`send`](Self::send) is
+    /// guaranteed to fail with [`SendError`].
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future unregisters only this wait without disconnecting the channel,
+    /// affecting other waiters, or preventing a later [`send`](Self::send).
+    pub fn disconnected(&self) -> impl Future<Output = ()> {
+        Disconnected {
+            sender: self,
+            token: None,
+        }
+    }
+
     pub(crate) fn new(channel_ptr: NonNull<Channel<T>>) -> Self {
         Self { channel_ptr }
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct Disconnected<'a, T> {
+    sender: &'a Sender<T>,
+    token: Option<WakerToken>,
+}
+
+impl<T> Future for Disconnected<'_, T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        // SAFETY: `self` borrows a live `Sender<T>`, so dropping the receiver leaves allocation
+        // cleanup to the sender and `channel_ptr` remains valid.
+        let channel = unsafe { this.sender.channel_ptr.as_ref() };
+
+        // ORDERING: `DISCONNECTED` is terminal, and Acquire synchronizes with receiver
+        // disconnection when this path completes without taking the waiter lock.
+        if matches!(channel.state.load(Ordering::Acquire), DISCONNECTED) {
+            this.token = None;
+            return Poll::Ready(());
+        }
+
+        let Some(disconnect) = channel
+            .disconnect
+            .get_or_init(|| Some(Arc::new(DisconnectWaiters::new())))
+        else {
+            // The receiver sealed `disconnect` and is about to publish `DISCONNECTED`. Re-check
+            // once, then yield to the executor instead of spinning or yielding the worker thread.
+            if matches!(channel.state.load(Ordering::Acquire), DISCONNECTED) {
+                this.token = None;
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        };
+
+        disconnect.poll(&mut this.token, cx.waker())
+    }
+}
+
+impl<T> Drop for Disconnected<'_, T> {
+    fn drop(&mut self) {
+        if self.token.is_none() {
+            return;
+        }
+
+        // SAFETY: `self` borrows a live `Sender<T>`, so dropping the receiver leaves allocation
+        // cleanup to the sender and `channel_ptr` remains valid.
+        let channel = unsafe { self.sender.channel_ptr.as_ref() };
+        if matches!(channel.state.load(Ordering::Acquire), DISCONNECTED) {
+            return;
+        }
+
+        if let Some(Some(disconnect)) = channel.disconnect.get() {
+            disconnect.unregister(&mut self.token);
+        }
     }
 }
 
