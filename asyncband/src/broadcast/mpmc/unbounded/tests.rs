@@ -222,7 +222,7 @@ fn layout_holds_across_payload_size_table() {
         assert_eq!(size_of::<RecvCloned<'_, T>>(), size_of::<usize>());
         assert!(align_of::<Shared<T>>() <= 16);
         assert_eq!(size_of::<Shared<T>>(), size_of::<Shared<()>>());
-        assert!(size_of::<Shared<T>>() <= 1408);
+        assert!(size_of::<Shared<T>>() <= 1536);
     }
 
     check_payload::<()>();

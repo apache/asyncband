@@ -57,6 +57,8 @@ struct Waiters {
     overflow: WakerSet,
     sync_seq: u64,
     sync_active: usize,
+    sync_armed: bool,
+    sync_sleeping: usize,
 }
 
 impl Waiters {
@@ -66,12 +68,14 @@ impl Waiters {
             overflow: WakerSet::new(),
             sync_seq: 0,
             sync_active: 0,
+            sync_armed: false,
+            sync_sleeping: 0,
         }
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.slot0.is_none() && self.overflow.is_empty() && self.sync_active == 0
+        self.slot0.is_none() && self.overflow.is_empty() && !self.sync_armed
     }
 
     #[inline]
@@ -114,6 +118,7 @@ impl Waiters {
     }
 }
 
+#[repr(C)]
 pub struct BroadcastWake {
     has_waiters: AtomicBool,
     wake_gen: CounterU64,
@@ -183,8 +188,11 @@ impl BroadcastWake {
             fn drop(&mut self) {
                 let mut waiters = self.0.waiters.lock();
                 waiters.sync_active -= 1;
-                if waiters.is_empty() {
-                    self.0.has_waiters.store(false, Ordering::Release);
+                if waiters.sync_active == 0 {
+                    waiters.sync_armed = false;
+                    if waiters.is_empty() {
+                        self.0.has_waiters.store(false, Ordering::Release);
+                    }
                 }
             }
         }
@@ -192,6 +200,7 @@ impl BroadcastWake {
         let mut seen = {
             let mut waiters = self.waiters.lock();
             waiters.sync_active += 1;
+            waiters.sync_armed = true;
             self.has_waiters.store(true, Ordering::SeqCst);
             waiters.sync_seq
         };
@@ -202,12 +211,18 @@ impl BroadcastWake {
             }
             let mut waiters = self.waiters.lock();
             if waiters.sync_seq == seen {
+                waiters.sync_sleeping += 1;
                 waiters = self
                     .sync_condvar
                     .wait(waiters)
                     .unwrap_or_else(PoisonError::into_inner);
+                waiters.sync_sleeping -= 1;
             }
             seen = waiters.sync_seq;
+            // Re-arm before re-polling `poll_ready()` so the next publish observes `has_waiters`
+            // even though an earlier publish cleared `sync_armed` after bumping `sync_seq`.
+            waiters.sync_armed = true;
+            self.has_waiters.store(true, Ordering::SeqCst);
         }
     }
 
@@ -241,9 +256,10 @@ impl BroadcastWake {
     #[inline(never)]
     fn notify_all_cold(&self) {
         let mut waiters = self.waiters.lock();
-        let wake_sync = waiters.sync_active != 0;
-        if wake_sync {
+        let wake_sync = waiters.sync_sleeping != 0;
+        if waiters.sync_armed {
             waiters.sync_seq = waiters.sync_seq.wrapping_add(1);
+            waiters.sync_armed = false;
         }
         if waiters.overflow.is_empty() {
             let waker = waiters.slot0.take();

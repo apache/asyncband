@@ -63,7 +63,7 @@ const SHARDS: usize = 4;
 const CACHE_LINE: usize = 128;
 // Under continuous multi-producer saturation `try_write()` cannot catch an idle window, so
 // fall back to a blocking `write()` once `tail_ptr` moves this many versions past `anchor_seg`.
-const ANCHOR_LAG_LIMIT: u64 = (32 * SEG_CAP) as u64;
+const ANCHOR_LAG_LIMIT: u64 = (256 * SEG_CAP) as u64;
 
 #[cfg(target_has_atomic = "64")]
 pub struct CounterU64(AtomicU64);
@@ -207,6 +207,12 @@ impl<T> Segment<T> {
 
     #[inline]
     fn next_or_init(&self, shared: &Shared<T>) -> Arc<Self> {
+        if let Some(next) = self.next.get() {
+            return next.clone();
+        }
+        // Serialize cold segment allocation through `first_next` so concurrent boundary publishers
+        // avoid contended `OnceLock` broadcast wakeups while keeping `next.get()` lock-free.
+        let _guard = shared.first_next.lock();
         self.next
             .get_or_init(|| shared.alloc_segment(self.base + SEG_CAP as u64))
             .clone()
@@ -250,11 +256,17 @@ impl Shard {
     }
 }
 
+struct WriterState {
+    active: bool,
+    draining: bool,
+    waiting: usize,
+}
+
 /// Reader-biased sharded reader-writer lock that avoids reader cache-line contention across
 /// concurrent publishers while giving subscription updates and anchor advances exclusive access.
 #[repr(C)]
 struct ShardedRwLock<T> {
-    writer_state: Mutex<bool>,
+    writer_state: Mutex<WriterState>,
     writer_cv: Condvar,
     writing: AtomicBool,
     next_shard: AtomicUsize,
@@ -271,7 +283,11 @@ unsafe impl<T: Send + Sync> Sync for ShardedRwLock<T> {}
 impl<T> ShardedRwLock<T> {
     const fn new(value: T) -> Self {
         Self {
-            writer_state: Mutex::new(false),
+            writer_state: Mutex::new(WriterState {
+                active: false,
+                draining: false,
+                waiting: 0,
+            }),
             writer_cv: Condvar::new(),
             writing: AtomicBool::new(false),
             next_shard: AtomicUsize::new(1),
@@ -312,50 +328,62 @@ impl<T> ShardedRwLock<T> {
     #[cold]
     #[inline(never)]
     fn notify_writer(&self) {
-        // Synchronize with `writer_state` before signaling so a writer cannot miss this wakeup
-        // between observing a non-zero shard reader count and sleeping in `writer_cv.wait`.
-        drop(self.writer_state.lock());
-        self.writer_cv.notify_all();
+        // Synchronize with `writer_state` before checking `draining` so a writer cannot miss this
+        // wakeup between observing a non-zero shard reader count and sleeping in `writer_cv.wait`.
+        let wake = self.writer_state.lock().draining;
+        if wake {
+            self.writer_cv.notify_all();
+        }
     }
 
     #[cold]
     #[inline(never)]
     fn read_slow<'a>(&'a self, shard: &'a Shard) -> ReadGuard<'a, T> {
-        let mut active = self.writer_state.lock();
-        while *active {
-            active = self
-                .writer_cv
-                .wait(active)
-                .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.writer_state.lock();
+        if state.active {
+            state.waiting += 1;
+            while state.active {
+                state = self
+                    .writer_cv
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.waiting -= 1;
         }
-        // Holding `writer_state` with `*active == false` prevents any writer from setting
+        // Holding `writer_state` with `!state.active` prevents any writer from setting
         // `writing = true` until we finish incrementing `shard.readers`.
         if shard.readers.fetch_add(1, Ordering::SeqCst) > isize::MAX as usize {
             process::abort();
         }
-        drop(active);
+        drop(state);
         ReadGuard { lock: self, shard }
     }
 
     fn write(&self) -> WriteGuard<'_, T> {
-        let mut active = self.writer_state.lock();
-        while *active {
-            active = self
-                .writer_cv
-                .wait(active)
-                .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.writer_state.lock();
+        if state.active {
+            state.waiting += 1;
+            while state.active {
+                state = self
+                    .writer_cv
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.waiting -= 1;
         }
-        *active = true;
+        state.active = true;
         self.writing.store(true, Ordering::SeqCst);
         for shard in &self.shards {
             while shard.readers.load(Ordering::SeqCst) != 0 {
-                active = self
+                state.draining = true;
+                state = self
                     .writer_cv
-                    .wait(active)
+                    .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
+                state.draining = false;
             }
         }
-        drop(active);
+        drop(state);
         WriteGuard { lock: self }
     }
 
@@ -368,8 +396,8 @@ impl<T> ShardedRwLock<T> {
         {
             return None;
         }
-        let mut active = self.writer_state.try_lock()?;
-        if *active {
+        let mut state = self.writer_state.try_lock()?;
+        if state.active {
             return None;
         }
         self.writing.store(true, Ordering::SeqCst);
@@ -381,8 +409,8 @@ impl<T> ShardedRwLock<T> {
             self.writing.store(false, Ordering::Release);
             return None;
         }
-        *active = true;
-        drop(active);
+        state.active = true;
+        drop(state);
         Some(WriteGuard { lock: self })
     }
 
@@ -439,11 +467,14 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 impl<T> Drop for WriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        let mut active = self.lock.writer_state.lock();
-        *active = false;
+        let mut state = self.lock.writer_state.lock();
+        state.active = false;
+        let wake = state.waiting != 0;
         self.lock.writing.store(false, Ordering::Release);
-        drop(active);
-        self.lock.writer_cv.notify_all();
+        drop(state);
+        if wake {
+            self.lock.writer_cv.notify_all();
+        }
     }
 }
 
@@ -469,7 +500,6 @@ pub struct Shared<T> {
     inline_subs: AtomicUsize,
     senders: AtomicUsize,
     has_heap_segs: AtomicBool,
-    pub wake: BroadcastWake,
     detached_slot: MsgSlot<T>,
     first_next: Mutex<Option<Arc<Segment<T>>>>,
     #[cfg(test)]
@@ -490,6 +520,11 @@ pub struct Shared<T> {
     state: ShardedRwLock<State<T>>,
 
     reclaimed: CounterU64,
+    pad_reclaimed: MaybeUninit<[u8; CACHE_LINE.saturating_sub(size_of::<CounterU64>())]>,
+
+    // Isolated on its own cache line so waiter parking/notification does not invalidate
+    // `live_receivers` or `reclaimed`.
+    pub wake: BroadcastWake,
 }
 
 unsafe impl<T: Send + Sync> Send for Shared<T> {}
@@ -504,7 +539,6 @@ impl<T> Shared<T> {
             inline_subs: AtomicUsize::new(1),
             senders: AtomicUsize::new(1),
             has_heap_segs: AtomicBool::new(false),
-            wake: BroadcastWake::new(),
             detached_slot: MsgSlot::empty(),
             first_next: Mutex::new(None),
             #[cfg(test)]
@@ -517,6 +551,8 @@ impl<T> Shared<T> {
             pad_tail: MaybeUninit::uninit(),
             state: ShardedRwLock::new(State { anchor_seg: None }),
             reclaimed: CounterU64::new(0),
+            pad_reclaimed: MaybeUninit::uninit(),
+            wake: BroadcastWake::new(),
         });
         let sub = Subscription {
             cursor: 0,
@@ -768,6 +804,24 @@ impl<T> Shared<T> {
         while version - cur.base >= SEG_CAP as u64 {
             cur = cur.next_or_init(self);
         }
+        let target_base = cur.base;
+        if !ptr.is_null() {
+            let target_ptr = Arc::as_ptr(&cur).cast_mut();
+            let mut tip = ptr;
+            // SAFETY: While `ReadGuard` is held, `tail_ptr` is never cleared to null and every
+            // observed segment remains alive via `state.anchor_seg`.
+            while !tip.is_null() && unsafe { (*tip).base } < target_base {
+                match self.tail_ptr.compare_exchange_weak(
+                    tip,
+                    target_ptr,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => tip = actual,
+                }
+            }
+        }
         Self::write_slot(
             &cur.slots[(version - cur.base) as usize],
             live_rcvs,
@@ -777,22 +831,6 @@ impl<T> Shared<T> {
         if ptr.is_null() {
             return (version == INLINE_CAP as u64 || (version as usize & SEG_MASK) == 0)
                 .then_some(u64::MAX);
-        }
-        let target_base = cur.base;
-        let target_ptr = Arc::as_ptr(&cur).cast_mut();
-        let mut tip = ptr;
-        // SAFETY: While `ReadGuard` is held, `tail_ptr` is never cleared to null and every
-        // observed segment remains alive via `state.anchor_seg`.
-        while !tip.is_null() && unsafe { (*tip).base } < target_base {
-            match self.tail_ptr.compare_exchange_weak(
-                tip,
-                target_ptr,
-                Ordering::Release,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => tip = actual,
-            }
         }
         ((version as usize & SEG_MASK) == 0).then(|| {
             let anchor_base = state.anchor_seg.as_ref().map_or(0, |a| a.base);
@@ -977,12 +1015,13 @@ impl<T> Shared<T> {
             };
             let mut old_anchor = None;
             let mut old_first = None;
-            if remaining_live == 0 {
+            if remaining_live == 0 && self.has_heap_segs.load(Ordering::Acquire) {
                 self.tail_ptr.store(ptr::null_mut(), Ordering::Release);
                 old_anchor = state.anchor_seg.take();
                 old_first = self.first_next.lock().take();
                 self.has_heap_segs.store(false, Ordering::Release);
-            } else if was_inline
+            } else if remaining_live != 0
+                && was_inline
                 && inline_after == 0
                 && (state.anchor_seg.is_some() || self.is_disconnected())
             {
