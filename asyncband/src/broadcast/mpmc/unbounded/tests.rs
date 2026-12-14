@@ -18,7 +18,9 @@
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::pin;
+use std::sync::Barrier;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -194,6 +196,17 @@ fn draining_after_sender_disconnect_reclaims_all_segments_immediately() {
         assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
         assert_eq!(rx.shared.buffer_capacity(), 0);
     }
+
+    // Draining exactly the 8 inline slots before disconnect allocates `first_next` speculatively;
+    // dropping the last sender must still reclaim it without leaving a retained heap segment.
+    let (tx, mut rx) = unbounded();
+    for i in 0..8 {
+        tx.send(i);
+        assert_eq!(rx.try_recv().as_deref(), Ok(&i));
+    }
+    drop(tx);
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    assert_eq!(rx.shared.buffer_capacity(), 0);
 }
 
 #[test]
@@ -208,7 +221,8 @@ fn layout_holds_across_payload_size_table() {
         assert_eq!(size_of::<RecvShared<'_, T>>(), size_of::<usize>());
         assert_eq!(size_of::<RecvCloned<'_, T>>(), size_of::<usize>());
         assert!(align_of::<Shared<T>>() <= 16);
-        assert!(size_of::<Shared<T>>() <= 944);
+        assert_eq!(size_of::<Shared<T>>(), size_of::<Shared<()>>());
+        assert!(size_of::<Shared<T>>() <= 1408);
     }
 
     check_payload::<()>();
@@ -423,4 +437,143 @@ fn mixed_fast_and_slow_receiver_drops_reclaim_all_live_receivers() {
     assert_eq!(shared.retained_message_count(), 0);
     assert_eq!(shared.buffer_capacity(), 0);
     shared.set_tail(16);
+}
+
+#[test]
+fn reentrant_waker_sending_past_first_heap_segment_and_subscribing_preserves_chain() {
+    struct SendAndSubscribeWake {
+        tx: UnboundedSender<usize>,
+        late_rx: Mutex<Option<UnboundedReceiver<usize>>>,
+        fired: AtomicBool,
+    }
+
+    impl Wake for SendAndSubscribeWake {
+        fn wake(self: Arc<Self>) {
+            if self.fired.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            for i in 9..(SEG_CAP + 16) {
+                self.tx.send(i);
+            }
+            let late = self.tx.subscribe();
+            self.tx.send(SEG_CAP + 16);
+            *self.late_rx.lock().unwrap() = Some(late);
+        }
+    }
+
+    let (tx, mut rx_async) = unbounded();
+    let mut rx_inline = tx.subscribe();
+    for i in 0..8 {
+        tx.send(i);
+        assert_eq!(*rx_async.try_recv().unwrap(), i);
+    }
+
+    let wake_state = Arc::new(SendAndSubscribeWake {
+        tx: tx.clone(),
+        late_rx: Mutex::new(None),
+        fired: AtomicBool::new(false),
+    });
+    let waker = Waker::from(wake_state.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    // Park `rx_async` at version 8 before `anchor_seg` is installed; sending version 8 wakes it
+    // while `anchor_seg` is still `None`, so the reentrant waker overflows past `SEG_CAP` and
+    // calls `subscribe()` before the outer send installs `anchor_seg`.
+    {
+        let mut fut = pin!(rx_async.recv());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        tx.send(8);
+        assert!(wake_state.fired.load(Ordering::Acquire));
+
+        assert_eq!(
+            fut.as_mut().poll(&mut cx).map(|res| res.map(|v| *v)),
+            Poll::Ready(Ok(8))
+        );
+    }
+
+    let mut rx_late = wake_state.late_rx.lock().unwrap().take().unwrap();
+    for i in 9..=(SEG_CAP + 16) {
+        assert_eq!(*rx_async.try_recv().unwrap(), i);
+    }
+    for i in 0..=(SEG_CAP + 16) {
+        assert_eq!(*rx_inline.try_recv().unwrap(), i);
+    }
+    assert_eq!(*rx_late.try_recv().unwrap(), SEG_CAP + 16);
+    assert_eq!(rx_async.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(rx_inline.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(rx_late.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(tx.retained_message_count(), 0);
+}
+
+#[test]
+fn disconnected_drop_receiver_racing_advance_past_inline_never_panics_or_leaks() {
+    let rounds = if cfg!(miri) { 4 } else { 128 };
+    for _ in 0..rounds {
+        let (tx, rx_drop) = unbounded();
+        let mut rx_advance = tx.subscribe();
+        let shared = tx.shared.clone();
+        for i in 0..12 {
+            tx.send(i);
+        }
+        drop(tx);
+
+        for i in 0..7 {
+            assert_eq!(*rx_advance.try_recv().unwrap(), i);
+        }
+
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let t1 = scope.spawn(|| {
+                start.wait();
+                drop(rx_drop);
+            });
+            let t2 = scope.spawn(|| {
+                start.wait();
+                for i in 7..12 {
+                    assert_eq!(*rx_advance.try_recv().unwrap(), i);
+                }
+                assert_eq!(rx_advance.try_recv(), Err(TryRecvError::Disconnected));
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        });
+
+        assert_eq!(shared.retained_message_count(), 0);
+        assert_eq!(shared.buffer_capacity(), 0);
+        shared.set_tail(12);
+    }
+}
+
+#[test]
+fn resubscribe_racing_last_sender_drop_reclaims_heap_segments() {
+    let rounds = if cfg!(miri) { 4 } else { 128 };
+    for _ in 0..rounds {
+        let (tx, mut rx_inline) = unbounded();
+        let shared = tx.shared.clone();
+        for i in 0..8 {
+            tx.send(i);
+        }
+
+        let start = Barrier::new(2);
+        let mut rx_late = thread::scope(|scope| {
+            let dropper = scope.spawn(|| {
+                start.wait();
+                drop(tx);
+            });
+            let sub = scope.spawn(|| {
+                start.wait();
+                rx_inline.resubscribe()
+            });
+            dropper.join().unwrap();
+            sub.join().unwrap()
+        });
+
+        for i in 0..8 {
+            assert_eq!(*rx_inline.try_recv().unwrap(), i);
+        }
+        assert_eq!(rx_inline.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(rx_late.try_recv(), Err(TryRecvError::Disconnected));
+        // Both disconnected receiver handles are still alive; no heap segment may remain retained.
+        assert_eq!(shared.buffer_capacity(), 0);
+    }
 }
