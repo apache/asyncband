@@ -82,7 +82,7 @@ jobs:
             echo "::error::The package must have a stable X.Y.Z version."
             exit 1
           fi
-          source="apache-asyncband-${version}-incubating-src"
+          source="apache-asyncband-${version}-src"
           mkdir "${RUNNER_TEMP}/source"
           git -c core.attributesFile=/dev/null -c tar.umask=0022 archive \
             --format=tar --prefix="${source}/" "${commit}" \
