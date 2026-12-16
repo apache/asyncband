@@ -68,17 +68,14 @@ Checklist:
 ## Vote and publish
 
 - **ATR vote page:** pending
-- **PPMC vote thread:** pending
-- **PPMC result:** pending
-- **IPMC vote thread:** pending
-- **IPMC result:** pending
+- **PMC vote thread:** pending
+- **PMC result:** pending
 - **Announcement:** pending
 
 Checklist:
 
-- [ ] Start the PPMC vote in ATR; record the vote link and closing time.
-- [ ] After the required duration and votes, resolve PPMC as Passed in ATR; record its result and the automatically started IPMC vote, and ensure that thread includes the PPMC tally link and any carried IPMC votes.
-- [ ] After the required duration and binding votes, resolve IPMC as Passed in ATR; record its result.
+- [ ] Start the PMC vote in ATR; record the vote link and closing time.
+- [ ] After the required duration and binding votes, resolve the PMC vote as Passed in ATR; record its result.
 - [ ] Confirm ATR publishes the voted revision to ASF distribution; record the SVN revision and download URL.
 - [ ] Push the signed final tag at the approved commit and approve/verify crates.io publication.
 - [ ] Verify ASF downloads and signatures, crates.io, and docs.rs.

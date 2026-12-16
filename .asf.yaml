@@ -33,16 +33,16 @@ project:
     github_compose_workflow_path:
       - .github/workflows/release-compose.yml
     source_artifact_paths:
-      - "apache-asyncband-*-incubating-src.tar.gz"
+      - "apache-asyncband-*-src.tar.gz"
     # This file contains only conventional editor settings.
     source_excludes_rat:
-      - "apache-asyncband-*-incubating-src/.editorconfig"
+      - "apache-asyncband-*-src/.editorconfig"
     # These files retain upstream notices and remain in the RAT scan scope.
     source_excludes_lightweight:
-      - "/apache-asyncband-*-incubating-src.tar.gz/*/asyncband/src/blocking/executor.rs"
-      - "/apache-asyncband-*-incubating-src.tar.gz/*/asyncband/src/blocking/parker.rs"
-      - "/apache-asyncband-*-incubating-src.tar.gz/*/asyncband/src/pool/common.rs"
-      - "/apache-asyncband-*-incubating-src.tar.gz/*/asyncband/src/pool/mod.rs"
+      - "/apache-asyncband-*-src.tar.gz/*/asyncband/src/blocking/executor.rs"
+      - "/apache-asyncband-*-src.tar.gz/*/asyncband/src/blocking/parker.rs"
+      - "/apache-asyncband-*-src.tar.gz/*/asyncband/src/pool/common.rs"
+      - "/apache-asyncband-*-src.tar.gz/*/asyncband/src/pool/mod.rs"
     vote_mode: email
     min_hours: 72
     vote_recipients:
@@ -50,11 +50,11 @@ project:
     # Vote email templates. See https://releases.apache.org/docs/project-configuration#vote.
     # ATR lists the variables each template accepts next to the field in the project settings,
     # and in https://github.com/apache/tooling-trusted-releases/blob/13289acf/atr/construct.py.
-    start_vote_subject: "[VOTE] Release Apache Asyncband (Incubating) {{VERSION}}"
+    start_vote_subject: "[VOTE] Release Apache Asyncband {{VERSION}}"
     start_vote_template: |
       Hello everyone,
 
-      I would like to call a vote on releasing Apache Asyncband (Incubating)
+      I would like to call a vote on releasing Apache Asyncband
       {{VERSION}}, staged on ATR as revision {{REVISION}}.
 
       The release candidate is based on commit:
@@ -92,10 +92,10 @@ project:
       cc:
         - announce@apache.org
     # Announcement email templates. See https://releases.apache.org/docs/project-configuration#finish.
-    announce_release_subject: "[ANNOUNCE] Apache Asyncband (Incubating) {{VERSION}} released"
+    announce_release_subject: "[ANNOUNCE] Apache Asyncband {{VERSION}} released"
     announce_release_template: |
-      The Apache Asyncband (Incubating) project team is pleased to announce
-      the release of Apache Asyncband (Incubating) {{VERSION}}.
+      The Apache Asyncband project team is pleased to announce
+      the release of Apache Asyncband {{VERSION}}.
 
       Apache Asyncband provides composable, runtime-agnostic concurrency
       building blocks for async Rust.
@@ -112,17 +112,7 @@ project:
 
       https://github.com/apache/asyncband/blob/v{{VERSION}}/CHANGELOG.md
 
-      DISCLAIMER: Apache Asyncband (Incubating) is an effort undergoing
-      incubation at The Apache Software Foundation (ASF), sponsored by the
-      Apache Incubator. Incubation is required of all newly accepted projects
-      until a further review indicates that the infrastructure,
-      communications, and decision making process have stabilized in a
-      manner consistent with other successful ASF projects. While incubation
-      status is not necessarily a reflection of the completeness or stability
-      of the code, it does indicate that the project has yet to be fully
-      endorsed by the ASF.
-
-      On behalf of the Apache Asyncband (Incubating) project team,
+      On behalf of the Apache Asyncband project team,
 
       {{YOUR_FULL_NAME}} ({{YOUR_ASF_ID}})
     download_path_suffix: "{{VERSION}}"
@@ -131,7 +121,7 @@ project:
 
 github:
   description: >-
-    Apache Asyncband™ (Incubating): Composable, runtime-agnostic concurrency building blocks for async Rust.
+    Apache Asyncband™: Composable, runtime-agnostic concurrency building blocks for async Rust.
   homepage: https://asyncband.apache.org
   labels:
     - asynchronous

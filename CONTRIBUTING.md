@@ -19,7 +19,7 @@ under the License.
 
 # Contributing
 
-Thank you for contributing to Apache Asyncband™ (Incubating)!
+Thank you for contributing to Apache Asyncband™!
 
 Architectural guidelines live in [DESIGN.md](DESIGN.md). Workspace structure, development commands, Rust style, waker and API documentation contracts, changelog rules, and pull request conventions for all contributors (human and AI) live in [AGENTS.md](AGENTS.md). Read both before planning or submitting changes.
 
@@ -52,4 +52,4 @@ rustup toolchain install --component rustfmt,clippy nightly
 
 ## Community and Code of Conduct
 
-See the [community guide](https://asyncband.apache.org/community/) for mailing lists, consensus and voting rules, and committer and PPMC guidelines. All community participation is governed by the [Apache Software Foundation Code of Conduct](https://www.apache.org/foundation/policies/conduct.html).
+See the [community guide](https://asyncband.apache.org/community/) for mailing lists, consensus and voting rules, and committer and PMC guidelines. All community participation is governed by the [Apache Software Foundation Code of Conduct](https://www.apache.org/foundation/policies/conduct.html).
