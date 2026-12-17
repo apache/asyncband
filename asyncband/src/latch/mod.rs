@@ -48,6 +48,7 @@
 //! # }
 //! ```
 
+use std::fmt;
 use std::mem;
 use std::ops::Deref;
 use std::pin::Pin;
@@ -67,10 +68,17 @@ mod tests;
 /// A one-shot countdown that can wake any number of waiting tasks.
 ///
 /// See the [module level documentation](self) for more.
-#[derive(Debug)]
 pub struct Latch {
     state: AtomicU32,
     waiters: Mutex<WakerSet>,
+}
+
+impl fmt::Debug for Latch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Latch")
+            .field("count", &self.count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Latch {

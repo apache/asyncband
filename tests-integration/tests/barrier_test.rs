@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fmt;
+use std::fmt::Write as _;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -180,5 +182,31 @@ fn wake_and_waker_destruction_happen_outside_the_barrier_lock() {
         drop(cancelled);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         assert!(expect_ready(poll_once(pin!(barrier.wait()))).is_leader());
+    });
+}
+
+#[test]
+fn debug_writer_can_reenter_the_same_barrier() {
+    struct BarrierWriter<'a> {
+        barrier: &'a Barrier,
+        calls: usize,
+    }
+
+    impl fmt::Write for BarrierWriter<'_> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            self.calls += 1;
+            assert!(expect_ready(poll_once(pin!(self.barrier.wait()))).is_leader());
+            Ok(())
+        }
+    }
+
+    assert_completes_without_deadlock(|| {
+        let barrier = Barrier::new(1);
+        let mut writer = BarrierWriter {
+            barrier: &barrier,
+            calls: 0,
+        };
+        write!(&mut writer, "{barrier:?}").unwrap();
+        assert!(writer.calls > 0);
     });
 }
