@@ -35,10 +35,6 @@ under the License.
 [actions-badge]: https://github.com/apache/asyncband/actions/workflows/ci.yml/badge.svg
 [actions-url]: https://github.com/apache/asyncband/actions/workflows/ci.yml
 
-> [!IMPORTANT]
->
-> **Asyncband was formerly published as MEA.** The `mea` crate is deprecated and receives no further development. See the [migration guide](MIGRATE.md) for migration instructions and details about the rename.
-
 ## Overview
 
 Apache Asyncband™ is a focused collection of composable, runtime-agnostic concurrency building blocks for async Rust. It provides synchronization, initialization, task coordination, channels, resource reuse, and workload control without choosing an executor for the application.
