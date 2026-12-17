@@ -119,22 +119,25 @@ async fn test_owned_guard_panic_safety() {
     assert!(guard.is_some());
 }
 
-#[tokio::test]
-async fn test_mapped_guard_panic_safety() {
-    // Test panic safety with mapped guards
-    let mutex = Arc::new(Mutex::new((66, vec![1, 2, 3])));
-    let mutex_clone = mutex.clone();
+#[test]
+fn test_mapped_guard_panic_safety() {
+    let mutex = Mutex::new((66, vec![1, 2, 3]));
 
-    let handle = tokio::spawn(async move {
-        let guard = mutex_clone.lock().await;
-        let _mapped = MutexGuard::map(guard, |data| &mut data.0);
-        panic!("mapped guard panic");
-    });
+    let guard = mutex.try_lock().unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MutexGuard::map(guard, |_| -> &mut i32 { panic!("guard projection panic") });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 
-    assert!(handle.await.is_err());
-
-    let guard = mutex.try_lock();
-    assert!(guard.is_some());
+    let mapped = MutexGuard::map(mutex.try_lock().unwrap(), |data| &mut data.1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MappedMutexGuard::map(mapped, |_| -> &mut i32 {
+            panic!("mapped projection panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 }
 
 #[tokio::test]

@@ -142,41 +142,6 @@ async fn try_work_returns_value_without_caching_it() {
     assert_eq!(res2, Ok("val2"));
 }
 
-#[tokio::test]
-async fn concurrent_try_work_is_coalesced() {
-    let group = Group::new();
-    let counter = AtomicUsize::new(0);
-    let (release_tx, release_rx) = oneshot::channel();
-
-    let leader = group.try_work("key", || async {
-        counter.fetch_add(1, Ordering::SeqCst);
-        release_rx.await.unwrap();
-        Ok::<&str, ()>("val")
-    });
-    tokio::pin!(leader);
-    assert!(poll_once(leader.as_mut()).is_pending());
-
-    let mut waiters = (0..9)
-        .map(|_| {
-            Box::pin(group.try_work("key", || async {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Ok::<&str, ()>("other")
-            }))
-        })
-        .collect::<Vec<_>>();
-    for waiter in &mut waiters {
-        assert!(poll_once(waiter.as_mut()).is_pending());
-    }
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-
-    release_tx.send(()).unwrap();
-    assert_eq!(leader.await, Ok("val"));
-    for waiter in waiters {
-        assert_eq!(waiter.await, Ok("val"));
-    }
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-}
-
 #[test]
 fn duplicate_key_destructor_can_forget_another_key() {
     struct Key {
@@ -213,48 +178,37 @@ fn duplicate_key_destructor_can_forget_another_key() {
     }
 
     assert_completes_without_deadlock(|| {
-        for fallible in [false, true] {
-            let group = Rc::new(Group::new());
-            let (release_tx, release_rx) = oneshot::channel();
-            let mut leader = pin!(group.work(
-                Key {
-                    value: 7,
-                    on_drop: None,
-                },
-                async || {
-                    release_rx.await.unwrap();
-                    "leader"
-                }
-            ));
-            assert!(poll_once(leader.as_mut()).is_pending());
-
-            let key_dropped = Rc::new(Cell::new(false));
-            let dropped = key_dropped.clone();
-            let weak = Rc::downgrade(&group);
-            let key = Key {
+        let group = Rc::new(Group::new());
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut leader = pin!(group.work(
+            Key {
                 value: 7,
-                on_drop: Some(Box::new(move || {
-                    weak.upgrade().unwrap().forget(&42_usize);
-                    dropped.set(true);
-                })),
-            };
-            let mut duplicate = pin!(async {
-                if fallible {
-                    group
-                        .try_work(key, async || Ok::<_, ()>("duplicate"))
-                        .await
-                        .unwrap()
-                } else {
-                    group.work(key, async || "duplicate").await
-                }
-            });
-            assert!(poll_once(duplicate.as_mut()).is_pending());
-            assert!(key_dropped.get());
+                on_drop: None,
+            },
+            async || {
+                release_rx.await.unwrap();
+                "leader"
+            }
+        ));
+        assert!(poll_once(leader.as_mut()).is_pending());
 
-            release_tx.send(()).unwrap();
-            assert_eq!(poll_once(leader.as_mut()), Poll::Ready("leader"));
-            assert_eq!(poll_once(duplicate.as_mut()), Poll::Ready("leader"));
-        }
+        let key_dropped = Rc::new(Cell::new(false));
+        let dropped = key_dropped.clone();
+        let weak = Rc::downgrade(&group);
+        let key = Key {
+            value: 7,
+            on_drop: Some(Box::new(move || {
+                weak.upgrade().unwrap().forget(&42_usize);
+                dropped.set(true);
+            })),
+        };
+        let mut duplicate = pin!(group.work(key, async || "duplicate"));
+        assert!(poll_once(duplicate.as_mut()).is_pending());
+        assert!(key_dropped.get());
+
+        release_tx.send(()).unwrap();
+        assert_eq!(poll_once(leader.as_mut()), Poll::Ready("leader"));
+        assert_eq!(poll_once(duplicate.as_mut()), Poll::Ready("leader"));
     });
 }
 

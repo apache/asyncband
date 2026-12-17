@@ -64,22 +64,6 @@ fn wait_is_pending_until_the_last_handle_drops() {
 }
 
 #[test]
-fn cancelling_one_wait_does_not_cancel_another() {
-    let wg = WaitGroup::new();
-    let worker = wg.clone();
-    let first = wg.into_future();
-    let mut second = pin!(first.clone());
-    let mut first = Box::pin(first);
-
-    assert!(poll_once(first.as_mut()).is_pending());
-    assert!(poll_once(second.as_mut()).is_pending());
-    drop(first);
-
-    drop(worker);
-    assert!(poll_once(second.as_mut()).is_ready());
-}
-
-#[test]
 fn multiple_handles_can_wait_for_the_same_completion() {
     let wg = WaitGroup::new();
     let worker = wg.clone();

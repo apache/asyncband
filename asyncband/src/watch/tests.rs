@@ -27,24 +27,6 @@ use std::thread;
 use super::*;
 
 #[test]
-#[should_panic(expected = "watch channel version counter overflowed")]
-fn send_panics_on_version_overflow() {
-    let (tx, _rx) = channel(0);
-    tx.shared.slot.lock().version = u64::MAX;
-    tx.shared.version.store(u64::MAX);
-    tx.send(1).unwrap();
-}
-
-#[test]
-#[should_panic(expected = "watch channel version counter overflowed")]
-fn send_replace_panics_on_version_overflow() {
-    let (tx, _rx) = channel(0);
-    tx.shared.slot.lock().version = u64::MAX;
-    tx.shared.version.store(u64::MAX);
-    tx.send_replace(1);
-}
-
-#[test]
 fn version_overflow_drops_input_outside_locks_and_preserves_state() {
     struct InspectOnDrop {
         id: usize,
@@ -96,7 +78,12 @@ fn version_overflow_drops_input_outside_locks_and_preserves_state() {
             }
         }));
 
-        assert!(result.is_err());
+        let panic = result.expect_err("version overflow should panic");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        assert_eq!(message, Some("watch channel version counter overflowed"));
         assert_eq!(unlocked.get(), Some(true));
         assert_eq!(rx.get().id, 7);
     }
