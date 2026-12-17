@@ -17,6 +17,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -102,8 +103,8 @@ impl<T> BoundedReceiver<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future does not remove a value from the queue. A later call on this
-    /// receiver can still receive the next value.
+    /// Dropping a pending future unregisters this wait without removing a value from the queue. A
+    /// later call on this receiver can still receive the next value.
     ///
     /// # Panics
     ///
@@ -128,9 +129,7 @@ impl<T> BoundedReceiver<T> {
     /// ```
     #[inline]
     pub fn recv(&mut self) -> impl Future<Output = Result<T, RecvError>> {
-        Recv {
-            receiver: Some(self),
-        }
+        Recv(RecvState::Idle(self))
     }
 
     /// Returns `true` if every sender has been dropped.
@@ -184,10 +183,14 @@ impl<T> BoundedReceiver<T> {
     }
 }
 
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-struct Recv<'a, T> {
-    receiver: Option<&'a mut BoundedReceiver<T>>,
+enum RecvState<'a, T> {
+    Idle(&'a mut BoundedReceiver<T>),
+    Registered(&'a mut BoundedReceiver<T>),
+    Done,
 }
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct Recv<'a, T>(RecvState<'a, T>);
 
 impl<T> Future for Recv<'_, T> {
     type Output = Result<T, RecvError>;
@@ -195,23 +198,31 @@ impl<T> Future for Recv<'_, T> {
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let Some(receiver) = this.receiver.as_deref_mut() else {
-            panic!("bounded mpsc recv polled after completion");
+        let receiver = match mem::replace(&mut this.0, RecvState::Done) {
+            RecvState::Idle(receiver) | RecvState::Registered(receiver) => receiver,
+            RecvState::Done => panic!("bounded mpsc recv polled after completion"),
         };
         let head = receiver.head;
         match receiver.shared.poll_claim_read_slot(head, cx) {
             Poll::Ready(Ok(base)) => {
                 receiver.head = head + 1;
                 // SAFETY: `poll_claim_read_slot` confirmed readiness of `base` at `head`.
-                let out = unsafe { receiver.shared.read_claimed_slot_poll(base) };
-                this.receiver = None;
-                out
+                unsafe { receiver.shared.read_claimed_slot_poll(base) }
             }
-            Poll::Ready(Err(err)) => {
-                this.receiver = None;
-                Poll::Ready(Err(err))
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                this.0 = RecvState::Registered(receiver);
+                Poll::Pending
             }
-            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T> Drop for Recv<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let RecvState::Registered(receiver) = &self.0 {
+            receiver.shared.cancel_recv_wait();
         }
     }
 }
