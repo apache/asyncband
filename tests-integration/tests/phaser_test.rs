@@ -569,7 +569,7 @@ fn completed_arrival_remains_successful_after_close_but_cannot_start_another_rou
 }
 
 #[test]
-fn replacing_a_waiter_waker_can_close_the_phaser_from_its_destructor() {
+fn observer_wait_drops_replaced_and_cancelled_wakers_outside_the_lock() {
     assert_completes_without_deadlock(|| {
         let phaser = Phaser::new();
         let waker = waker_on_drop({
@@ -586,12 +586,7 @@ fn replacing_a_waiter_waker_can_close_the_phaser_from_its_destructor() {
         assert!(phaser.is_closed());
         assert_eq!(counter.count(), 1);
         assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Err(_))));
-    });
-}
 
-#[test]
-fn cancelling_a_waiter_can_close_the_phaser_from_its_waker_destructor() {
-    assert_completes_without_deadlock(|| {
         let phaser = Phaser::new();
         let waker = waker_on_drop({
             let phaser = phaser.clone();
@@ -675,9 +670,15 @@ async fn observer_waits_without_becoming_a_party() {
     let mut first = phaser.register_one().unwrap();
     let second = phaser.register_one().unwrap();
     let observer_phaser = phaser.clone();
-    let observer = tokio::spawn(async move { observer_phaser.wait(observed).await });
+    let (waiting, started) = oneshot::channel();
+    let observer = tokio::spawn(async move {
+        let mut wait = pin!(observer_phaser.wait(observed));
+        assert!(poll_once(wait.as_mut()).is_pending());
+        waiting.send(()).unwrap();
+        wait.await
+    });
 
-    tokio::task::yield_now().await;
+    started.await.unwrap();
     assert_eq!(phaser.registered_parties(), 2);
     first.arrive().unwrap();
     second.deregister().unwrap();
