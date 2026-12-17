@@ -131,7 +131,7 @@ github:
     - waitgroup
   enabled_merge_buttons:
     squash: true
-    squash_commit_message: PR_TITLE_AND_COMMIT_DETAILS
+    squash_commit_message: PR_TITLE
     merge: false
     rebase: false
   features:
