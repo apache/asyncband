@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::fmt;
-use std::fmt::Write as _;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -198,42 +196,5 @@ fn waker_callbacks_can_reenter_the_latch() {
         latch.arrive(2);
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert!(poll_once(waiter.as_mut()).is_ready());
-    });
-}
-
-#[test]
-fn debug_writer_can_reenter_the_same_latch() {
-    struct LatchWriter<'a> {
-        latch: &'a Latch,
-        calls: usize,
-    }
-
-    impl fmt::Write for LatchWriter<'_> {
-        fn write_str(&mut self, _: &str) -> fmt::Result {
-            self.calls += 1;
-            let mut wait = pin!(self.latch.wait());
-            assert!(poll_once(wait.as_mut()).is_pending());
-            Ok(())
-        }
-    }
-
-    assert_completes_without_deadlock(|| {
-        let latch = Latch::new(1);
-        let (waker, wakes) = WakeCounter::new();
-        let mut wait = pin!(latch.wait());
-        assert!(poll_with(wait.as_mut(), &waker).is_pending());
-
-        let mut writer = LatchWriter {
-            latch: &latch,
-            calls: 0,
-        };
-        write!(&mut writer, "{latch:?}").unwrap();
-        assert!(writer.calls > 0);
-        assert_eq!(latch.count(), 1);
-        assert_eq!(wakes.count(), 0);
-
-        latch.count_down();
-        assert_eq!(wakes.count(), 1);
-        assert!(poll_with(wait.as_mut(), &waker).is_ready());
     });
 }

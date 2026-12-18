@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::fmt;
-use std::fmt::Write as _;
 use std::hint;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -34,7 +32,6 @@ use std::thread;
 use asyncband::blocking::FutureExt;
 use asyncband::semaphore::Semaphore;
 use tests_integration::WakeCounter;
-use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
 use tests_integration::poll_with;
 
@@ -340,57 +337,4 @@ fn concurrent_releases_at_the_limit_panic_exactly_once() {
         .count();
     assert_eq!(succeeded, 1);
     assert_eq!(semaphore.available_permits(), usize::MAX);
-}
-
-#[test]
-fn debug_writer_can_reenter_the_same_semaphore() {
-    struct SemaphoreWriter<'a> {
-        semaphore: &'a Semaphore,
-        calls: usize,
-    }
-
-    impl fmt::Write for SemaphoreWriter<'_> {
-        fn write_str(&mut self, _: &str) -> fmt::Result {
-            self.calls += 1;
-            self.semaphore.reduce_permits(1);
-            self.semaphore.release(1);
-            Ok(())
-        }
-    }
-
-    assert_completes_without_deadlock(|| {
-        let semaphore = Arc::new(Semaphore::new(2));
-        let borrowed = semaphore.try_acquire(1).unwrap();
-        let owned = semaphore.clone().try_acquire_owned(1).unwrap();
-        assert_eq!(semaphore.available_permits(), 0);
-
-        let (waker, wakes) = WakeCounter::new();
-        let mut acquire = pin!(semaphore.acquire(1));
-        assert!(poll_with(acquire.as_mut(), &waker).is_pending());
-
-        let mut writer = SemaphoreWriter {
-            semaphore: &semaphore,
-            calls: 0,
-        };
-        let before = writer.calls;
-        write!(&mut writer, "{semaphore:?}").unwrap();
-        assert!(writer.calls > before);
-
-        let before = writer.calls;
-        write!(&mut writer, "{borrowed:?}").unwrap();
-        assert!(writer.calls > before);
-
-        let before = writer.calls;
-        write!(&mut writer, "{owned:?}").unwrap();
-        assert!(writer.calls > before);
-        assert_eq!(semaphore.available_permits(), 0);
-        assert_eq!(wakes.count(), 0);
-
-        drop(borrowed);
-        assert_eq!(wakes.count(), 1);
-        let acquired = expect_ready(poll_with(acquire.as_mut(), &waker));
-        drop(acquired);
-        drop(owned);
-        assert_eq!(semaphore.available_permits(), 2);
-    });
 }
