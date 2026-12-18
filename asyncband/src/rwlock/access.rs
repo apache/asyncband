@@ -315,6 +315,15 @@ impl<'a, T: ?Sized> ReadAccess<&'a RwLock<T>> {
         mem::forget(self);
         ReadAccess { owner: &lock.state }
     }
+
+    /// Transfers the acquired slot to an owned `Arc` without releasing it.
+    #[inline]
+    pub fn into_owned(self, owner: Arc<RwLock<T>>) -> ReadAccess<Arc<RwLock<T>>> {
+        // The new token takes over releasing the slot; forgetting this one avoids releasing it
+        // during the transfer.
+        mem::forget(self);
+        ReadAccess { owner }
+    }
 }
 
 impl<O: Owner> Drop for ReadAccess<O> {
@@ -377,6 +386,13 @@ impl<'a, T: ?Sized> WriteAccess<&'a RwLock<T>> {
             .take()
             .expect("write access token must own a lock");
         WriteAccess::new(&lock.state)
+    }
+
+    /// Transfers the acquired permits to an owned `Arc` without releasing them.
+    #[inline]
+    pub fn into_owned(mut self, owner: Arc<RwLock<T>>) -> WriteAccess<Arc<RwLock<T>>> {
+        self.owner.take();
+        WriteAccess::new(owner)
     }
 }
 

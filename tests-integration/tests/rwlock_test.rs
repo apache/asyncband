@@ -43,7 +43,7 @@ fn try_methods_respect_held_guards() {
     assert_eq!(*writer, 42);
 
     assert!(rwlock.try_read().is_none());
-    assert!(rwlock.clone().try_read_owned().is_none());
+    assert!(rwlock.try_read_owned().is_none());
 }
 
 #[test]

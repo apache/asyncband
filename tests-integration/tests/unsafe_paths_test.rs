@@ -57,7 +57,7 @@ fn mapped_mutex_guards_preserve_lock_ownership() {
     for fallible_projection in [false, true] {
         let mutex = Arc::new(Mutex::new(Some(vec![5, 6])));
         let weak = Arc::downgrade(&mutex);
-        let guard = mutex.clone().try_lock_owned().unwrap();
+        let guard = mutex.try_lock_owned().unwrap();
         let mapped = if fallible_projection {
             OwnedMutexGuard::filter_map(guard, Option::as_mut).unwrap()
         } else {
@@ -116,7 +116,7 @@ fn mapped_rwlock_guards_preserve_lock_ownership() {
         label: "owned".to_owned(),
     }));
     let weak = Arc::downgrade(&lock);
-    let write = lock.clone().try_write_owned().unwrap();
+    let write = lock.try_write_owned().unwrap();
     let mapped = OwnedRwLockWriteGuard::map(write, |data| &mut data.values);
     let mut mapped =
         OwnedMappedRwLockWriteGuard::filter_map(mapped, |values| values.first_mut()).unwrap();
@@ -125,7 +125,7 @@ fn mapped_rwlock_guards_preserve_lock_ownership() {
     assert!(lock.try_read().is_none());
     drop(mapped);
 
-    let read = lock.clone().try_read_owned().unwrap();
+    let read = lock.try_read_owned().unwrap();
     let mapped = OwnedRwLockReadGuard::map(read, |data| &data.label);
     let mapped =
         OwnedMappedRwLockReadGuard::filter_map(mapped, |label| label.strip_suffix("ed")).unwrap();
@@ -159,7 +159,7 @@ fn downgraded_shared_projection_preserves_interior_mutability() {
 fn owned_downgraded_shared_projection_preserves_interior_mutability() {
     let lock = Arc::new(RwLock::new(Some(sync::Mutex::new(0u8))));
     let weak = Arc::downgrade(&lock);
-    let mut write = lock.clone().try_write_owned().unwrap();
+    let mut write = lock.try_write_owned().unwrap();
     *write.as_mut().unwrap().get_mut().unwrap() = 1;
     let read = OwnedRwLockReadGuard::filter_map(write.downgrade(), Option::as_ref).unwrap();
 
