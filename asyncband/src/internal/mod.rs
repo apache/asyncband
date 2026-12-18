@@ -70,7 +70,7 @@ pub mod coalesce;
     feature = "waitgroup",
     feature = "watch",
 ))]
-// Some primitives use only shared access, leaving `Mutex::get_mut` unused.
+// Not every primitive uses `Mutex::try_lock` or `Mutex::get_mut`.
 #[allow(dead_code)]
 pub mod mutex;
 
