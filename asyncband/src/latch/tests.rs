@@ -17,8 +17,12 @@
 
 use std::pin::pin;
 use std::sync::atomic::AtomicU8;
+use std::sync::mpsc;
 use std::task::Wake;
 use std::task::Waker;
+use std::thread;
+#[cfg(not(miri))]
+use std::time::Duration;
 
 use super::*;
 
@@ -55,5 +59,34 @@ fn arrive_wakes_outside_waiter_lock() {
         probe.state.load(Ordering::Relaxed),
         2,
         "wake callback must run after releasing the waiter lock"
+    );
+}
+
+#[test]
+fn drop_wait_after_zero_skips_waiter_lock() {
+    let latch = Arc::new(Latch::new(1));
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wait = Box::pin(latch.clone().wait_owned());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+    latch.count_down();
+
+    let waiters = latch.waiters.lock();
+    let (done_tx, done_rx) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(wait);
+        let _ = done_tx.send(());
+    });
+
+    #[cfg(not(miri))]
+    let dropped = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+    #[cfg(miri)]
+    let dropped = done_rx.recv().is_ok();
+
+    drop(waiters);
+    dropper.join().unwrap();
+    assert!(
+        dropped,
+        "dropping a wait after zero must not block on the waiter lock"
     );
 }

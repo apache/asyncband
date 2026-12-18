@@ -156,6 +156,62 @@ fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
     assert!(waiting.as_mut().poll(&mut cx).is_ready());
 }
 
+#[test]
+fn permit_send_after_forgotten_recv_wakes_producer_and_releases_stale_waker() {
+    struct DropWaker(Arc<AtomicBool>);
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "waker records final drop rather than wake"
+    )]
+    impl Wake for DropWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropWaker {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (tx, mut rx) = bounded(1);
+    let stale_waker_dropped = Arc::new(AtomicBool::new(false));
+    let recv_waker = Waker::from(Arc::new(DropWaker(stale_waker_dropped.clone())));
+    let mut recv_cx = Context::from_waker(&recv_waker);
+
+    // Use the stack-allocated `Unpin` `Recv` so forgetting it does not leak a heap `Box` under
+    // Miri.
+    let mut recv = rx.wait_next();
+    assert!(Pin::new(&mut recv).poll(&mut recv_cx).is_pending());
+    drop(recv_waker);
+
+    mem::forget(recv);
+    drop(rx);
+    assert!(!stale_waker_dropped.load(Ordering::Acquire));
+
+    let permit = tx.try_reserve().unwrap();
+    let producer_wakes = Arc::new(WakeCount::default());
+    let producer_waker = Waker::from(producer_wakes.clone());
+    let mut producer_cx = Context::from_waker(&producer_waker);
+    let mut reserve = pin!(tx.reserve());
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_pending());
+
+    permit.send(1);
+    assert_eq!(producer_wakes.0.load(Ordering::Relaxed), 1);
+    assert!(stale_waker_dropped.load(Ordering::Acquire));
+    assert!(tx.shared.inner.lock().waiters.is_empty());
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_ready());
+}
+
 fn publish(log: &mut Backlog<u64>, value: u64) -> Option<u64> {
     let mut payload = Some(value);
     log.publish(&mut payload, Arc::new);
