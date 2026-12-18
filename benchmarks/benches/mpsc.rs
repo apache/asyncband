@@ -731,6 +731,25 @@ pub fn register(runner: &mut Runner) {
     );
 
     runner.compare(
+        "mpsc/unbounded/tasks-1p1c",
+        550,
+        implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
+            let runtime = multi_thread(WORKERS);
+            bencher.bench_local(|| {
+                let (tx, rx) = M::unbounded::<usize>();
+                run_queue_batch(
+                    &runtime,
+                    BATCH_MESSAGES,
+                    vec![tx],
+                    vec![rx],
+                    M::send_range_unbounded,
+                    M::drain_recv_unbounded,
+                );
+            });
+        }),
+    );
+
+    runner.compare(
         "mpsc/unbounded/tasks-4p1c",
         750,
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
