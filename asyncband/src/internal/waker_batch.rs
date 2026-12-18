@@ -79,17 +79,6 @@ impl WakerBatch {
     }
 }
 
-impl FromIterator<Waker> for WakerBatch {
-    #[inline]
-    fn from_iter<T: IntoIterator<Item = Waker>>(iter: T) -> Self {
-        let mut batch = Self::new();
-        for waker in iter {
-            batch.push(waker);
-        }
-        batch
-    }
-}
-
 impl Drop for WakerBatch {
     #[inline]
     fn drop(&mut self) {
@@ -165,7 +154,8 @@ mod tests {
             2 * STACK_SIZE + 1,
         ] {
             let log = log();
-            let mut batch: WakerBatch = (0..count).map(|id| waker(&log, id)).collect();
+            let mut batch = WakerBatch::new();
+            push_wakers(&mut batch, &log, count);
             batch.wake_all();
 
             assert_eq!(woken(&log), (0..count).collect::<Vec<_>>());
