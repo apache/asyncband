@@ -87,6 +87,10 @@ impl Semaphore {
     /// Returns `false` without mutating the count when fewer than `n` permits are present.
     #[inline]
     pub fn try_acquire(&self, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+
         let mut available = self.available_permits.load(Ordering::Acquire);
         loop {
             if available < n {
@@ -131,6 +135,9 @@ impl Semaphore {
     ///
     /// If fewer than `n` permits are available, a queue-head debt node consumes future releases.
     pub fn reduce_permits(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
         acquire_or_enqueue(self, n, PermitRequest::Debt);
     }
 

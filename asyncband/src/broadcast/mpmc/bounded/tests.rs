@@ -21,6 +21,8 @@
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::pin;
+use std::sync::atomic::AtomicBool;
+use std::task::Wake;
 use std::task::Waker;
 
 use super::*;
@@ -91,4 +93,50 @@ fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
     assert!(catch_unwind(AssertUnwindSafe(|| send.as_mut().poll(&mut noop_cx))).is_err());
     assert!(wakes.count() > 0);
     assert!(waiting.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn permit_send_after_forgotten_recv_wakes_producer_and_releases_stale_waker() {
+    struct DropWaker(Arc<AtomicBool>);
+
+    #[expect(
+        clippy::manual_noop_waker,
+        reason = "waker records final drop rather than wake"
+    )]
+    impl Wake for DropWaker {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropWaker {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let (tx, mut rx) = bounded(1);
+    let stale_waker_dropped = Arc::new(AtomicBool::new(false));
+    let recv_waker = Waker::from(Arc::new(DropWaker(stale_waker_dropped.clone())));
+    let mut recv_cx = Context::from_waker(&recv_waker);
+
+    // Use the stack-allocated `Unpin` `Recv` so forgetting it does not leak a heap `Box` under
+    // Miri.
+    let mut recv = rx.wait_next();
+    assert!(Pin::new(&mut recv).poll(&mut recv_cx).is_pending());
+    drop(recv_waker);
+
+    mem::forget(recv);
+    drop(rx);
+    assert!(!stale_waker_dropped.load(Ordering::Acquire));
+
+    let permit = tx.try_reserve().unwrap();
+    let (producer_waker, producer_wakes) = WakeCounter::new();
+    let mut producer_cx = Context::from_waker(&producer_waker);
+    let mut reserve = pin!(tx.reserve());
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_pending());
+
+    permit.send(1);
+    assert_eq!(producer_wakes.count(), 1);
+    assert!(stale_waker_dropped.load(Ordering::Acquire));
+    assert!(tx.shared.inner.lock().waiters.is_empty());
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_ready());
 }

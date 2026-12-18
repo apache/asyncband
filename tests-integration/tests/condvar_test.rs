@@ -250,6 +250,35 @@ fn wait_owned_reacquires_the_mutex() {
 }
 
 #[test]
+fn cancelling_notified_wait_owned_after_mutex_grant_passes_notify_one() {
+    let mutex = Arc::new(Mutex::new(()));
+    let condvar = Condvar::new();
+    let (first_waker, first_wakes) = WakeCounter::new();
+    let (second_waker, second_wakes) = WakeCounter::new();
+
+    let mut first = Box::pin(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+
+    let mut second = pin!(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    assert!(poll_with(second.as_mut(), &second_waker).is_pending());
+
+    let held = mutex.clone().try_lock_owned().unwrap();
+    condvar.notify_one();
+    assert_eq!(first_wakes.count(), 1);
+    assert_eq!(second_wakes.count(), 0);
+
+    // `first` advances into `mutex.lock_owned().await` holding `NotifyOneBaton`, then receives the
+    // mutex grant when `held` drops, but is cancelled before polling again.
+    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+    drop(held);
+    assert_eq!(first_wakes.count(), 2);
+
+    drop(first);
+    assert_eq!(second_wakes.count(), 1);
+    drop(expect_ready(poll_with(second.as_mut(), &second_waker)));
+}
+
+#[test]
 fn predicate_waits_support_unsized_state() {
     let mutex: Arc<Mutex<[u8]>> = Arc::new(Mutex::new([0, 0]));
     let condvar = Condvar::new();

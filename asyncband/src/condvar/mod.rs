@@ -378,7 +378,7 @@ where
                 drop(old_waker);
                 return Poll::Pending;
             }
-            WaitState::NotifiedOne => Some(NotifyOneBaton::new(this.condvar)),
+            WaitState::NotifiedOne => Some(NotifyOneBaton(this.condvar)),
             WaitState::NotifiedAll => None,
         };
 
@@ -415,26 +415,16 @@ impl<G> Drop for Wait<'_, G> {
 }
 
 /// Passes a selected notification onward if the wait is cancelled while reacquiring its mutex.
-struct NotifyOneBaton<'a> {
-    condvar: Option<&'a Condvar>,
-}
+struct NotifyOneBaton<'a>(&'a Condvar);
 
-impl<'a> NotifyOneBaton<'a> {
-    fn new(condvar: &'a Condvar) -> Self {
-        Self {
-            condvar: Some(condvar),
-        }
-    }
-
-    fn complete(mut self) {
-        self.condvar = None;
+impl NotifyOneBaton<'_> {
+    fn complete(self) {
+        mem::forget(self);
     }
 }
 
 impl Drop for NotifyOneBaton<'_> {
     fn drop(&mut self) {
-        if let Some(condvar) = self.condvar {
-            condvar.notify_one();
-        }
+        self.0.notify_one();
     }
 }
