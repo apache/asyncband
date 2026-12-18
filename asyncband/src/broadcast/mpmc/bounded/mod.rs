@@ -1095,13 +1095,19 @@ impl<T> Permit<'_, T> {
         } else {
             None
         };
-        let receiver_wakers = (!inner.waiters.is_empty()).then(|| inner.waiters.take_all());
-        drop(inner);
-        if let Some(waker) = sender_waker {
-            waker.wake();
-        }
-        if let Some(mut wakers) = receiver_wakers {
+        if !inner.waiters.is_empty() {
+            let mut wakers = WakerBatch::new();
+            inner.waiters.drain_into(&mut wakers);
+            drop(inner);
+            if let Some(waker) = sender_waker {
+                waker.wake();
+            }
             wakers.wake_all();
+        } else {
+            drop(inner);
+            if let Some(waker) = sender_waker {
+                waker.wake();
+            }
         }
         drop(unretained);
     }

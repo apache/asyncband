@@ -281,9 +281,16 @@ impl Latch {
     }
 
     fn unregister_waiter(&self, token: &mut Option<WakerToken>) {
-        let mut waiters = self.waiters.lock();
         if self.count() == 0 {
             // The terminal zero transition owns this registration or has already detached it.
+            *token = None;
+            return;
+        }
+
+        let mut waiters = self.waiters.lock();
+        if self.count() == 0 {
+            // A concurrent zero transition detaches the registrations under this same lock.
+            *token = None;
             return;
         }
 
