@@ -167,13 +167,22 @@ impl<T> Drop for Receiver<T> {
         // SAFETY: The live receiver guarantees that a dropped sender left allocation cleanup to
         // this side.
         let channel = unsafe { self.channel_ptr.as_ref() };
+        let disconnect = if matches!(channel.state.load(Ordering::Relaxed), EMPTY) {
+            channel.close_disconnect()
+        } else {
+            None
+        };
 
         // ORDERING: Bidirectional ownership handoff: `Release` publishes the receiver's final
         // access when the sender must reclaim the channel, while `Acquire` synchronizes
         // with a sender-published message or disconnection before receiver-side cleanup.
         match channel.state.swap(DISCONNECTED, Ordering::AcqRel) {
             // Sender is still alive; sender-side `send` or `drop` reclaims the empty channel.
-            EMPTY => {}
+            EMPTY => {
+                if let Some(disconnect) = disconnect {
+                    disconnect.close_and_wake();
+                }
+            }
             // Sender already published a message; drop both the payload and the channel.
             MESSAGE => {
                 // SAFETY: `MESSAGE` plus the swap's `Acquire` guarantees the initialized payload
@@ -309,11 +318,15 @@ impl<T> Drop for Recv<T> {
                 // The sender has not sent anything, nor is it dropped. Mark the receiver as
                 // dropped; the sender is responsible for deallocating the channel.
                 EMPTY => {
+                    let disconnect = channel.close_disconnect();
                     if channel
                         .state
                         .compare_exchange(EMPTY, DISCONNECTED, Ordering::Release, Ordering::Relaxed)
                         .is_ok()
                     {
+                        if let Some(disconnect) = disconnect {
+                            disconnect.close_and_wake();
+                        }
                         break;
                     }
                 }

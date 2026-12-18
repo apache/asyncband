@@ -23,28 +23,38 @@ use std::task::Waker;
 
 use super::*;
 
+struct ProbeWaker {
+    shared: Arc<Shared<usize>>,
+    state: AtomicU8,
+}
+
+impl ProbeWaker {
+    fn new(shared: Arc<Shared<usize>>) -> (Waker, Arc<Self>) {
+        let probe = Arc::new(Self {
+            shared,
+            state: AtomicU8::new(0),
+        });
+        (Waker::from(probe.clone()), probe)
+    }
+
+    fn state(&self) -> u8 {
+        self.state.load(Ordering::Relaxed)
+    }
+}
+
+impl Wake for ProbeWaker {
+    fn wake(self: Arc<Self>) {
+        // Terminal waits are lock-free, so reentering wait() cannot detect a held lock.
+        let unlocked = self.shared.waiters.try_lock().is_some();
+        // Record the result without panicking inside the callback: 0 means no wake.
+        self.state
+            .store(if unlocked { 2 } else { 1 }, Ordering::Relaxed);
+    }
+}
+
 fn assert_wakes_outside_waiter_lock(publish_value: bool) {
-    struct ProbeWaker {
-        shared: Arc<Shared<usize>>,
-        state: AtomicU8,
-    }
-
-    impl Wake for ProbeWaker {
-        fn wake(self: Arc<Self>) {
-            // Terminal waits are lock-free, so reentering wait() cannot detect a held lock.
-            let unlocked = self.shared.waiters.try_lock().is_some();
-            // Record the result without panicking inside the callback: 0 means no wake.
-            self.state
-                .store(if unlocked { 2 } else { 1 }, Ordering::Relaxed);
-        }
-    }
-
     let (completer, completion) = new::<usize>();
-    let probe = Arc::new(ProbeWaker {
-        shared: completion.shared.clone(),
-        state: AtomicU8::new(0),
-    });
-    let waker = Waker::from(probe.clone());
+    let (waker, probe) = ProbeWaker::new(completion.shared.clone());
     let mut cx = Context::from_waker(&waker);
     let mut wait = pin!(completion.wait());
     assert!(wait.as_mut().poll(&mut cx).is_pending());
@@ -56,7 +66,7 @@ fn assert_wakes_outside_waiter_lock(publish_value: bool) {
     }
 
     assert_eq!(
-        probe.state.load(Ordering::Relaxed),
+        probe.state(),
         2,
         "wake callback must run after releasing the waiter lock"
     );
@@ -70,4 +80,21 @@ fn complete_wakes_outside_waiter_lock() {
 #[test]
 fn abandonment_wakes_outside_waiter_lock() {
     assert_wakes_outside_waiter_lock(false);
+}
+
+#[test]
+fn disconnect_wakes_outside_waiter_lock() {
+    let (completer, completion) = new::<usize>();
+    let (waker, probe) = ProbeWaker::new(completion.shared.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = pin!(completer.disconnected());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+    drop(completion);
+
+    assert_eq!(
+        probe.state(),
+        2,
+        "disconnect wake callback must run after releasing the waiter lock"
+    );
 }

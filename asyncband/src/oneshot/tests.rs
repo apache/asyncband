@@ -26,8 +26,10 @@ use std::future::Future;
 use std::future::IntoFuture;
 use std::mem;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU8;
 use std::sync::mpsc;
 use std::task::Context;
+use std::task::Wake;
 use std::time::Duration;
 
 use super::*;
@@ -162,6 +164,101 @@ fn drop_transfers_cleanup_while_sender_owns_waker() {
     assert!(!receiver_owns_allocation);
     assert_eq!(message_drop_count.load(Ordering::Relaxed), 1);
     assert_eq!(WakerProbe::live_waker_count(&stored_probe), 1);
+}
+
+#[test]
+fn disconnect_registry_stays_unallocated_until_waiting() {
+    let (sender, receiver) = channel::<u32>();
+    // SAFETY: Both endpoints are live for the duration of this inspection.
+    let channel = unsafe { sender.channel_ptr().as_ref() };
+    assert!(channel.disconnect.get().is_none());
+
+    drop(receiver);
+    assert!(matches!(channel.disconnect.get(), Some(None)));
+
+    let (waker, _) = WakerProbe::new();
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = sender.disconnected();
+    assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
+    assert!(matches!(channel.disconnect.get(), Some(None)));
+}
+
+#[test]
+fn disconnected_yields_during_receiver_seal_window() {
+    let (sender, receiver) = channel::<u32>();
+    // SAFETY: Both endpoints are live until the simulated receiver drop transitions to
+    // DISCONNECTED.
+    let channel = unsafe { sender.channel_ptr().as_ref() };
+    assert!(channel.close_disconnect().is_none());
+
+    let (waker, probe) = WakerProbe::new();
+    let mut cx = Context::from_waker(&waker);
+    let mut wait = sender.disconnected();
+    assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
+    assert_eq!(probe.wake_count(), 1);
+
+    // Finish the simulated receiver teardown so the sender owns deallocation cleanly.
+    mem::forget(receiver);
+    assert_eq!(channel.state.swap(DISCONNECTED, Ordering::AcqRel), EMPTY);
+    assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
+    assert!(sender.is_disconnected());
+}
+
+#[test]
+fn disconnect_wakes_outside_waiter_lock() {
+    struct ProbeWaker {
+        disconnect: Arc<DisconnectWaiters>,
+        state: AtomicU8,
+    }
+
+    impl Wake for ProbeWaker {
+        fn wake(self: Arc<Self>) {
+            // Terminal `Sender::disconnected` is lock-free, so reentering it cannot detect a held
+            // `DisconnectWaiters` lock.
+            let unlocked = self.disconnect.state.try_lock().is_some();
+            self.state
+                .store(if unlocked { 2 } else { 1 }, Ordering::Relaxed);
+        }
+    }
+
+    for poll_recv_first in [false, true] {
+        let (sender, receiver) = channel::<u32>();
+        let mut wait = sender.disconnected();
+        let (initial_waker, _) = WakerProbe::new();
+        let mut initial_cx = Context::from_waker(&initial_waker);
+        assert_eq!(Pin::new(&mut wait).poll(&mut initial_cx), Poll::Pending);
+
+        // SAFETY: Both endpoints are live and `poll` initialized `channel.disconnect`.
+        let disconnect = unsafe { sender.channel_ptr().as_ref() }
+            .disconnect
+            .get()
+            .and_then(|entry| entry.as_ref())
+            .expect("waiting sender must initialize disconnect registry")
+            .clone();
+        let probe = Arc::new(ProbeWaker {
+            disconnect,
+            state: AtomicU8::new(0),
+        });
+        let probe_waker = Waker::from(probe.clone());
+        let mut probe_cx = Context::from_waker(&probe_waker);
+        assert_eq!(Pin::new(&mut wait).poll(&mut probe_cx), Poll::Pending);
+
+        if poll_recv_first {
+            let mut recv = receiver.into_future();
+            let (recv_waker, _) = WakerProbe::new();
+            let mut recv_cx = Context::from_waker(&recv_waker);
+            assert_eq!(Pin::new(&mut recv).poll(&mut recv_cx), Poll::Pending);
+            drop(recv);
+        } else {
+            drop(receiver);
+        }
+
+        assert_eq!(
+            probe.state.load(Ordering::Relaxed),
+            2,
+            "disconnect wake callback must run after releasing the waiter lock"
+        );
+    }
 }
 
 mod support {

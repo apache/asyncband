@@ -16,7 +16,10 @@
 // under the License.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
+#[cfg(doc)]
+use std::task::Poll;
 
 use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
@@ -104,6 +107,21 @@ impl<T> UnboundedSender<T> {
     /// ```
     pub fn is_disconnected(&self) -> bool {
         !self.shared.has_receivers()
+    }
+
+    /// Waits until every receiver has been dropped.
+    ///
+    /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
+    /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
+    /// continue to return `Poll::Ready(())`. Once this completes, every later [`send`](Self::send)
+    /// fails with a disconnection error.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future unregisters only this wait without changing queue state or other
+    /// senders.
+    pub fn disconnected(&self) -> impl Future<Output = ()> {
+        self.shared.disconnected()
     }
 }
 

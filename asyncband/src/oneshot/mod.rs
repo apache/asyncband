@@ -83,13 +83,20 @@
 //! before selecting and borrow the resulting future as `&mut Recv`.
 
 use std::cell::UnsafeCell;
+use std::mem;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::fence;
 use std::task::Poll;
 use std::task::Waker;
+
+use crate::internal::mutex::Mutex;
+use crate::internal::wakerset::WakerSet;
+use crate::internal::wakerset::WakerToken;
 
 mod receiver;
 pub use self::receiver::Receiver;
@@ -144,6 +151,9 @@ pub(crate) struct Channel<T> {
     state: AtomicU8,
     message: UnsafeCell<MaybeUninit<T>>,
     waker: UnsafeCell<MaybeUninit<Waker>>,
+    // Lazily populated only when `Sender::disconnected` waits (`Some`) or sealed on receiver
+    // drop before publishing `DISCONNECTED` (`None`).
+    disconnect: OnceLock<Option<Arc<DisconnectWaiters>>>,
 }
 
 impl<T> Channel<T> {
@@ -152,7 +162,14 @@ impl<T> Channel<T> {
             state: AtomicU8::new(EMPTY),
             message: UnsafeCell::new(MaybeUninit::uninit()),
             waker: UnsafeCell::new(MaybeUninit::uninit()),
+            disconnect: OnceLock::new(),
         }
+    }
+
+    /// Seals the disconnect waiter registry before transitioning `state` to `DISCONNECTED` and
+    /// returns an owned handle to wake any registered waiters after releasing the channel.
+    fn close_disconnect(&self) -> Option<Arc<DisconnectWaiters>> {
+        self.disconnect.get_or_init(|| None).clone()
     }
 
     /// Returns a shared reference to the initialized message.
@@ -393,6 +410,57 @@ impl<T> Channel<T> {
 
             (waker, false)
         }
+    }
+}
+
+struct DisconnectState {
+    closed: bool,
+    waiters: WakerSet,
+}
+
+struct DisconnectWaiters {
+    state: Mutex<DisconnectState>,
+}
+
+impl DisconnectWaiters {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(DisconnectState {
+                closed: false,
+                waiters: WakerSet::new(),
+            }),
+        }
+    }
+
+    fn poll(&self, token: &mut Option<WakerToken>, waker: &Waker) -> Poll<()> {
+        let mut state = self.state.lock();
+        if state.closed {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let retired = state.waiters.register(token, waker);
+        drop(state);
+        drop(retired);
+        Poll::Pending
+    }
+
+    fn unregister(&self, token: &mut Option<WakerToken>) {
+        let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
+        let waker = state.waiters.unregister(token);
+        drop(state);
+        drop(waker);
+    }
+
+    fn close_and_wake(&self) {
+        let waiters = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            mem::take(&mut state.waiters)
+        };
+        waiters.wake_all();
     }
 }
 

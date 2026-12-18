@@ -51,14 +51,19 @@ impl<T> fmt::Debug for UnboundedReceiver<T> {
 impl<T> Drop for UnboundedReceiver<T> {
     fn drop(&mut self) {
         let batch = mem::take(self.batch.get_mut());
-        let (buffer, waker) = {
+        let (buffer, waker, disconnect_waiters) = {
             let mut state = self.shared.lock();
             state.receiver = false;
             (
                 mem::replace(&mut state.buffer, Buffer::new()),
                 state.recv_waker.take(),
+                state.disconnect_waiters.take(),
             )
         };
+        // Notify disconnect waiters before destroying buffered values, whose destructors may panic.
+        if let Some(disconnect_waiters) = disconnect_waiters {
+            disconnect_waiters.wake_all();
+        }
         // Destructors may send again. A waker may also own a sender and form an ownership cycle.
         drop((batch, buffer, waker));
     }
