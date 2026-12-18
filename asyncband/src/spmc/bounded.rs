@@ -187,8 +187,7 @@ impl<T> BoundedSender<T> {
     /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
     /// continue to return `Poll::Ready(())`. Once this completes, every later [`send`](Self::send),
     /// [`try_send`](Self::try_send), [`reserve`](Self::reserve), or
-    /// [`try_reserve`](Self::try_reserve) fails with a disconnection error, as does
-    /// [`Permit::send`] on a permit reserved earlier.
+    /// [`try_reserve`](Self::try_reserve) fails with a disconnection error.
     ///
     /// # Cancellation
     ///

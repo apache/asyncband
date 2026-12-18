@@ -111,12 +111,17 @@ impl<T> Shared<T> {
         (self.observers.load(Ordering::Acquire) & OBSERVER_COUNT_MASK) != 0
     }
 
-    fn finish(&self, result: Option<T>) -> WakerSet {
-        let mut waiters = self.waiters.lock();
-        // Detach registrations before publishing completion to lock-free observers.
-        let wakers = mem::take(&mut waiters.observers);
-        assert!(self.result.set(result).is_ok());
-        wakers
+    fn finish(&self, result: Option<T>) {
+        let (wakers, disconnect) = {
+            let mut waiters = self.waiters.lock();
+            // Detach registrations before publishing completion to lock-free observers.
+            let wakers = mem::take(&mut waiters.observers);
+            let disconnect = waiters.disconnect.take();
+            assert!(self.result.set(result).is_ok());
+            (wakers, disconnect)
+        };
+        wakers.wake_all();
+        drop(disconnect);
     }
 }
 
@@ -169,7 +174,7 @@ impl<T> Completer<T> {
         if !shared.has_observers() {
             return Err(value);
         }
-        shared.finish(Some(value)).wake_all();
+        shared.finish(Some(value));
         Ok(())
     }
 
@@ -226,7 +231,7 @@ impl<T> Drop for Completer<T> {
         if !shared.has_observers() {
             return;
         }
-        shared.finish(None).wake_all();
+        shared.finish(None);
     }
 }
 

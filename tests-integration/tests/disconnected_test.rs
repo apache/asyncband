@@ -17,6 +17,7 @@
 
 use std::future::Future;
 use std::future::IntoFuture;
+use std::mem;
 #[cfg(panic = "unwind")]
 use std::panic::AssertUnwindSafe;
 #[cfg(panic = "unwind")]
@@ -220,8 +221,9 @@ fn verify_endpoint<E: Endpoint>() {
         let mut wait = sender.disconnected();
         assert!(poll_with(Pin::new(&mut wait), &old_waker).is_pending());
         drop(old_waker);
-        let (replacement, _) = WakeCounter::new();
+        let (replacement, replacement_wakes) = WakeCounter::new();
         assert!(poll_with(Pin::new(&mut wait), &replacement).is_pending());
+        assert_eq!(replacement_wakes.count(), 1);
         assert!(sender.is_disconnected());
         assert_eq!(poll_once(Pin::new(&mut wait)), Poll::Ready(()));
 
@@ -290,6 +292,18 @@ fn oneshot_polled_recv_drop_wakes_and_cancel_keeps_endpoints_live() {
     drop(wait);
     completer.complete(9).unwrap();
     assert_eq!(completion.get(), Some(Ok(&9)));
+
+    let (completer, completion) = completion::new();
+    let (leaked_waker, leaked_wakes) = WakeCounter::new();
+    let leaked_baseline = Arc::strong_count(&leaked_wakes);
+    let mut wait = completer.disconnected();
+    assert!(poll_with(Pin::new(&mut wait), &leaked_waker).is_pending());
+    mem::forget(wait);
+    completer.complete(11).unwrap();
+    assert_eq!(Arc::strong_count(&leaked_wakes), leaked_baseline);
+    assert_eq!(completion.get(), Some(Ok(&11)));
+    drop(completion);
+    assert_eq!(leaked_wakes.count(), 0);
 
     for _ in 0..if cfg!(miri) { 16 } else { 200 } {
         let (tx, rx) = oneshot::channel::<usize>();
