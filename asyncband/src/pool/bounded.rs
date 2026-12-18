@@ -165,22 +165,27 @@ pub struct Pool<M: ManageObject> {
     core: PoolCore<M::Object, M>,
 }
 
-impl<M> fmt::Debug for Pool<M>
-where
-    M: ManageObject,
-    M::Object: fmt::Debug,
-{
+impl<M: ManageObject> fmt::Debug for Pool<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = PoolConfig {
             max_size: self.max_size,
             queue_strategy: self.core.queue_strategy,
             recycle_cancelled_strategy: self.core.recycle_cancelled_strategy,
         };
-        f.debug_struct("Pool")
-            .field("slots", &self.core.slots)
-            .field("config", &config)
-            .field("permits", &self.permits)
-            .finish()
+        let status = self.core.slots.try_lock().map(|slots| PoolStatus {
+            max_size: self.max_size,
+            current_size: slots.current_size(),
+            idle_count: slots.idle_count(),
+        });
+        let mut debug = f.debug_struct("Pool");
+        debug.field("config", &config);
+        match status {
+            Some(status) => debug.field("status", &status),
+            None => debug.field("status", &format_args!("<locked>")),
+        };
+        debug
+            .field("available_permits", &self.permits.available_permits())
+            .finish_non_exhaustive()
     }
 }
 
