@@ -24,6 +24,7 @@
 // Upstream source:
 // https://github.com/tokio-rs/tokio/blob/bb9d57017e100985f86d8ca41ac105ee9140423e/tokio/src/sync/batch_semaphore.rs
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::MutexGuard;
@@ -41,7 +42,6 @@ use crate::internal::waitlist::WaiterId;
 use crate::internal::waker_batch::WakerBatch;
 
 /// The internal semaphore that provides low-level async primitives.
-#[derive(Debug)]
 pub struct Semaphore {
     /// Permits currently available without waiting.
     available_permits: AtomicUsize,
@@ -52,7 +52,14 @@ pub struct Semaphore {
     waiters: Mutex<WaitList<WaitNode>>,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for Semaphore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Semaphore")
+            .field("available_permits", &self.available_permits())
+            .finish_non_exhaustive()
+    }
+}
+
 struct WaitNode {
     /// Permits still needed to satisfy the acquisition or repay the queued permit debt.
     needed_permits: usize,
