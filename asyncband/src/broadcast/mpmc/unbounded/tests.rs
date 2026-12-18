@@ -212,12 +212,15 @@ fn draining_after_sender_disconnect_reclaims_all_segments_immediately() {
 #[test]
 fn layout_holds_across_payload_size_table() {
     fn check_payload<T>() {
+        let wake_token_size =
+            (size_of::<u64>() + size_of::<usize>()).next_multiple_of(align_of::<u64>());
+        let subscription_size = (size_of::<u64>() + 2 * size_of::<usize>() + wake_token_size)
+            .next_multiple_of(align_of::<u64>());
+        let receiver_size =
+            (subscription_size + size_of::<usize>()).next_multiple_of(align_of::<u64>());
         assert_eq!(size_of::<MsgSlot<T>>(), 2 * size_of::<usize>());
         assert_eq!(size_of::<UnboundedSender<T>>(), 2 * size_of::<usize>());
-        assert_eq!(
-            size_of::<UnboundedReceiver<T>>(),
-            4 * size_of::<usize>() + 16
-        );
+        assert_eq!(size_of::<UnboundedReceiver<T>>(), receiver_size);
         assert_eq!(size_of::<RecvShared<'_, T>>(), size_of::<usize>());
         assert_eq!(size_of::<RecvCloned<'_, T>>(), size_of::<usize>());
         assert!(align_of::<Shared<T>>() <= 16);

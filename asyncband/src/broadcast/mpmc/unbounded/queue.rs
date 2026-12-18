@@ -172,13 +172,24 @@ impl<T> MsgSlot<T> {
         }
     }
 
+    /// Reclaims one unread receiver's share of an initialized slot, returning the payload if this
+    /// caller decrements the remaining reader count to zero.
+    ///
+    /// # Safety
+    ///
+    /// `state` must be a non-zero value loaded with `Ordering::Acquire` from `self.state`, and the
+    /// caller must own one unread reference counted in `self.state`.
     #[inline]
     unsafe fn reclaim_unread(&self, state: usize) -> Option<Arc<T>> {
         if state == 1 {
+            // SAFETY: `state == 1` loaded with `Acquire` proves this caller is the last reader
+            // and synchronizes with the publisher's write and all prior readers' clones.
             let msg = unsafe { (*self.msg.get()).assume_init_read() };
             self.state.store(0, Ordering::Relaxed);
             Some(msg)
         } else if self.state.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // SAFETY: `AcqRel` decrement to 0 synchronizes with every prior reader's clone, so
+            // this caller now has exclusive ownership of the initialized `Arc<T>`.
             Some(unsafe { (*self.msg.get()).assume_init_read() })
         } else {
             None
@@ -262,8 +273,8 @@ struct WriterState {
     waiting: usize,
 }
 
-/// Reader-biased sharded reader-writer lock that avoids reader cache-line contention across
-/// concurrent publishers while giving subscription updates and anchor advances exclusive access.
+/// Sharded reader-writer lock that avoids reader cache-line contention across concurrent
+/// publishers while blocking new fast-path readers once a writer starts draining.
 #[repr(C)]
 struct ShardedRwLock<T> {
     writer_state: Mutex<WriterState>,
@@ -527,6 +538,9 @@ pub struct Shared<T> {
     pub wake: BroadcastWake,
 }
 
+// SAFETY: `Shared<T>` distributes `Arc<T>` clones to receivers and reclaims unread `Arc<T>` slots
+// on drop. `T: Send + Sync` ensures `Arc<T>` is `Send + Sync`, and slot reads/writes synchronize
+// via per-slot `AtomicUsize` state transitions and `ShardedRwLock`.
 unsafe impl<T: Send + Sync> Send for Shared<T> {}
 unsafe impl<T: Send + Sync> Sync for Shared<T> {}
 impl<T> UnwindSafe for Shared<T> {}
@@ -679,8 +693,15 @@ impl<T> Shared<T> {
         }
     }
 
+    /// Initializes an empty message slot and publishes it to `live_rcvs` receivers.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold exclusive write ownership of `slot` (its version was uniquely claimed
+    /// and never written before) and `live_rcvs` must be non-zero.
     #[inline(always)]
-    fn write_slot(slot: &MsgSlot<T>, live_rcvs: usize, arc_msg: Arc<T>) {
+    unsafe fn write_slot(slot: &MsgSlot<T>, live_rcvs: usize, arc_msg: Arc<T>) {
+        // SAFETY: Caller guarantees exclusive write access to this write-once slot.
         unsafe { (*slot.msg.get()).write(arc_msg) };
         slot.state.store(live_rcvs, Ordering::SeqCst);
     }
@@ -707,13 +728,15 @@ impl<T> Shared<T> {
             let seg = unsafe { &*ptr };
             let offset = version.wrapping_sub(seg.base);
             if offset < SEG_CAP as u64 {
-                Self::write_slot(&seg.slots[offset as usize], live_rcvs, arc_msg);
+                // SAFETY: `version` was uniquely claimed and maps to `seg.slots[offset]`.
+                unsafe { Self::write_slot(&seg.slots[offset as usize], live_rcvs, arc_msg) };
                 drop(state);
                 self.wake.notify_if_waiting();
                 return;
             }
         } else if version < INLINE_CAP as u64 {
-            Self::write_slot(&self.first_slots[version as usize], live_rcvs, arc_msg);
+            // SAFETY: `version < INLINE_CAP` was uniquely claimed and maps to `first_slots[version]`.
+            unsafe { Self::write_slot(&self.first_slots[version as usize], live_rcvs, arc_msg) };
             drop(state);
             self.wake.notify_if_waiting();
             return;
@@ -791,11 +814,14 @@ impl<T> Shared<T> {
                         .get()
                         .expect("segments between anchor_seg and tail_ptr must be linked");
                 }
-                Self::write_slot(
-                    &back.slots[(version - back.base) as usize],
-                    live_rcvs,
-                    arc_msg,
-                );
+                // SAFETY: `version` was uniquely claimed and belongs to `back`.
+                unsafe {
+                    Self::write_slot(
+                        &back.slots[(version - back.base) as usize],
+                        live_rcvs,
+                        arc_msg,
+                    );
+                }
                 return None;
             }
             seg.next_or_init(self)
@@ -805,6 +831,7 @@ impl<T> Shared<T> {
             cur = cur.next_or_init(self);
         }
         let target_base = cur.base;
+        let mut advanced_tail = false;
         if !ptr.is_null() {
             let target_ptr = Arc::as_ptr(&cur).cast_mut();
             let mut tip = ptr;
@@ -817,22 +844,30 @@ impl<T> Shared<T> {
                     Ordering::Release,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break,
+                    Ok(_) => {
+                        advanced_tail = true;
+                        break;
+                    }
                     Err(actual) => tip = actual,
                 }
             }
         }
-        Self::write_slot(
-            &cur.slots[(version - cur.base) as usize],
-            live_rcvs,
-            arc_msg,
-        );
+        // SAFETY: `version` was uniquely claimed and belongs to `cur`.
+        unsafe {
+            Self::write_slot(
+                &cur.slots[(version - cur.base) as usize],
+                live_rcvs,
+                arc_msg,
+            );
+        }
 
         if ptr.is_null() {
             return (version == INLINE_CAP as u64 || (version as usize & SEG_MASK) == 0)
                 .then_some(u64::MAX);
         }
-        ((version as usize & SEG_MASK) == 0).then(|| {
+        // Trigger anchor advancement from the publisher that won the `tail_ptr` CAS so a preempted
+        // boundary-0 publisher taking the fast path later cannot silently drop the trigger.
+        advanced_tail.then(|| {
             let anchor_base = state.anchor_seg.as_ref().map_or(0, |a| a.base);
             target_base.saturating_sub(anchor_base)
         })
@@ -852,7 +887,7 @@ impl<T> Shared<T> {
         let new_anchor = match state.anchor_seg.as_ref() {
             Some(cur) => {
                 let tip = self.tail_ptr.load(Ordering::Acquire);
-                let mut walked = cur.clone();
+                let mut walked = cur;
                 if !tip.is_null() {
                     // SAFETY: `WriteGuard` excludes all publishers and `tip` is reachable from
                     // `state.anchor_seg`.
@@ -861,31 +896,37 @@ impl<T> Shared<T> {
                         walked = walked
                             .next
                             .get()
-                            .expect("tail_ptr must be reachable from anchor_seg")
-                            .clone();
+                            .expect("tail_ptr must be reachable from anchor_seg");
                     }
                 }
                 if walked.base <= cur.base {
                     return;
                 }
-                walked
+                walked.clone()
             }
             None => {
-                let Some(mut walked) = self.first_next.lock().clone() else {
-                    return;
+                let first = {
+                    let Some(first) = self.first_next.lock().clone() else {
+                        return;
+                    };
+                    first
                 };
+                let mut walked = &first;
                 while let Some(next) = walked.next.get() {
-                    walked = next.clone();
+                    walked = next;
                 }
-                walked
+                walked.clone()
             }
         };
 
+        // Publish non-null `tail_ptr` (`SeqCst`) before checking `inline_subs` (`SeqCst`) so a
+        // concurrent `advance_receiver_seg` clearing the last inline subscriber cannot miss both
+        // `tail_ptr != null` and our `first_next` cleanup.
         self.tail_ptr
-            .store(Arc::as_ptr(&new_anchor).cast_mut(), Ordering::Release);
+            .store(Arc::as_ptr(&new_anchor).cast_mut(), Ordering::SeqCst);
         let old_anchor = state.anchor_seg.replace(new_anchor);
         self.has_heap_segs.store(true, Ordering::SeqCst);
-        let old_first = if self.inline_subs.load(Ordering::Acquire) == 0 {
+        let old_first = if self.inline_subs.load(Ordering::SeqCst) == 0 {
             self.first_next.lock().take()
         } else {
             None
@@ -941,10 +982,13 @@ impl<T> Shared<T> {
                 .as_ref()
                 .is_none_or(|existing| cur.base > existing.base)
             {
+                // Pair `SeqCst` publication of `tail_ptr` with `inline_subs` load so a concurrent
+                // `advance_receiver_seg` dropping the last inline subscriber always cleans up
+                // `first_next` if we observe `inline_subs > 0`.
                 self.tail_ptr
-                    .store(Arc::as_ptr(&cur).cast_mut(), Ordering::Release);
+                    .store(Arc::as_ptr(&cur).cast_mut(), Ordering::SeqCst);
                 let old_anchor = state.anchor_seg.replace(cur.clone());
-                let old_first = if self.inline_subs.load(Ordering::Acquire) == 0 {
+                let old_first = if self.inline_subs.load(Ordering::SeqCst) == 0 {
                     self.first_next.lock().take()
                 } else {
                     None
@@ -1055,6 +1099,8 @@ impl<T> Shared<T> {
                 if slot_state == 0 {
                     slot_state = self.wait_for_inflight_slot(slot);
                 }
+                // SAFETY: `slot_state` is non-zero and loaded with `Acquire`, and this dropped
+                // receiver owned one unread share of `slot`.
                 if let Some(msg) = unsafe { slot.reclaim_unread(slot_state) } {
                     reclaimed.push(msg);
                 }
@@ -1078,6 +1124,8 @@ impl<T> Shared<T> {
     #[inline(always)]
     pub fn try_recv(&self, sub: &mut Subscription<T>) -> Result<Received<T>, TryRecvError> {
         let cur_ver = sub.cursor;
+        // SAFETY: `sub.slot_ptr` points into `self.first_slots`, `self.detached_slot`, or the
+        // `Arc<Segment<T>>` kept alive in `sub.seg`.
         let slot = unsafe { sub.slot_ptr.as_ref() };
         let mut state = slot.state.load(Ordering::Acquire);
         if state == 0 {
@@ -1120,6 +1168,8 @@ impl<T> Shared<T> {
     ) -> Poll<Result<Received<T>, RecvError>> {
         loop {
             let cur_ver = sub.cursor;
+            // SAFETY: `sub.slot_ptr` points into `self.first_slots`, `self.detached_slot`, or the
+            // `Arc<Segment<T>>` kept alive in `sub.seg`.
             let slot = unsafe { sub.slot_ptr.as_ref() };
             let state = slot.state.load(Ordering::Acquire);
             if state != 0 {
@@ -1157,12 +1207,19 @@ impl<T> Shared<T> {
         state: usize,
     ) -> Received<T> {
         let (msg, reclaimed) = if state == 1 {
+            // SAFETY: `state == 1` loaded with `Acquire` proves this receiver is the sole
+            // remaining reader of `slot` and synchronizes with the publisher's write and all prior
+            // readers' clones.
             let msg = unsafe { ManuallyDrop::new((*slot.msg.get()).assume_init_read()) };
             slot.state.store(0, Ordering::Relaxed);
             (msg, true)
         } else {
+            // SAFETY: `state > 1` loaded with `Acquire` guarantees the slot is initialized and
+            // remains live until this receiver decrements `slot.state`.
             let msg = unsafe { ManuallyDrop::new((*slot.msg.get()).assume_init_ref().clone()) };
             if slot.state.fetch_sub(1, Ordering::AcqRel) == 1 {
+                // SAFETY: `AcqRel` decrement to 0 synchronizes with every prior reader's clone,
+                // granting exclusive ownership to drop the slot's stored `Arc<T>`.
                 unsafe { (*slot.msg.get()).assume_init_drop() };
                 (msg, true)
             } else {
@@ -1177,6 +1234,7 @@ impl<T> Shared<T> {
         }
 
         if (next_ver as usize & SEG_MASK) != 0 && next_ver != INLINE_CAP as u64 {
+            // SAFETY: `next_ver` stays within the same inline or heap segment array.
             sub.slot_ptr = unsafe { sub.slot_ptr.add(1) };
             if reclaimed && self.senders.load(Ordering::Relaxed) == 0 {
                 self.maybe_detach_drained_disconnected(sub, next_ver);
@@ -1250,16 +1308,15 @@ impl<T> Shared<T> {
         sub.seg = Some(next);
 
         if self.inline_subs.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // Never block or yield inside `poll_recv`; if a publisher holds a read guard, the next
-            // anchor advance or `drop_receiver` clears `first_next`.
-            let old_first = if self.senders.load(Ordering::SeqCst) == 0 {
+            // Never block inside `poll_recv`. Once all senders are gone or `tail_ptr` is non-null
+            // (published under `WriteGuard` after draining any publisher that observed a null
+            // `tail_ptr`), no publisher or subscriber reads `first_next` again. Pairing `SeqCst`
+            // here with `tail_ptr.store(SeqCst)` + `inline_subs.load(SeqCst)` in
+            // `maybe_advance_anchor` and `subscribe` guarantees `first_next` is always cleared.
+            let old_first = if self.senders.load(Ordering::SeqCst) == 0
+                || !self.tail_ptr.load(Ordering::SeqCst).is_null()
+            {
                 self.first_next.lock().take()
-            } else if let Some(state) = self.state.try_write() {
-                if self.inline_subs.load(Ordering::Acquire) == 0 && state.anchor_seg.is_some() {
-                    self.first_next.lock().take()
-                } else {
-                    None
-                }
             } else {
                 None
             };
@@ -1313,8 +1370,8 @@ impl<T> Shared<T> {
             };
             &seg.slots[(version - seg.base) as usize]
         };
-        unsafe { (*slot.msg.get()).write(Arc::new(msg)) };
-        slot.state.store(live_rcvs, Ordering::SeqCst);
+        // SAFETY: `version` was uniquely claimed by `begin_inflight_publish_for_test`.
+        unsafe { Self::write_slot(slot, live_rcvs, Arc::new(msg)) };
         drop(state);
         self.wake.notify_if_waiting();
     }
@@ -1399,5 +1456,60 @@ mod tests {
         });
 
         assert_eq!(*lock.read(0), 2 * rounds);
+    }
+
+    #[test]
+    fn boundary_tail_cas_winner_advances_anchor_even_when_slot_zero_is_delayed() {
+        let (shared, mut sub) = Shared::<usize>::channel();
+        for i in 0..SEG_CAP {
+            shared.send(0, i);
+        }
+        assert_eq!(shared.state.read(0).anchor_seg.as_ref().unwrap().base, 0);
+
+        // Preempt the boundary-0 publisher (`version == SEG_CAP`) before it loads `tail_ptr`, then
+        // let a peer publish `SEG_CAP + 1` and win the `tail_ptr` CAS onto segment `SEG_CAP`.
+        let (boundary_ver, live_rcvs) = shared.begin_inflight_publish_for_test();
+        assert_eq!(boundary_ver, SEG_CAP as u64);
+        shared.send(1, SEG_CAP + 1);
+        shared.finish_inflight_publish_for_test(boundary_ver, live_rcvs, SEG_CAP);
+
+        for expected in 0..=(SEG_CAP + 1) {
+            assert_eq!(*shared.try_recv(&mut sub).unwrap().msg, expected);
+        }
+        assert_eq!(shared.retained_message_count(), 0);
+        assert_eq!(
+            shared.state.read(0).anchor_seg.as_ref().unwrap().base,
+            SEG_CAP as u64
+        );
+        assert_eq!(shared.buffer_capacity(), SEG_CAP);
+        shared.drop_receiver(&mut sub);
+        shared.drop_sender();
+    }
+
+    #[test]
+    fn advancing_last_inline_receiver_under_active_reader_still_clears_first_next() {
+        let (shared, mut sub) = Shared::<usize>::channel();
+        let total = SEG_CAP * 2 + 1;
+        for i in 0..total {
+            shared.send(0, i);
+        }
+        for i in 0..(INLINE_CAP - 1) {
+            assert_eq!(*shared.try_recv(&mut sub).unwrap().msg, i);
+        }
+
+        // Hold a publisher `ReadGuard` while the sole inline receiver steps past slot 7 so
+        // `state.try_write()` would fail; `first_next` must still be cleared via `tail_ptr`.
+        let publisher_read = shared.state.read(0);
+        assert_eq!(*shared.try_recv(&mut sub).unwrap().msg, INLINE_CAP - 1);
+        assert!(shared.first_next.lock().is_none());
+        drop(publisher_read);
+
+        for i in INLINE_CAP..total {
+            assert_eq!(*shared.try_recv(&mut sub).unwrap().msg, i);
+        }
+        assert_eq!(shared.retained_message_count(), 0);
+        assert_eq!(shared.buffer_capacity(), SEG_CAP);
+        shared.drop_receiver(&mut sub);
+        shared.drop_sender();
     }
 }
