@@ -129,9 +129,9 @@ unsafe impl<T: Send + Sync, Fut: Send, F: Send> Sync for LazyCell<T, Fut, F> {}
 // Keep mutually exclusive phases in an enum so an inline future shares storage with its
 // initializer instead of making the cell large enough to hold both at once.
 enum State<F, Fut> {
-    Initializer(Option<F>),
+    Initializer(F),
     Attempt(Fut),
-    Complete,
+    Empty,
 }
 
 impl<T, Fut, F> LazyCell<T, Fut, F> {
@@ -173,7 +173,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
     {
         Self {
             value: ValueCell::empty(),
-            state: UnsafeCell::new(State::Initializer(Some(initializer))),
+            state: UnsafeCell::new(State::Initializer(initializer)),
             once: OnceState::new(false),
             poisoned: AtomicBool::new(false),
         }
@@ -425,16 +425,16 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
-    // SAFETY: The initializer is not structurally pinned. We only move it from the initializer
-    // variant, which cannot contain a pinned future.
-    let initializer = match unsafe { state.as_mut().get_unchecked_mut() } {
-        State::Initializer(initializer) => Some(
-            initializer
-                .take()
-                .expect("LazyCell initializer missing while uninitialized"),
-        ),
+    // SAFETY: The initializer is not structurally pinned. Replacing `State::Initializer` with
+    // `State::Empty` moves only the initializer and never moves an active `Attempt` future.
+    let state_mut = unsafe { state.as_mut().get_unchecked_mut() };
+    let initializer = match state_mut {
+        State::Initializer(_) => match mem::replace(state_mut, State::Empty) {
+            State::Initializer(initializer) => Some(initializer),
+            State::Attempt(_) | State::Empty => unreachable!(),
+        },
         State::Attempt(_) => None,
-        State::Complete => panic!("LazyCell state complete while value is uninitialized"),
+        State::Empty => panic!("LazyCell state empty while value is uninitialized"),
     };
 
     if let Some(initializer) = initializer {
@@ -451,8 +451,7 @@ where
         // moved after it is installed.
         let attempt = match unsafe { state.as_mut().get_unchecked_mut() } {
             State::Attempt(attempt) => attempt,
-            State::Initializer(_) => unreachable!(),
-            State::Complete => unreachable!(),
+            State::Initializer(_) | State::Empty => unreachable!(),
         };
         let poll = unsafe { Pin::new_unchecked(attempt) }.poll(cx);
         mem::forget(poison);
@@ -462,7 +461,7 @@ where
     let value = ready!(poll);
     // A panic while dropping the completed future also poisons the cell.
     let poison = PoisonOnUnwind(poisoned);
-    state.set(State::Complete);
+    state.set(State::Empty);
     mem::forget(poison);
     Poll::Ready(value)
 }
@@ -509,7 +508,7 @@ impl<T> LazyCell<T, Pending<T>> {
     pub const fn from_value(value: T) -> Self {
         Self {
             value: ValueCell::with_value(value),
-            state: UnsafeCell::new(State::Complete),
+            state: UnsafeCell::new(State::Empty),
             once: OnceState::new(true),
             poisoned: AtomicBool::new(false),
         }
