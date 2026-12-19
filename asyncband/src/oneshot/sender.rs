@@ -51,8 +51,13 @@ impl<T> fmt::Debug for Sender<T> {
     }
 }
 
+// SAFETY: Moving `Sender<T>` to another thread transfers the ability to send a `T` to the paired
+// `Receiver<T>`, which is safe when `T: Send`.
 unsafe impl<T: Send> Send for Sender<T> {}
-unsafe impl<T: Sync> Sync for Sender<T> {}
+
+// SAFETY: `&Sender<T>` only performs atomic reads of the channel state (`is_disconnected`) and
+// opaque `Debug` formatting; it never reads, mutates, or drops `T`.
+unsafe impl<T> Sync for Sender<T> {}
 
 impl<T> Sender<T> {
     /// Sends `message` to the paired [`Receiver`], consuming this sender.
