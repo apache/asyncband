@@ -21,6 +21,7 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::RandomState;
+use std::sync::Arc;
 
 use crate::internal::coalesce::EntryTable;
 
@@ -179,11 +180,11 @@ where
         entry.cell.get().cloned()
     }
 
-    /// Evicts `key` from the map without cloning any stored value.
+    /// Evicts `key` from the map without returning or cloning any stored value.
     ///
     /// Detaching an in-flight entry leaves callers that already joined that attempt unaffected,
     /// while preventing its result from being stored in the map and allowing later calls to start
-    /// fresh work. Use [`remove`](Self::remove) when a clone of a completed value is needed.
+    /// fresh work. Use [`remove`](Self::remove) to retrieve a completed value when evicting it.
     pub fn discard<Q>(&self, key: &Q)
     where
         K: Borrow<Q>,
@@ -192,18 +193,24 @@ where
         drop(self.table.remove(key));
     }
 
-    /// Evicts `key` from the map, returning a clone of its value if computation had completed.
+    /// Evicts `key` from the map and returns its stored value if computation had completed.
+    ///
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// evicted entry; otherwise returns a clone of the completed value.
     ///
     /// Returns `None` when `key` is absent or its computation is still in flight. Detaching an
     /// in-flight entry leaves callers that already joined that attempt unaffected while preventing
     /// its result from being stored in the map. Use [`discard`](Self::discard) to evict an entry
-    /// without cloning its value.
+    /// without returning or cloning its value.
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let entry = self.table.remove(key)?;
-        entry.cell.get().cloned()
+        match Arc::try_unwrap(entry) {
+            Ok(entry) => entry.cell.into_inner(),
+            Err(entry) => entry.cell.get().cloned(),
+        }
     }
 }
