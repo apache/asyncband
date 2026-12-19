@@ -382,14 +382,8 @@ impl<'a> Future for AcquireInit<'a> {
             .once
             .expect("Once initialization polled after completion");
 
-        if once.is_completed() {
-            this.once = None;
-            this.registration = InitRegistration::Unregistered;
-            return Poll::Ready(None);
-        }
-
-        if matches!(this.registration, InitRegistration::Unregistered) {
-            match once.try_begin_init() {
+        match this.registration {
+            InitRegistration::Unregistered => match once.try_begin_init() {
                 TryBegin::Completed => {
                     this.once = None;
                     return Poll::Ready(None);
@@ -399,6 +393,13 @@ impl<'a> Future for AcquireInit<'a> {
                     return Poll::Ready(Some(InitGuard { once }));
                 }
                 TryBegin::Contended => {}
+            },
+            InitRegistration::Inline | InitRegistration::Overflow(_) => {
+                if once.is_completed() {
+                    this.once = None;
+                    this.registration = InitRegistration::Unregistered;
+                    return Poll::Ready(None);
+                }
             }
         }
 
@@ -593,39 +594,46 @@ impl Future for OnceWait<'_> {
         }
 
         let mut waiters = once.waiters.lock();
+        if matches!(registration, ObserverRegistration::Unregistered) {
+            let mut s = once.state.load(Ordering::Acquire);
+            while s & HAS_WAITERS == 0 {
+                if s == COMPLETE {
+                    return Poll::Ready(());
+                }
+                match once.state.compare_exchange_weak(
+                    s,
+                    s | HAS_WAITERS,
+                    Ordering::Acquire,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => s = actual,
+                }
+            }
+
+            if matches!(waiters.inline, InlineSlot::Empty) {
+                waiters.inline = InlineSlot::Observer(cx.waker().clone());
+                *registration = ObserverRegistration::Inline;
+            } else {
+                let token = waiters.overflow_or_init().observers.insert(cx.waker());
+                *registration = ObserverRegistration::Overflow(token);
+            }
+            return Poll::Pending;
+        }
+
         if once.is_completed() {
             *registration = ObserverRegistration::Unregistered;
             return Poll::Ready(());
         }
-
-        let mut s = once.state.load(Ordering::Acquire);
-        while s & HAS_WAITERS == 0 {
-            if s == COMPLETE {
-                *registration = ObserverRegistration::Unregistered;
-                return Poll::Ready(());
-            }
-            match once.state.compare_exchange_weak(
-                s,
-                s | HAS_WAITERS,
-                Ordering::Acquire,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => s = actual,
-            }
-        }
+        // Every path that clears `HAS_WAITERS` holds `waiters` and requires the waiter set to be
+        // empty, so a registered observer keeps `HAS_WAITERS` set until completion.
+        debug_assert_ne!(
+            once.state.load(Ordering::Relaxed) & HAS_WAITERS,
+            0,
+            "registered observer must keep HAS_WAITERS set until completion"
+        );
 
         let retired_waker = match registration {
-            ObserverRegistration::Unregistered if matches!(waiters.inline, InlineSlot::Empty) => {
-                waiters.inline = InlineSlot::Observer(cx.waker().clone());
-                *registration = ObserverRegistration::Inline;
-                None
-            }
-            ObserverRegistration::Unregistered => {
-                let token = waiters.overflow_or_init().observers.insert(cx.waker());
-                *registration = ObserverRegistration::Overflow(token);
-                None
-            }
             ObserverRegistration::Inline => match &mut waiters.inline {
                 InlineSlot::Observer(current) => update_waker(current, cx.waker()),
                 _ => unreachable!("inline observer registration must occupy the inline slot"),
@@ -633,6 +641,7 @@ impl Future for OnceWait<'_> {
             ObserverRegistration::Overflow(token) => {
                 waiters.overflow_mut().observers.update(token, cx.waker())
             }
+            ObserverRegistration::Unregistered => unreachable!(),
         };
         drop(waiters);
         drop(retired_waker);
