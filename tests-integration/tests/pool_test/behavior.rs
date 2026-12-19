@@ -29,6 +29,7 @@ use asyncband::pool::ObjectStatus;
 use asyncband::pool::QueueStrategy;
 use asyncband::pool::bounded;
 use asyncband::pool::unbounded;
+use tests_integration::assert_completes_without_deadlock;
 
 use crate::support::Manager;
 use crate::support::ready;
@@ -249,4 +250,172 @@ fn panicking_detach_hook_still_releases_bounded_pool_capacity() {
     assert_eq!(pool.status().current_size, 0);
     assert_eq!(pool.status().idle_count, 0);
     assert_eq!(*ready(pool.get()).unwrap(), 7);
+}
+
+struct RetainDropGuard<F: FnOnce(), O> {
+    on_drop: Option<F>,
+    #[expect(
+        dead_code,
+        reason = "held until RetainDropGuard drops so Object::drop runs after on_drop"
+    )]
+    held: O,
+}
+
+impl<F: FnOnce(), O> RetainDropGuard<F, O> {
+    fn new(held: O, on_drop: F) -> Self {
+        Self {
+            on_drop: Some(on_drop),
+            held,
+        }
+    }
+}
+
+impl<F: FnOnce(), O> Drop for RetainDropGuard<F, O> {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+#[test]
+fn bounded_retain_drops_predicate_outside_pool_lock() {
+    assert_completes_without_deadlock(|| {
+        let manager = Manager::default();
+        let pool = bounded::Pool::new(bounded::PoolConfig::new(3), manager.clone());
+
+        let first = ready(pool.get()).unwrap();
+        let second = ready(pool.get()).unwrap();
+        let held = ready(pool.get()).unwrap();
+        drop((first, second));
+
+        let observed = Cell::new(None);
+        let guard = RetainDropGuard::new(held, || {
+            let status = pool.status();
+            observed.set(Some((
+                status.current_size,
+                status.idle_count,
+                manager.detached().len(),
+            )));
+        });
+
+        let result = pool.retain(move |object, _status| {
+            let _ = &guard;
+            *object % 2 == 0
+        });
+        assert_eq!(result.retained, 1);
+        assert_eq!(result.removed, [1001]);
+        assert_eq!(observed.get(), Some((2, 1, 1)));
+        assert_eq!(manager.detached(), [1]);
+        assert_eq!(pool.status().current_size, 2);
+        assert_eq!(pool.status().idle_count, 2);
+
+        let a = ready(pool.get()).unwrap();
+        let b = ready(pool.get()).unwrap();
+        let held = ready(pool.get()).unwrap();
+        drop((a, b));
+
+        let observed_on_panic = Cell::new(None);
+        let panic_guard = RetainDropGuard::new(held, || {
+            let status = pool.status();
+            observed_on_panic.set(Some((
+                status.current_size,
+                status.idle_count,
+                manager.detached().len(),
+            )));
+        });
+
+        let mut seen = 0;
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            pool.retain(move |_object, _status| {
+                let _ = &panic_guard;
+                seen += 1;
+                assert_ne!(seen, 2, "predicate panic");
+                false
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(observed_on_panic.get(), Some((3, 2, 1)));
+        assert_eq!(manager.detached(), [1]);
+        assert_eq!(pool.status().current_size, 3);
+        assert_eq!(pool.status().idle_count, 3);
+
+        let remaining = (0..3)
+            .map(|_| ready(pool.get()).unwrap())
+            .collect::<Vec<_>>();
+        let mut ids = remaining.iter().map(|object| **object).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2, 3]);
+    });
+}
+
+#[test]
+fn unbounded_retain_drops_predicate_outside_pool_lock() {
+    assert_completes_without_deadlock(|| {
+        let manager = Manager::default();
+        let pool = unbounded::Pool::new(unbounded::PoolConfig::default(), manager.clone());
+
+        let first = ready(pool.get()).unwrap();
+        let second = ready(pool.get()).unwrap();
+        let held = ready(pool.get()).unwrap();
+        drop((first, second));
+
+        let observed = Cell::new(None);
+        let guard = RetainDropGuard::new(held, || {
+            let status = pool.status();
+            observed.set(Some((
+                status.current_size,
+                status.idle_count,
+                manager.detached().len(),
+            )));
+        });
+
+        let result = pool.retain(move |object, _status| {
+            let _ = &guard;
+            *object % 2 == 0
+        });
+        assert_eq!(result.retained, 1);
+        assert_eq!(result.removed, [1001]);
+        assert_eq!(observed.get(), Some((2, 1, 1)));
+        assert_eq!(manager.detached(), [1]);
+        assert_eq!(pool.status().current_size, 2);
+        assert_eq!(pool.status().idle_count, 2);
+
+        let a = ready(pool.get()).unwrap();
+        let b = ready(pool.get()).unwrap();
+        let held = ready(pool.get()).unwrap();
+        drop((a, b));
+
+        let observed_on_panic = Cell::new(None);
+        let panic_guard = RetainDropGuard::new(held, || {
+            let status = pool.status();
+            observed_on_panic.set(Some((
+                status.current_size,
+                status.idle_count,
+                manager.detached().len(),
+            )));
+        });
+
+        let mut seen = 0;
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            pool.retain(move |_object, _status| {
+                let _ = &panic_guard;
+                seen += 1;
+                assert_ne!(seen, 2, "predicate panic");
+                false
+            });
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(observed_on_panic.get(), Some((3, 2, 1)));
+        assert_eq!(manager.detached(), [1]);
+        assert_eq!(pool.status().current_size, 3);
+        assert_eq!(pool.status().idle_count, 3);
+
+        let remaining = (0..3)
+            .map(|_| ready(pool.get()).unwrap())
+            .collect::<Vec<_>>();
+        let mut ids = remaining.iter().map(|object| **object).collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2, 3]);
+    });
 }

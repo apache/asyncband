@@ -98,7 +98,7 @@ impl<T> PoolState<T> {
     }
 
     /// Retains matching idle objects without losing any object if the predicate panics.
-    pub fn retain(&mut self, mut f: impl FnMut(&mut T, ObjectStatus) -> bool) -> RetainResult<T> {
+    pub fn retain(&mut self, f: &mut impl FnMut(&mut T, ObjectStatus) -> bool) -> RetainResult<T> {
         let len = self.idle.len();
         let mut retained = 0;
         let mut current = 0;
@@ -189,8 +189,8 @@ impl<T, M: ManageObject<Object = T>> PoolCore<T, M> {
         Ok(state)
     }
 
-    pub fn retain(&self, f: impl FnMut(&mut T, ObjectStatus) -> bool) -> RetainResult<T> {
-        let mut result = self.slots.lock().retain(f);
+    pub fn retain(&self, mut f: impl FnMut(&mut T, ObjectStatus) -> bool) -> RetainResult<T> {
+        let mut result = self.slots.lock().retain(&mut f);
         for object in &mut result.removed {
             self.manager.on_detached(object);
         }
