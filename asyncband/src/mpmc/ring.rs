@@ -48,7 +48,8 @@ use crate::mpmc::queue::SendWaiter;
 ///
 /// A reservation uses capacity without choosing a position in the FIFO. The available
 /// capacity is `limit.wrapping_sub(acquired)`. The rest belongs to buffered values,
-/// permits or grants to waiting senders. Only a sender about to queue needs both locks.
+/// permits or grants to waiting senders. Contention fallbacks take both locks,
+/// always producer first.
 ///
 /// Group fields written by the same side and keep the two locks apart.
 #[repr(C)]
@@ -407,33 +408,50 @@ struct Recv<'a, T> {
 
 impl<T> Recv<'_, T> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
-        loop {
-            // The producer lock excludes publication while we test for work and park.
-            // The consumed cursor only decides whether to retry. Slot access still goes
-            // through try_recv, which acquires the published tail.
-            let mut producer = self.shared.producer.lock();
-            if !self.shared.has_senders() {
-                self.waiter = None;
-            } else if producer.tail == self.shared.consumed.load(Ordering::Relaxed) {
-                let retired = producer.recv_waiters.register(&mut self.waiter, cx.waker());
-                drop(producer);
-                drop(retired);
-                return Poll::Pending;
-            }
-            let retired = self
-                .waiter
-                .take()
-                .map(|id| producer.recv_waiters.remove(id));
+        // The producer lock excludes publication while we test for work and park.
+        let mut producer = self.shared.producer.lock();
+        if !self.shared.has_senders() {
+            self.waiter = None;
+        } else if producer.tail == self.shared.consumed.load(Ordering::Relaxed) {
+            let retired = producer.recv_waiters.register(&mut self.waiter, cx.waker());
             drop(producer);
             drop(retired);
-            match self.shared.try_recv() {
-                Ok(value) => return Poll::Ready(Ok(value)),
-                Err(TryRecvError::Disconnected) => {
-                    return Poll::Ready(Err(RecvError::Disconnected));
-                }
-                Err(TryRecvError::Empty) => {}
-            }
+            return Poll::Pending;
         }
+        let retired = self
+            .waiter
+            .take()
+            .map(|id| producer.recv_waiters.remove(id));
+        drop(producer);
+        drop(retired);
+        match self.shared.try_recv() {
+            Ok(value) => return Poll::Ready(Ok(value)),
+            Err(TryRecvError::Disconnected) => {
+                return Poll::Ready(Err(RecvError::Disconnected));
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+
+        // A stale consumed cursor or another receiver can leave us empty. Hold both
+        // locks to pop or park without racing another receiver again in this poll.
+        let mut producer = self.shared.producer.lock();
+        let mut consumer = self.shared.consumer.lock();
+        if let Some((value, wake)) = self.shared.pop(&mut consumer) {
+            drop(consumer);
+            drop(producer);
+            if let Some(waker) = wake {
+                waker.wake();
+            }
+            return Poll::Ready(Ok(value));
+        }
+        if !self.shared.has_senders() {
+            return Poll::Ready(Err(RecvError::Disconnected));
+        }
+        drop(consumer);
+        let retired = producer.recv_waiters.register(&mut self.waiter, cx.waker());
+        drop(producer);
+        drop(retired);
+        Poll::Pending
     }
 }
 
