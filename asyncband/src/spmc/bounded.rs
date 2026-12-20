@@ -27,7 +27,7 @@ use crate::spmc::queue;
 use crate::spmc::ring;
 
 enum Shared<T> {
-    Ring(Box<ring::Shared<T>>),
+    Ring(ring::Shared<T>),
     General(queue::Shared<T>),
 }
 
@@ -39,11 +39,9 @@ enum Shared<T> {
 /// Storage may be preallocated when the queue is created; very large capacities use lazily
 /// allocated storage.
 ///
-/// Operations may wait for internal synchronization, including short spin-based critical
-/// sections. No critical section spans an await point or a wake callback. Messages are dropped
-/// outside critical sections, except that dropping the final receiver drops buffered values in
-/// one that no remaining operation waits for. The `try_*` methods do not wait for new messages or
-/// newly available capacity, but are not lock-free.
+/// The `try_*` methods do not wait for capacity or messages, but may wait to acquire an internal
+/// mutex. Operations are not lock-free. No lock is held across an await point, while waking
+/// tasks, or while dropping messages.
 ///
 /// # Panics
 ///
@@ -52,7 +50,7 @@ enum Shared<T> {
 pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
     assert!(capacity > 0, "spmc bounded queue requires capacity > 0");
     let shared = Arc::new(if RingSlots::<T>::supports(capacity) {
-        Shared::Ring(Box::new(ring::Shared::new(capacity)))
+        Shared::Ring(ring::Shared::new(capacity))
     } else {
         // Preserve the single-slot handoff and lazy storage for oversized queues.
         Shared::General(queue::Shared::bounded(capacity))
@@ -104,11 +102,14 @@ impl<T> BoundedSender<T> {
     /// [`try_send`](Self::try_send) when the caller must retain ownership immediately if capacity
     /// is unavailable.
     pub async fn send(&mut self, value: T) -> Result<(), SendError<T>> {
-        match &*self.shared {
-            // SAFETY: This non-cloneable endpoint is the queue's only producer. The exclusive
-            // borrow lasts through completion or cancellation of the send.
-            Shared::Ring(shared) => unsafe { shared.send(value).await },
-            Shared::General(shared) => shared.send(value).await,
+        let value = match self.try_send(value) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
+            Err(TrySendError::Full(value)) => value,
+        };
+        match self.reserve().await {
+            Ok(permit) => permit.send(value),
+            Err(_) => Err(SendError::new(value)),
         }
     }
 
@@ -147,9 +148,7 @@ impl<T> BoundedSender<T> {
     /// ```
     pub async fn reserve(&mut self) -> Result<Permit<'_, T>, SendError<()>> {
         match &*self.shared {
-            // SAFETY: This non-cloneable endpoint is the queue's only producer. The exclusive
-            // borrow lasts through completion or cancellation of the reservation.
-            Shared::Ring(shared) => unsafe { shared.reserve().await? },
+            Shared::Ring(shared) => shared.reserve().await?,
             Shared::General(shared) => shared.reserve().await?,
         }
         Ok(Permit {
@@ -169,8 +168,7 @@ impl<T> BoundedSender<T> {
     /// because no value has been supplied.
     pub fn try_reserve(&mut self) -> Result<Permit<'_, T>, TrySendError<()>> {
         match &*self.shared {
-            // SAFETY: This non-cloneable endpoint is the queue's only producer.
-            Shared::Ring(shared) => unsafe { shared.try_reserve()? },
+            Shared::Ring(shared) => shared.try_reserve()?,
             Shared::General(shared) => shared.try_reserve()?,
         }
         Ok(Permit {
