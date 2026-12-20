@@ -18,6 +18,7 @@
 use std::future::pending;
 use std::num::NonZeroUsize;
 use std::pin::pin;
+use std::sync;
 use std::sync::Arc;
 
 use asyncband::rwlock::*;
@@ -118,6 +119,68 @@ async fn zero_sized_values_follow_locking_rules() {
     drop(borrowed);
     drop(owned);
     assert!(rwlock.try_write().is_some());
+}
+
+#[test]
+fn mapped_rwlock_guards_preserve_lock_ownership() {
+    let lock = RwLock::new((vec![1, 2], "borrowed".to_owned()));
+    let write = lock.try_write().unwrap();
+    let mapped = RwLockWriteGuard::map(write, |data| &mut data.0);
+    let mut mapped = MappedRwLockWriteGuard::map(mapped, |values| &mut values[1]);
+    *mapped = 3;
+    assert_eq!(*mapped, 3);
+    assert!(lock.try_read().is_none());
+    assert!(lock.try_write().is_none());
+    drop(mapped);
+
+    let read = lock.try_read().unwrap();
+    let mapped = RwLockReadGuard::map(read, |data| &data.1);
+    let mapped =
+        MappedRwLockReadGuard::filter_map(mapped, |label| label.strip_prefix("bor")).unwrap();
+    assert_eq!(&*mapped, "rowed");
+    assert!(lock.try_write().is_none());
+    drop(mapped);
+    assert_eq!(lock.try_write().unwrap().0, [1, 3]);
+}
+
+#[test]
+fn downgraded_shared_projection_preserves_interior_mutability() {
+    let lock = RwLock::new(Some(sync::Mutex::new(0u8)));
+    let mut write = lock.try_write().unwrap();
+    *write.as_mut().unwrap().get_mut().unwrap() = 1;
+    let read = RwLockReadGuard::map(write.downgrade(), |value| value.as_ref().unwrap());
+
+    // The shared projection retains the mutex, so access to its contents remains synchronized.
+    let shared = &*read;
+    let outer = lock.try_read().unwrap();
+    *outer.as_ref().unwrap().lock().unwrap() = 2;
+    assert_eq!(*shared.lock().unwrap(), 2);
+    assert!(lock.try_write().is_none());
+
+    drop(outer);
+    drop(read);
+    assert!(lock.try_write().is_some());
+}
+
+#[test]
+fn owned_downgraded_shared_projection_preserves_interior_mutability() {
+    let lock = Arc::new(RwLock::new(Some(sync::Mutex::new(0u8))));
+    let weak = Arc::downgrade(&lock);
+    let mut write = lock.clone().try_write_owned().unwrap();
+    *write.as_mut().unwrap().get_mut().unwrap() = 1;
+    let read = OwnedRwLockReadGuard::filter_map(write.downgrade(), Option::as_ref).unwrap();
+
+    let shared = &*read;
+    let outer = lock.try_read().unwrap();
+    *outer.as_ref().unwrap().lock().unwrap() = 2;
+    assert_eq!(*shared.lock().unwrap(), 2);
+    assert!(lock.try_write().is_none());
+
+    drop(outer);
+    drop(lock);
+    assert_eq!(*shared.lock().unwrap(), 2);
+    drop(read);
+    assert!(weak.upgrade().is_none());
 }
 
 #[tokio::test]

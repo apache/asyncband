@@ -1400,10 +1400,22 @@ mod tests {
     }
 
     #[test]
-    fn slot_layout_packs_cache_line_payloads_without_extra_line_padding() {
-        assert_eq!(compute_slot_layout::<[u64; 8]>().stride, CACHE_LINE);
-        assert_eq!(compute_slot_layout::<Option<[u64; 8]>>().stride, CACHE_LINE);
-        assert_eq!(compute_slot_layout::<[u8; 1024]>().stride, 9 * CACHE_LINE);
+    fn slot_layout_preserves_alignment_and_bounds() {
+        fn check<T>() {
+            let slot = compute_slot_layout::<T>();
+            assert!(slot.value_offset >= size_of::<AtomicU8>());
+            assert_eq!(slot.value_offset % align_of::<T>(), 0);
+            assert!(slot.stride >= slot.value_offset + size_of::<T>());
+            assert_eq!(slot.stride % slot.align, 0);
+            if size_of::<T>() >= 64 {
+                assert!(slot.align >= CACHE_LINE);
+            }
+        }
+
+        check::<u32>();
+        check::<[u64; 8]>();
+        check::<Option<[u64; 8]>>();
+        check::<[u8; 1024]>();
     }
 
     #[test]

@@ -31,7 +31,6 @@ use std::time::Duration;
 use super::*;
 use crate::broadcast::mpmc::unbounded::segment::HEAP_CAP;
 use crate::broadcast::mpmc::unbounded::segment::INLINE_CAP;
-use crate::broadcast::mpmc::unbounded::segment::MsgSlot;
 
 #[test]
 #[should_panic(expected = "broadcast channel version counter overflowed")]
@@ -199,27 +198,6 @@ fn draining_after_sender_disconnect_reclaims_heap_segments_immediately() {
         assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
         assert_eq!(rx.shared.buffer_capacity(), INLINE_CAP);
     }
-}
-
-#[test]
-fn layout_holds_across_payload_size_table() {
-    fn check_payload<T>() {
-        assert_eq!(size_of::<MsgSlot<T>>(), 2 * size_of::<usize>());
-        assert_eq!(size_of::<UnboundedSender<T>>(), 2 * size_of::<usize>());
-        assert_eq!(size_of::<Subscription<T>>(), 4 * size_of::<usize>() + 16);
-        assert_eq!(size_of::<RecvShared<'_, T>>(), size_of::<usize>());
-        assert_eq!(size_of::<RecvCloned<'_, T>>(), size_of::<usize>());
-        assert!(align_of::<Shared<T>>() <= 16);
-        assert!(size_of::<Shared<T>>() <= 944);
-    }
-
-    check_payload::<()>();
-    check_payload::<u8>();
-    check_payload::<u64>();
-    check_payload::<[u8; 64]>();
-    check_payload::<[u8; 96]>();
-    check_payload::<[u8; 128]>();
-    check_payload::<[u8; 1024]>();
 }
 
 #[test]

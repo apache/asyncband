@@ -20,10 +20,12 @@ use std::future::Ready;
 use std::future::pending;
 use std::future::poll_fn;
 use std::future::ready;
+use std::marker::PhantomPinned;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::Pin;
 use std::pin::pin;
+use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -31,6 +33,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::thread;
 
 use asyncband::once::LazyCell;
 use tests_integration::WakeCounter;
@@ -537,4 +540,61 @@ fn paused_head_waiter_does_not_block_completion_or_poisoning() {
             .is_err()
         );
     });
+}
+
+struct AddressSensitiveFuture {
+    address: Cell<usize>,
+    #[expect(
+        dead_code,
+        reason = "opts out of Unpin so the future cannot be moved after pinning"
+    )]
+    pin: PhantomPinned,
+}
+
+impl AddressSensitiveFuture {
+    fn new() -> Self {
+        Self {
+            address: Cell::new(0),
+            pin: PhantomPinned,
+        }
+    }
+}
+
+impl Future for AddressSensitiveFuture {
+    type Output = i32;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_ref().get_ref();
+        let current = ptr::from_ref(this).addr();
+        let first = this.address.get();
+        if first == 0 {
+            this.address.set(current);
+            Poll::Pending
+        } else {
+            assert_eq!(first, current);
+            Poll::Ready(42)
+        }
+    }
+}
+
+#[test]
+fn lazy_cell_resumes_a_pinned_attempt_in_place() {
+    let lazy = Arc::pin(LazyCell::from_future(AddressSensitiveFuture::new()));
+
+    let mut first = Box::pin(LazyCell::force_pin(lazy.as_ref()));
+    assert!(poll_once(first.as_mut()).is_pending());
+
+    let mut queued = Box::pin(LazyCell::force_pin(lazy.as_ref()));
+    assert!(poll_once(queued.as_mut()).is_pending());
+    drop(first);
+
+    thread::scope(|scope| {
+        let published = scope
+            .spawn(move || {
+                assert_eq!(poll_once(queued.as_mut()), Poll::Ready(&42));
+            })
+            .join();
+        published.unwrap();
+    });
+    assert_eq!(LazyCell::get(&lazy), Some(&42));
 }
