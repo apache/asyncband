@@ -31,6 +31,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 
 use crate::internal::mutex::Mutex;
 use crate::internal::retry_waiter::RetryWaiter;
@@ -242,7 +243,9 @@ impl<T> Shared<T> {
         // Consumers publish reclamation before notifying senders. Give older waiters their
         // slots first, then use any surplus without waiting for those notifications.
         let mut wakers = WakerBatch::new();
-        self.grant_waiters(&mut producer, &mut wakers);
+        while let Some(waker) = self.grant_one(&mut producer) {
+            wakers.push(waker);
+        }
         let result = if producer.waiters.is_empty() && self.has_capacity(&mut producer) {
             acquired(&mut producer, value);
             Ok(())
@@ -326,41 +329,35 @@ impl<T> Shared<T> {
             return;
         }
         producer.reserved -= 1;
-        if producer.waiters.is_empty() {
-            return;
-        }
-        let mut wakers = WakerBatch::new();
-        self.grant_waiters(&mut producer, &mut wakers);
+        let wake = self.grant_one(&mut producer);
         drop(producer);
-        wakers.wake_all();
+        if let Some(waker) = wake {
+            waker.wake();
+        }
     }
 
-    fn grant_waiters(&self, producer: &mut Producer, wakers: &mut WakerBatch) {
-        while !producer.waiters.is_empty() && self.has_capacity(producer) {
-            producer.reserved += 1;
-            wakers.push(
-                producer
-                    .waiters
-                    .grant_one()
-                    .expect("wait queue is not empty"),
-            );
+    // Each pop and released reservation can pass on a single slot. A new acquisition
+    // may already have assigned it, so recheck capacity under the producer lock.
+    fn grant_one(&self, producer: &mut Producer) -> Option<Waker> {
+        if !self.has_capacity(producer) {
+            return None;
         }
-        self.send_waiting
-            .store(!producer.waiters.is_empty(), Ordering::SeqCst);
+        let wake = producer.waiters.grant_one()?;
+        producer.reserved += 1;
+        if producer.waiters.is_empty() {
+            self.send_waiting.store(false, Ordering::SeqCst);
+        }
+        Some(wake)
     }
 
     fn notify_sender(&self) {
         if !self.send_waiting.load(Ordering::SeqCst) {
             return;
         }
-        let mut wakers = WakerBatch::new();
-        {
-            let mut producer = self.producer.lock();
-            if !self.receivers_closed.load(Ordering::Relaxed) {
-                self.grant_waiters(&mut producer, &mut wakers);
-            }
+        let wake = self.grant_one(&mut self.producer.lock());
+        if let Some(waker) = wake {
+            waker.wake();
         }
-        wakers.wake_all();
     }
 
     fn update_recv_waiting(&self, consumer: &Consumer) {
@@ -458,20 +455,29 @@ impl<T> Reserve<'_, T> {
 impl<T> Drop for Reserve<'_, T> {
     fn drop(&mut self) {
         let Some(id) = self.waiter.take() else { return };
-        let mut wakers = WakerBatch::new();
-        let retired = {
+        let (retired, wake) = {
             let mut producer = self.shared.producer.lock();
             if self.shared.receivers_closed.load(Ordering::Relaxed) {
                 return;
             }
             let retired = producer.waiters.remove(id);
-            if matches!(retired, SendWaiter::Granted) {
-                producer.reserved -= 1;
-            }
-            self.shared.grant_waiters(&mut producer, &mut wakers);
-            retired
+            let wake = match retired {
+                SendWaiter::Granted => {
+                    producer.reserved -= 1;
+                    self.shared.grant_one(&mut producer)
+                }
+                SendWaiter::Waiting(_) => {
+                    self.shared
+                        .send_waiting
+                        .store(!producer.waiters.is_empty(), Ordering::SeqCst);
+                    None
+                }
+            };
+            (retired, wake)
         };
-        wakers.wake_all();
+        if let Some(waker) = wake {
+            waker.wake();
+        }
         drop(retired);
     }
 }
@@ -546,7 +552,6 @@ mod tests {
     use std::pin::pin;
     use std::sync::Arc;
     use std::task::Wake;
-    use std::task::Waker;
 
     use super::*;
 
@@ -642,15 +647,21 @@ mod tests {
             assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
             assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
             shared.send_reserved(4).unwrap();
-            // With just one reclamation the next waiter owns all available capacity.
+
+            // A delayed notification must not grant the same slot to a second waiter.
             let mut next = pin!(shared.send(5));
+            let mut last = pin!(shared.send(6));
             assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert!(last.as_mut().poll(&mut cx).is_pending());
             assert_eq!(shared.pop(&mut shared.consumer.lock()), Some(3));
             assert_eq!(shared.try_reserve(), Err(TrySendError::Full(())));
             shared.notify_sender();
             assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+            assert!(last.as_mut().poll(&mut cx).is_pending());
             assert_eq!(shared.try_recv(), Ok(4));
+            assert_eq!(last.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
             assert_eq!(shared.try_recv(), Ok(5));
+            assert_eq!(shared.try_recv(), Ok(6));
         }
     }
 
