@@ -17,26 +17,7 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::ops::Deref;
 use std::ptr;
-
-/// Pads and aligns hot synchronization fields to reduce false sharing across cache lines.
-#[repr(align(128))]
-pub struct CachePadded<T>(T);
-
-impl<T> CachePadded<T> {
-    pub const fn new(value: T) -> Self {
-        Self(value)
-    }
-}
-
-impl<T> Deref for CachePadded<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
 
 /// Preallocated ring buffer storage addressed by cursors that wrap at `2 * capacity`.
 pub struct RingSlots<T> {
@@ -63,11 +44,6 @@ impl<T> RingSlots<T> {
     }
 
     #[inline]
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    #[inline]
     pub fn advance(&self, cursor: usize) -> usize {
         if cursor + 1 == 2 * self.slots.len() {
             0
@@ -82,15 +58,6 @@ impl<T> RingSlots<T> {
             cursor - self.slots.len()
         } else {
             cursor
-        }
-    }
-
-    #[inline]
-    pub fn len_between(&self, head: usize, tail: usize) -> usize {
-        if tail >= head {
-            tail - head
-        } else {
-            tail + 2 * self.slots.len() - head
         }
     }
 
@@ -147,7 +114,11 @@ impl<T> RingSlots<T> {
         }
 
         let capacity = self.slots.len();
-        let len = self.len_between(head, tail);
+        let len = if tail >= head {
+            tail - head
+        } else {
+            tail + 2 * capacity - head
+        };
         let start = self.index(head);
         let front = len.min(capacity - start);
         let values = UnsafeCell::raw_get(self.slots.as_ptr()).cast::<T>();

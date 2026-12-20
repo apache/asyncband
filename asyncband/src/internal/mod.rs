@@ -86,7 +86,7 @@ pub mod once_state;
 pub mod retry_waiter;
 
 #[cfg(any(feature = "mpmc", feature = "spmc"))]
-// MPMC tracks queued length for reservations while SPMC checks the opposite full cursor directly.
+// Only SPMC tests for a full ring using the cursor opposite the producer.
 #[allow(dead_code)]
 pub mod ring;
 

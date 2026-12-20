@@ -108,17 +108,15 @@ async fn unbounded_values_are_delivered_exactly_once_under_contention() {
     assert_delivered_exactly_once(receiver, producers).await;
 }
 
-/// Runs three producer and three consumer threads through a two-slot queue and asserts that every
-/// value arrived exactly once.
-///
-/// Two slots keep every slot wrapping while senders wait for grants and receivers for values.
+/// A small non-power-of-two ring repeatedly wraps while senders wait for grants and
+/// receivers wait for values.
 fn assert_threads_deliver_exactly_once(
     values_per_thread: usize,
     send: fn(&mpmc::BoundedSender<usize>, usize),
 ) {
     const THREADS: usize = 3;
 
-    let (sender, receiver) = mpmc::bounded(2);
+    let (sender, receiver) = mpmc::bounded(3);
     let mut received = thread::scope(|scope| {
         for producer in 0..THREADS {
             let sender = sender.clone();

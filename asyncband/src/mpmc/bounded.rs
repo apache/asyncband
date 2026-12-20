@@ -29,7 +29,7 @@ use crate::mpmc::ring;
 
 /// Chooses storage once at construction without changing logical capacity or permit ownership.
 enum Shared<T> {
-    Ring(Box<ring::Shared<T>>),
+    Ring(ring::Shared<T>),
     General(queue::Shared<T>),
 }
 
@@ -38,7 +38,7 @@ enum Shared<T> {
 /// Queued values, held permits, and capacity granted to waiting senders occupy at most `capacity`
 /// slots. Pending `send` and `reserve` operations receive capacity in wait-queue order. Sending
 /// waits for a receiver to free capacity when none is available. Storage may be preallocated;
-/// capacity one and large capacities retain lazily allocated storage.
+/// the smallest queues and very large queues use lazily allocated storage.
 ///
 /// The `try_*` methods do not wait for capacity or messages, but may wait to acquire internal
 /// mutexes. Operations are not lock-free. No lock is held across an await point, while waking
@@ -50,8 +50,10 @@ enum Shared<T> {
 #[track_caller]
 pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
     assert!(capacity > 0, "mpmc bounded queue requires capacity > 0");
-    let shared = Arc::new(if RingSlots::<T>::supports(capacity) {
-        Shared::Ring(Box::new(ring::Shared::new(capacity)))
+    // With at most two slots, frequent handoffs outweigh the benefit of overlapping
+    // reads and writes. Keep those handoffs under a single lock.
+    let shared = Arc::new(if capacity > 2 && RingSlots::<T>::supports(capacity) {
+        Shared::Ring(ring::Shared::new(capacity))
     } else {
         Shared::General(queue::Shared::bounded(capacity))
     });
@@ -110,9 +112,14 @@ impl<T> BoundedSender<T> {
     /// without sending it or retaining capacity. Use [`reserve`](Self::reserve) to wait for
     /// capacity before constructing a value.
     pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
-        match &*self.shared {
-            Shared::Ring(shared) => shared.send(value).await,
-            Shared::General(shared) => shared.send(value).await,
+        let value = match self.try_send(value) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
+            Err(TrySendError::Full(value)) => value,
+        };
+        match self.reserve().await {
+            Ok(permit) => permit.send(value),
+            Err(_) => Err(SendError::new(value)),
         }
     }
 
@@ -368,7 +375,9 @@ impl<T> Permit<'_, T> {
         let shared = self.shared;
         mem::forget(self);
         match shared {
-            Shared::Ring(shared) => shared.send_reserved(value),
+            // SAFETY: This permit owns one reservation. Forgetting it above prevents
+            // Drop from returning the same capacity.
+            Shared::Ring(shared) => unsafe { shared.send_reserved(value) },
             Shared::General(shared) => shared.send_reserved(value),
         }
     }
@@ -377,7 +386,8 @@ impl<T> Permit<'_, T> {
 impl<T> Drop for Permit<'_, T> {
     fn drop(&mut self) {
         match self.shared {
-            Shared::Ring(shared) => shared.release_reserved(),
+            // SAFETY: Only an unspent permit reaches Drop.
+            Shared::Ring(shared) => unsafe { shared.release_reserved() },
             Shared::General(shared) => shared.release_reserved(),
         }
     }
