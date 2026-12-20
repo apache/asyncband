@@ -28,6 +28,7 @@ All significant changes to this project will be documented in this file.
 * Shrink `mpsc::BoundedSender::{send, reserve}` and `mpsc::BoundedReceiver::recv` futures, make them `Unpin`, and speed up `mpsc::bounded` across single- and multi-producer sends, receives, reservation roundtrips, and backpressure handoffs and cancellations; capacity-1 task handoffs are roughly unchanged, and each channel uses more baseline and per-slot memory.
 * Shrink `broadcast::mpmc::UnboundedReceiver::{recv, recv_cloned}` futures, make them `Unpin`, and speed up `broadcast::mpmc::unbounded` publishing, shared and cloned receiving, zero-receiver discards, empty probes, and waiting receiver deliveries and cancellations across single- and multi-subscriber workloads; active channels retain more memory per channel even at low backlog, and dropping a lagging receiver while other subscriptions remain active scales with its unread messages.
 * Speed up `mpmc::bounded` when multiple producers and consumers compete, and `spmc::bounded` when multiple receivers compete. Some single-producer MPMC workloads, full-queue handoffs, and capacity-one operations can be slower. Both queues may allocate message storage at creation and retain it until the last handle drops, increasing costs for short-lived or sparsely used channels. The smallest and very large queues allocate message storage lazily.
+* Avoid cloning the stored value in `OnceMap::remove` when no other caller still holds a reference to the evicted entry; shared entries continue to clone on removal.
 
 ### Bug fixes
 

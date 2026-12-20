@@ -16,6 +16,7 @@
 // under the License.
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::hash::BuildHasherDefault;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -322,4 +323,44 @@ async fn entries_with_a_long_common_hash_prefix_remain_accessible() {
     for key in 0..32 {
         assert_eq!(map.get(&key), Some(key));
     }
+}
+
+#[tokio::test]
+async fn remove_clones_only_while_another_caller_holds_the_entry() {
+    struct CountClones<'a>(&'a Cell<usize>);
+
+    impl Clone for CountClones<'_> {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0)
+        }
+    }
+
+    let clones = Cell::new(0);
+    let map = OnceMap::new();
+    map.compute("unique", async || (1, CountClones(&clones)))
+        .await;
+
+    clones.set(0);
+    assert_eq!(map.remove("unique").unwrap().0, 1);
+    assert_eq!(clones.get(), 0);
+
+    let (release_tx, release_rx) = oneshot::channel();
+    let first = map.compute("shared", async || {
+        release_rx.await.unwrap();
+        (2, CountClones(&clones))
+    });
+    let waiter = map.compute("shared", async || unreachable!());
+    tokio::pin!(first);
+    tokio::pin!(waiter);
+    assert!(poll_once(first.as_mut()).is_pending());
+    assert!(poll_once(waiter.as_mut()).is_pending());
+
+    release_tx.send(()).unwrap();
+    first.await;
+
+    clones.set(0);
+    assert_eq!(map.remove("shared").unwrap().0, 2);
+    assert_eq!(clones.get(), 1);
+    assert_eq!(waiter.await.0, 2);
 }
