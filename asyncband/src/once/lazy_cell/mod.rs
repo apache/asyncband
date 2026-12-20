@@ -476,7 +476,7 @@ where
     ///
     /// The future is stored as-is without being polled, boxed, or erased. Pin the returned cell
     /// before forcing it when `Fut` is not `Unpin`.
-    pub fn from_future(future: Fut) -> Self {
+    pub const fn from_future(future: Fut) -> Self {
         Self {
             value: ValueCell::empty(),
             state: UnsafeCell::new(State::Attempt(future)),

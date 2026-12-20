@@ -22,12 +22,14 @@ use std::future::poll_fn;
 use std::future::ready;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::pin::Pin;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Context;
 use std::task::Poll;
 
 use asyncband::once::LazyCell;
@@ -374,6 +376,16 @@ async fn force_mut_resumes_a_started_attempt() {
 
 #[tokio::test]
 async fn value_constructors_support_local_and_const_values() {
+    struct ConstReady(u32);
+
+    impl Future for ConstReady {
+        type Output = u32;
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> {
+            Poll::Ready(self.0)
+        }
+    }
+
     let lazy = LazyCell::<u32, Ready<u32>>::default();
     assert_eq!(LazyCell::force(&lazy).await, &0);
 
@@ -382,6 +394,9 @@ async fn value_constructors_support_local_and_const_values() {
 
     let lazy = const { LazyCell::from_value(42) };
     assert_eq!(LazyCell::get(&lazy), Some(&42));
+
+    let lazy = const { LazyCell::from_future(ConstReady(42)) };
+    assert_eq!(LazyCell::force(&lazy).await, &42);
 }
 
 #[tokio::test]
