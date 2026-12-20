@@ -249,6 +249,10 @@ where
     pub fn entry(&self) -> &Arc<Entry<K, V>> {
         self.entry.as_ref().expect("entry guard must hold an entry")
     }
+
+    pub fn into_entry(mut self) -> Arc<Entry<K, V>> {
+        self.entry.take().expect("entry guard must hold an entry")
+    }
 }
 
 impl<K, V, S> Drop for EntryGuard<'_, K, V, S>

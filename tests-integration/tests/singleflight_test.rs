@@ -79,6 +79,40 @@ async fn concurrent_work_is_coalesced() {
 }
 
 #[tokio::test]
+async fn work_clones_only_while_another_caller_holds_the_entry() {
+    struct CountClones<'a>(&'a Cell<usize>);
+
+    impl Clone for CountClones<'_> {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0)
+        }
+    }
+
+    let clones = Cell::new(0);
+    let group = Group::new();
+    group.work("unique", async || CountClones(&clones)).await;
+    assert_eq!(clones.get(), 0);
+
+    let (release_tx, release_rx) = oneshot::channel();
+    let leader = group.work("shared", async || {
+        release_rx.await.unwrap();
+        CountClones(&clones)
+    });
+    let waiter = group.work("shared", async || unreachable!());
+    tokio::pin!(leader);
+    tokio::pin!(waiter);
+    assert!(poll_once(leader.as_mut()).is_pending());
+    assert!(poll_once(waiter.as_mut()).is_pending());
+
+    release_tx.send(()).unwrap();
+    leader.await;
+    assert_eq!(clones.get(), 1);
+    waiter.await;
+    assert_eq!(clones.get(), 1);
+}
+
+#[tokio::test]
 async fn pending_work_does_not_block_other_keys() {
     let group = Group::new();
     let (release_tx, release_rx) = oneshot::channel();
