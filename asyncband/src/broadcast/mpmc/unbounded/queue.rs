@@ -499,7 +499,7 @@ pub struct Subscription<T> {
     pub cursor: u64,
     seg: Option<Arc<Segment<T>>>,
     slot_ptr: NonNull<MsgSlot<T>>,
-    wait_token: WakeToken,
+    wait_token: Option<WakeToken>,
 }
 
 impl<T> UnwindSafe for Subscription<T> {}
@@ -572,7 +572,7 @@ impl<T> Shared<T> {
             cursor: 0,
             seg: None,
             slot_ptr: shared.first_slot_ptr(0),
-            wait_token: WakeToken::new(),
+            wait_token: None,
         };
         (shared, sub)
     }
@@ -689,7 +689,7 @@ impl<T> Shared<T> {
             cursor,
             seg: None,
             slot_ptr: NonNull::from(&self.detached_slot),
-            wait_token: WakeToken::new(),
+            wait_token: None,
         }
     }
 
@@ -1007,7 +1007,7 @@ impl<T> Shared<T> {
             cursor: start,
             seg,
             slot_ptr,
-            wait_token: WakeToken::new(),
+            wait_token: None,
         }
     }
 

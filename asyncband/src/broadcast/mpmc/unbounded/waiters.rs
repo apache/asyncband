@@ -17,8 +17,7 @@
 
 //! Generation-tracked broadcast wake coordinator for async tasks and synchronous in-flight waits.
 
-use std::mem;
-use std::num::NonZeroUsize;
+use std::num::NonZeroU64;
 use std::process;
 use std::sync::Condvar;
 use std::sync::PoisonError;
@@ -34,22 +33,11 @@ use crate::internal::waker_batch::WakerBatch;
 use crate::internal::wakerset::WakerSet;
 use crate::internal::wakerset::WakerToken;
 
-const SLOT_NONE: usize = 0;
-const SLOT_INLINE: usize = usize::MAX;
-
-/// Opaque 2-word registration handle owned by a broadcast subscriber.
+/// A registration is valid only until the next broadcast drains the wakers.
 pub struct WakeToken {
-    wake_gen: u64,
-    slot: usize,
-}
-
-impl WakeToken {
-    pub const fn new() -> Self {
-        Self {
-            wake_gen: 0,
-            slot: SLOT_NONE,
-        }
-    }
+    generation: NonZeroU64,
+    /// The first waiter lives inline and needs no set token.
+    overflow: Option<WakerToken>,
 }
 
 struct Waiters {
@@ -79,41 +67,42 @@ impl Waiters {
     }
 
     #[inline]
-    fn overflow_token(raw: usize) -> WakerToken {
-        WakerToken::from_raw(NonZeroUsize::new(raw).expect("overflow token must be non-zero"))
-    }
-
-    #[inline]
     #[must_use = "drop the returned waker after releasing the waiters lock"]
-    fn register(&mut self, token: &mut WakeToken, cur_gen: u64, waker: &Waker) -> Option<Waker> {
-        if token.slot != SLOT_NONE && token.wake_gen == cur_gen {
-            return if token.slot == SLOT_INLINE {
-                register_waker(&mut self.slot0, waker)
-            } else {
-                self.overflow
-                    .update(&Self::overflow_token(token.slot), waker)
+    fn register(
+        &mut self,
+        token: &mut Option<WakeToken>,
+        generation: u64,
+        waker: &Waker,
+    ) -> Option<Waker> {
+        if let Some(current) = token.as_ref().filter(|t| t.generation.get() == generation) {
+            return match &current.overflow {
+                Some(slot) => self.overflow.update(slot, waker),
+                None => register_waker(&mut self.slot0, waker),
             };
         }
-        token.wake_gen = cur_gen;
-        if self.slot0.is_none() {
+        let overflow = if self.slot0.is_none() {
             self.slot0 = Some(waker.clone());
-            token.slot = SLOT_INLINE;
+            None
         } else {
-            token.slot = self.overflow.insert(waker).into_raw().get();
-        }
+            Some(self.overflow.insert(waker))
+        };
+        *token = Some(WakeToken {
+            generation: NonZeroU64::new(generation).expect("wake generations start at one"),
+            overflow,
+        });
         None
     }
 
     #[inline]
     #[must_use = "drop the returned waker after releasing the waiters lock"]
-    fn remove(&mut self, token: &mut WakeToken, cur_gen: u64) -> Option<Waker> {
-        let prev = mem::replace(&mut token.slot, SLOT_NONE);
-        if prev == SLOT_NONE || token.wake_gen != cur_gen {
-            None
-        } else if prev == SLOT_INLINE {
-            self.slot0.take()
-        } else {
-            Some(self.overflow.remove(Self::overflow_token(prev)))
+    fn remove(&mut self, token: &mut Option<WakeToken>, generation: u64) -> Option<Waker> {
+        let current = token.take()?;
+        if current.generation.get() != generation {
+            return None;
+        }
+        match current.overflow {
+            Some(slot) => Some(self.overflow.remove(slot)),
+            None => self.slot0.take(),
         }
     }
 }
@@ -130,7 +119,7 @@ impl BroadcastWake {
     pub const fn new() -> Self {
         Self {
             has_waiters: AtomicBool::new(false),
-            wake_gen: CounterU64::new(0),
+            wake_gen: CounterU64::new(1),
             waiters: Mutex::new(Waiters::new()),
             sync_condvar: Condvar::new(),
         }
@@ -144,10 +133,10 @@ impl BroadcastWake {
     }
 
     #[inline(always)]
-    pub fn clear_async(&self, token: &mut WakeToken) {
-        if token.slot != SLOT_NONE {
-            if token.wake_gen != self.wake_gen.load(Ordering::Acquire) {
-                token.slot = SLOT_NONE;
+    pub fn clear_async(&self, token: &mut Option<WakeToken>) {
+        if let Some(current) = token {
+            if current.generation.get() != self.wake_gen.load(Ordering::Acquire) {
+                *token = None;
             } else {
                 self.clear_async_locked(token);
             }
@@ -157,7 +146,7 @@ impl BroadcastWake {
     #[inline(never)]
     pub fn park_async(
         &self,
-        token: &mut WakeToken,
+        token: &mut Option<WakeToken>,
         cx: &mut Context<'_>,
         can_proceed: impl FnOnce() -> bool,
     ) -> bool {
@@ -228,7 +217,7 @@ impl BroadcastWake {
 
     #[cold]
     #[inline(never)]
-    fn clear_async_locked(&self, token: &mut WakeToken) {
+    fn clear_async_locked(&self, token: &mut Option<WakeToken>) {
         let removed = {
             let mut waiters = self.waiters.lock();
             let removed = waiters.remove(token, self.wake_gen.load(Ordering::Relaxed));
