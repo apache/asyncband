@@ -1075,7 +1075,9 @@ impl<T> Shared<T> {
             (end, old_anchor, old_first)
         };
 
-        let mut reclaimed = Vec::new();
+        // Deferring the last unread payload's destructor need not allocate a vector.
+        let mut first_reclaimed = None;
+        let mut rest = Vec::new();
         if sub.cursor < end {
             let mut active_seg = if sub.cursor < INLINE_CAP as u64 {
                 None
@@ -1100,7 +1102,11 @@ impl<T> Shared<T> {
                 // SAFETY: `slot_state` is non-zero and loaded with `Acquire`, and this dropped
                 // receiver owned one unread share of `slot`.
                 if let Some(msg) = unsafe { slot.reclaim_unread(slot_state) } {
-                    reclaimed.push(msg);
+                    if first_reclaimed.is_none() {
+                        first_reclaimed = Some(msg);
+                    } else {
+                        rest.push(msg);
+                    }
                 }
                 sub.cursor += 1;
                 if sub.cursor < end && (sub.cursor as usize & SEG_MASK) == 0 {
@@ -1109,14 +1115,14 @@ impl<T> Shared<T> {
             }
             drop(active_seg);
         }
-        if !reclaimed.is_empty() {
+        if first_reclaimed.is_some() {
             self.reclaimed
-                .fetch_add(reclaimed.len() as u64, Ordering::Release);
+                .fetch_add(1 + rest.len() as u64, Ordering::Release);
         }
 
         // Release all segment memory before running payload destructors, which may unwind.
         drop((cur_seg, old_anchor, old_first));
-        drop(reclaimed);
+        drop((first_reclaimed, rest));
     }
 
     #[inline(always)]
