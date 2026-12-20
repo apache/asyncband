@@ -120,7 +120,7 @@ impl<T> Shared<T> {
         let used =
             |reclaimed| self.slots.len_between(reclaimed, producer.cursor) + producer.reserved;
         if used(producer.cached_reclaimed) == self.slots.len() {
-            // Also the capacity recheck after sender registration. The matching consumer cursor
+            // Also the capacity recheck after publishing send_waiting. The matching consumer cursor
             // publication precedes its SeqCst send_waiting check.
             producer.cached_reclaimed = self.reclaimed.load(Ordering::SeqCst);
         }
@@ -239,17 +239,40 @@ impl<T> Shared<T> {
         }
     }
 
-    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
-        {
-            let mut producer = self.producer.lock();
-            if self.receivers_closed.load(Ordering::Relaxed) {
-                return Err(TrySendError::Disconnected(value));
-            }
-            if !producer.waiters.is_empty() || !self.has_capacity(&mut producer) {
-                return Err(TrySendError::Full(value));
-            }
-            self.publish(&mut producer, value);
+    fn try_acquire<V>(
+        &self,
+        value: V,
+        acquired: impl FnOnce(&mut Producer, V),
+    ) -> Result<(), TrySendError<V>> {
+        let mut producer = self.producer.lock();
+        if self.receivers_closed.load(Ordering::Relaxed) {
+            return Err(TrySendError::Disconnected(value));
         }
+        if !self.has_capacity(&mut producer) {
+            return Err(TrySendError::Full(value));
+        }
+        if producer.waiters.is_empty() {
+            acquired(&mut producer, value);
+            return Ok(());
+        }
+
+        // Consumers publish reclamation before notifying senders. Give older waiters their
+        // slots first, then use any surplus without waiting for those notifications.
+        let mut wakers = WakerBatch::new();
+        self.grant_waiters(&mut producer, &mut wakers);
+        let result = if producer.waiters.is_empty() && self.has_capacity(&mut producer) {
+            acquired(&mut producer, value);
+            Ok(())
+        } else {
+            Err(TrySendError::Full(value))
+        };
+        drop(producer);
+        wakers.wake_all();
+        result
+    }
+
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        self.try_acquire(value, |producer, value| self.publish(producer, value))?;
         self.notify_receiver();
         Ok(())
     }
@@ -285,18 +308,15 @@ impl<T> Shared<T> {
     }
 
     pub fn try_reserve(&self) -> Result<(), TrySendError<()>> {
-        let mut producer = self.producer.lock();
-        if self.receivers_closed.load(Ordering::Relaxed) {
-            return Err(TrySendError::Disconnected(()));
-        }
-        if !producer.waiters.is_empty() || !self.has_capacity(&mut producer) {
-            return Err(TrySendError::Full(()));
-        }
-        producer.reserved += 1;
-        Ok(())
+        self.try_acquire((), |producer, ()| producer.reserved += 1)
     }
 
     pub async fn reserve(&self) -> Result<(), SendError<()>> {
+        match self.try_reserve() {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(())) => return Err(SendError::new(())),
+            Err(TrySendError::Full(())) => {}
+        }
         let mut reserve = Reserve {
             shared: self,
             waiter: None,
@@ -434,32 +454,22 @@ impl<T> Reserve<'_, T> {
                 self.waiter = None;
                 return Poll::Ready(Ok(acquired(&mut producer)));
             }
-        } else if producer.waiters.is_empty() && self.shared.has_capacity(&mut producer) {
-            producer.reserved += 1;
-            return Poll::Ready(Ok(acquired(&mut producer)));
+        } else if producer.waiters.is_empty() {
+            // A consumer observing this flag must acquire the producer lock. Recheck before
+            // linking the first waiter so an immediately ready acquisition never wakes itself.
+            self.shared.send_waiting.store(true, Ordering::SeqCst);
+            if self.shared.has_capacity(&mut producer) {
+                self.shared.send_waiting.store(false, Ordering::SeqCst);
+                producer.reserved += 1;
+                return Poll::Ready(Ok(acquired(&mut producer)));
+            }
         }
         let retired = producer
             .waiters
             .register_waiter(&mut self.waiter, cx.waker());
-        // Publish registration before the SeqCst reclaimed-cursor recheck in grant_waiters.
-        self.shared.send_waiting.store(true, Ordering::SeqCst);
-        let mut wakers = WakerBatch::new();
-        self.shared.grant_waiters(&mut producer, &mut wakers);
-        let id = self.waiter.expect("pending acquisition is registered");
-        let outcome = if matches!(producer.waiters.waiter_mut(id), SendWaiter::Granted) {
-            producer.waiters.remove_unlinked_waiter(id);
-            self.waiter = None;
-            Some(acquired(&mut producer))
-        } else {
-            None
-        };
         drop(producer);
-        wakers.wake_all();
         drop(retired);
-        match outcome {
-            Some(value) => Poll::Ready(Ok(value)),
-            None => Poll::Pending,
-        }
+        Poll::Pending
     }
 }
 
@@ -589,6 +599,7 @@ impl<T> Drop for Recv<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::sync::Arc;
     use std::task::Wake;
 
@@ -657,6 +668,68 @@ mod tests {
             let _producer = shared.producer.lock();
             assert_eq!(shared.try_recv(), Ok(1));
         }
+    }
+
+    #[test]
+    fn try_operations_can_use_capacity_left_after_older_waiters() {
+        for reserve in [false, true] {
+            let shared = Shared::new(2);
+            shared.clone_receiver();
+            shared.try_send(1).unwrap();
+            shared.try_send(2).unwrap();
+            let (waker, wakes) = wake_counter();
+            let mut cx = Context::from_waker(&waker);
+            let mut first = pin!(shared.reserve());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+
+            // Both receivers have reclaimed a slot but have yet to notify the producer.
+            assert_eq!(shared.pop(&mut shared.consumer.lock()), Some(1));
+            assert_eq!(shared.pop(&mut shared.consumer.lock()), Some(2));
+            if reserve {
+                shared.try_reserve().unwrap();
+                shared.send_reserved(3).unwrap();
+            } else {
+                shared.try_send(3).unwrap();
+            }
+            assert_eq!(shared.try_send(4), Err(TrySendError::Full(4)));
+            shared.notify_sender();
+            shared.notify_sender();
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+            shared.send_reserved(4).unwrap();
+            // With just one reclamation the next waiter owns all available capacity.
+            let mut next = pin!(shared.send(5));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(shared.pop(&mut shared.consumer.lock()), Some(3));
+            assert_eq!(shared.try_reserve(), Err(TrySendError::Full(())));
+            shared.notify_sender();
+            assert_eq!(next.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+            assert_eq!(shared.try_recv(), Ok(4));
+            assert_eq!(shared.try_recv(), Ok(5));
+        }
+    }
+
+    #[test]
+    fn a_ready_reservation_only_wakes_older_waiters() {
+        let shared = Shared::new(2);
+        shared.clone_receiver();
+        shared.try_send(1).unwrap();
+        shared.try_send(2).unwrap();
+        let (first_waker, first_wakes) = wake_counter();
+        let mut cx = Context::from_waker(&first_waker);
+        let mut first = pin!(shared.reserve());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+
+        assert_eq!(shared.pop(&mut shared.consumer.lock()), Some(1));
+        assert_eq!(shared.pop(&mut shared.consumer.lock()), Some(2));
+        let (second_waker, second_wakes) = wake_counter();
+        assert_eq!(
+            pin!(shared.reserve()).poll(&mut Context::from_waker(&second_waker)),
+            Poll::Ready(Ok(()))
+        );
+        assert_eq!(first_wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(second_wakes.0.load(Ordering::Relaxed), 0);
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
     }
 
     #[test]
