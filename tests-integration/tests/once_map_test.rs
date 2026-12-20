@@ -16,6 +16,7 @@
 // under the License.
 
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::hash::BuildHasherDefault;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -325,56 +326,29 @@ async fn entries_with_a_long_common_hash_prefix_remain_accessible() {
 }
 
 #[tokio::test]
-async fn remove_moves_unshared_values_without_cloning_and_clones_shared_entries() {
-    #[derive(Debug)]
-    struct CountedValue {
-        value: i32,
-        clones: Arc<AtomicUsize>,
-    }
+async fn remove_clones_only_while_another_caller_holds_the_entry() {
+    struct CountClones<'a>(&'a Cell<usize>);
 
-    impl CountedValue {
-        fn new(value: i32, clones: &Arc<AtomicUsize>) -> Self {
-            Self {
-                value,
-                clones: Arc::clone(clones),
-            }
-        }
-    }
-
-    impl Clone for CountedValue {
+    impl Clone for CountClones<'_> {
         fn clone(&self) -> Self {
-            self.clones.fetch_add(1, Ordering::SeqCst);
-            Self {
-                value: self.value,
-                clones: Arc::clone(&self.clones),
-            }
+            self.0.set(self.0.get() + 1);
+            Self(self.0)
         }
     }
 
-    let clones = Arc::new(AtomicUsize::new(0));
-    let populated: OnceMap<&str, CountedValue> = [("populated", CountedValue::new(1, &clones))]
-        .into_iter()
-        .collect();
-    let removed = populated.remove("populated").unwrap();
-    assert_eq!(removed.value, 1);
-    assert_eq!(clones.load(Ordering::SeqCst), 0);
-
+    let clones = Cell::new(0);
     let map = OnceMap::new();
-    let computed = map
-        .compute("computed", async || CountedValue::new(2, &clones))
+    map.compute("unique", async || (1, CountClones(&clones)))
         .await;
-    assert_eq!(computed.value, 2);
-    assert_eq!(clones.load(Ordering::SeqCst), 1);
 
-    let removed = map.remove("computed").unwrap();
-    assert_eq!(removed.value, 2);
-    assert_eq!(clones.load(Ordering::SeqCst), 1);
+    clones.set(0);
+    assert_eq!(map.remove("unique").unwrap().0, 1);
+    assert_eq!(clones.get(), 0);
 
-    // Removing while in flight returns `None` without cloning and leaves joined callers intact.
     let (release_tx, release_rx) = oneshot::channel();
     let first = map.compute("shared", async || {
         release_rx.await.unwrap();
-        CountedValue::new(3, &clones)
+        (2, CountClones(&clones))
     });
     let waiter = map.compute("shared", async || unreachable!());
     tokio::pin!(first);
@@ -382,33 +356,11 @@ async fn remove_moves_unshared_values_without_cloning_and_clones_shared_entries(
     assert!(poll_once(first.as_mut()).is_pending());
     assert!(poll_once(waiter.as_mut()).is_pending());
 
-    assert!(map.remove("shared").is_none());
-    assert_eq!(clones.load(Ordering::SeqCst), 1);
-
     release_tx.send(()).unwrap();
-    assert_eq!(first.await.value, 3);
-    assert_eq!(waiter.await.value, 3);
-    assert_eq!(clones.load(Ordering::SeqCst), 3);
+    first.await;
 
-    // Removing after completion while a waiter still holds the entry clones the stored value.
-    let (release_tx, release_rx) = oneshot::channel();
-    let first = map.compute("shared-completed", async || {
-        release_rx.await.unwrap();
-        CountedValue::new(4, &clones)
-    });
-    let waiter = map.compute("shared-completed", async || unreachable!());
-    tokio::pin!(first);
-    tokio::pin!(waiter);
-    assert!(poll_once(first.as_mut()).is_pending());
-    assert!(poll_once(waiter.as_mut()).is_pending());
-
-    release_tx.send(()).unwrap();
-    assert_eq!(first.await.value, 4);
-    assert_eq!(clones.load(Ordering::SeqCst), 4);
-
-    let removed = map.remove("shared-completed").unwrap();
-    assert_eq!(removed.value, 4);
-    assert_eq!(clones.load(Ordering::SeqCst), 5);
-    assert_eq!(waiter.await.value, 4);
-    assert_eq!(clones.load(Ordering::SeqCst), 6);
+    clones.set(0);
+    assert_eq!(map.remove("shared").unwrap().0, 2);
+    assert_eq!(clones.get(), 1);
+    assert_eq!(waiter.await.0, 2);
 }

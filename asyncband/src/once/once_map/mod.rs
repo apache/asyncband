@@ -30,8 +30,9 @@ mod tests;
 
 /// A hash map that runs computation only once for each key and stores the result.
 ///
-/// Every successful lookup returns an owned clone of `V`. Choose a cheaply cloned value type, such
-/// as `Arc<T>`, when entries are large or frequently shared.
+/// [`get`](Self::get), [`compute`](Self::compute), and [`try_compute`](Self::try_compute) return
+/// owned clones of `V`. Choose a cheaply cloned value type, such as `Arc<T>`, when entries are
+/// large or frequently shared.
 pub struct OnceMap<K, V, S = RandomState> {
     table: EntryTable<K, V, S>,
 }
@@ -196,7 +197,7 @@ where
     /// Evicts `key` from the map and returns its stored value if computation had completed.
     ///
     /// Moves the value out without cloning when no other caller still holds a reference to the
-    /// evicted entry; otherwise returns a clone of the completed value.
+    /// evicted entry. Otherwise, returns a clone of the completed value.
     ///
     /// Returns `None` when `key` is absent or its computation is still in flight. Detaching an
     /// in-flight entry leaves callers that already joined that attempt unaffected while preventing
@@ -207,10 +208,10 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let entry = self.table.remove(key)?;
-        match Arc::try_unwrap(entry) {
-            Ok(entry) => entry.cell.into_inner(),
-            Err(entry) => entry.cell.get().cloned(),
+        let mut entry = self.table.remove(key)?;
+        match Arc::get_mut(&mut entry) {
+            Some(unique) => unique.cell.take(),
+            None => entry.cell.get().cloned(),
         }
     }
 }
