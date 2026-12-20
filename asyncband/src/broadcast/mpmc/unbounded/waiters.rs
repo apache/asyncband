@@ -15,186 +15,273 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::Arc;
+//! Generation-tracked broadcast wake coordinator for async tasks and synchronous in-flight waits.
+
+use std::num::NonZeroU64;
+use std::process;
 use std::sync::Condvar;
 use std::sync::PoisonError;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::task::Context;
 use std::task::Waker;
 
+use crate::broadcast::mpmc::unbounded::queue::CounterU64;
 use crate::internal::mutex::Mutex;
 use crate::internal::register_waker;
 use crate::internal::waker_batch::WakerBatch;
 use crate::internal::wakerset::WakerSet;
 use crate::internal::wakerset::WakerToken;
 
-pub struct SlotPark {
-    active: AtomicUsize,
-    seq: Mutex<u64>,
-    condvar: Condvar,
+/// A registration is valid only until the next broadcast drains the wakers.
+pub struct WakeToken {
+    generation: NonZeroU64,
+    /// The first waiter lives inline and needs no set token.
+    overflow: Option<WakerToken>,
 }
 
-impl SlotPark {
-    fn new() -> Self {
-        Self {
-            active: AtomicUsize::new(0),
-            seq: Mutex::new(0),
-            condvar: Condvar::new(),
-        }
-    }
-
-    #[inline]
-    pub fn snapshot(&self) -> u64 {
-        *self.seq.lock()
-    }
-
-    pub fn wait(&self, seen: u64) {
-        let cur = self.seq.lock();
-        if *cur == seen {
-            drop(
-                self.condvar
-                    .wait(cur)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-        }
-    }
-
-    pub fn notify_all(&self) {
-        let mut seq = self.seq.lock();
-        *seq = seq.wrapping_add(1);
-        drop(seq);
-        self.condvar.notify_all();
-    }
-
-    #[inline]
-    pub fn leave(&self) -> bool {
-        self.active.fetch_sub(1, Ordering::AcqRel) == 1
-    }
-
-    #[inline]
-    pub fn is_idle(&self) -> bool {
-        self.active.load(Ordering::Acquire) == 0
-    }
-}
-
-pub struct Waiters {
-    pub slot0: Option<Waker>,
+struct Waiters {
+    slot0: Option<Waker>,
     overflow: WakerSet,
-    sync_park: Option<Arc<SlotPark>>,
+    sync_seq: u64,
+    sync_active: usize,
+    sync_armed: bool,
+    sync_sleeping: usize,
 }
 
 impl Waiters {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             slot0: None,
             overflow: WakerSet::new(),
-            sync_park: None,
+            sync_seq: 0,
+            sync_active: 0,
+            sync_armed: false,
+            sync_sleeping: 0,
         }
     }
 
     #[inline]
-    pub fn has_active_sync(&self) -> bool {
-        self.sync_park.as_ref().is_some_and(|park| !park.is_idle())
+    fn is_empty(&self) -> bool {
+        self.slot0.is_none() && self.overflow.is_empty() && !self.sync_armed
     }
 
-    #[inline]
-    pub fn active_sync_park(&self) -> Option<Arc<SlotPark>> {
-        self.sync_park
-            .as_ref()
-            .filter(|park| !park.is_idle())
-            .cloned()
-    }
-
-    pub fn enter_sync(&mut self) -> Arc<SlotPark> {
-        let park = self
-            .sync_park
-            .get_or_insert_with(|| Arc::new(SlotPark::new()))
-            .clone();
-        park.active.fetch_add(1, Ordering::Relaxed);
-        park
-    }
-
-    #[cfg(test)]
-    pub fn sync_waiter_count(&self) -> usize {
-        self.sync_park
-            .as_ref()
-            .map_or(0, |park| park.active.load(Ordering::Acquire))
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.slot0.is_none() && self.overflow.is_empty() && !self.has_active_sync()
-    }
-
-    #[inline]
-    pub fn has_overflow(&self) -> bool {
-        !self.overflow.is_empty()
-    }
-
-    /// Registers or updates `waker` when the registration belongs to `cur_gen`, or allocates a
-    /// fresh inline or overflow slot.
     #[inline]
     #[must_use = "drop the returned waker after releasing the waiters lock"]
-    pub fn register(
+    fn register(
         &mut self,
-        wait_gen: &mut u64,
-        inline: &mut bool,
-        overflow: &mut Option<WakerToken>,
-        cur_gen: u64,
+        token: &mut Option<WakeToken>,
+        generation: u64,
         waker: &Waker,
     ) -> Option<Waker> {
-        if (*inline || overflow.is_some()) && *wait_gen == cur_gen {
-            if *inline {
-                debug_assert!(
-                    self.slot0.is_some(),
-                    "current-generation slot0 waiter must be occupied"
-                );
-                return register_waker(&mut self.slot0, waker);
-            }
-            let token = overflow
-                .as_ref()
-                .expect("current-generation overflow waiter must hold a token");
-            return self.overflow.update(token, waker);
+        if let Some(current) = token.as_ref().filter(|t| t.generation.get() == generation) {
+            return match &current.overflow {
+                Some(slot) => self.overflow.update(slot, waker),
+                None => register_waker(&mut self.slot0, waker),
+            };
         }
-
-        // Detached registrations from an earlier generation must be cleared locally rather than
-        // passed back to `WakerSet`.
-        *inline = false;
-        *overflow = None;
-        *wait_gen = cur_gen;
-
-        if self.slot0.is_none() {
+        let overflow = if self.slot0.is_none() {
             self.slot0 = Some(waker.clone());
-            *inline = true;
+            None
         } else {
-            *overflow = Some(self.overflow.insert(waker));
-        }
+            Some(self.overflow.insert(waker))
+        };
+        *token = Some(WakeToken {
+            generation: NonZeroU64::new(generation).expect("wake generations start at one"),
+            overflow,
+        });
         None
     }
 
     #[inline]
     #[must_use = "drop the returned waker after releasing the waiters lock"]
-    pub fn remove(
-        &mut self,
-        wait_gen: u64,
-        inline: &mut bool,
-        overflow: &mut Option<WakerToken>,
-        cur_gen: u64,
-    ) -> Option<Waker> {
-        let was_inline = *inline;
-        let was_overflow = overflow.take();
-        *inline = false;
-        if wait_gen != cur_gen {
+    fn remove(&mut self, token: &mut Option<WakeToken>, generation: u64) -> Option<Waker> {
+        let current = token.take()?;
+        if current.generation.get() != generation {
             return None;
         }
-        if was_inline {
-            return self.slot0.take();
+        match current.overflow {
+            Some(slot) => Some(self.overflow.remove(slot)),
+            None => self.slot0.take(),
         }
-        was_overflow.map(|token| self.overflow.remove(token))
+    }
+}
+
+#[repr(C)]
+pub struct BroadcastWake {
+    has_waiters: AtomicBool,
+    wake_gen: CounterU64,
+    waiters: Mutex<Waiters>,
+    sync_condvar: Condvar,
+}
+
+impl BroadcastWake {
+    pub const fn new() -> Self {
+        Self {
+            has_waiters: AtomicBool::new(false),
+            wake_gen: CounterU64::new(1),
+            waiters: Mutex::new(Waiters::new()),
+            sync_condvar: Condvar::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn notify_if_waiting(&self) {
+        if self.has_waiters.load(Ordering::SeqCst) {
+            self.notify_all_cold();
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_async(&self, token: &mut Option<WakeToken>) {
+        if let Some(current) = token {
+            if current.generation.get() != self.wake_gen.load(Ordering::Acquire) {
+                *token = None;
+            } else {
+                self.clear_async_locked(token);
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn park_async(
+        &self,
+        token: &mut Option<WakeToken>,
+        cx: &mut Context<'_>,
+        can_proceed: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut waiters = self.waiters.lock();
+        // Arm before rechecking readiness to pair with publication. A racing notifier must
+        // acquire this lock before it can drain the registration.
+        self.has_waiters.store(true, Ordering::SeqCst);
+        let proceed = can_proceed();
+        let cur_gen = self.wake_gen.load(Ordering::Relaxed);
+        let retired = if proceed {
+            let removed = waiters.remove(token, cur_gen);
+            if waiters.is_empty() {
+                self.has_waiters.store(false, Ordering::Release);
+            }
+            removed
+        } else {
+            waiters.register(token, cur_gen, cx.waker())
+        };
+        drop(waiters);
+        drop(retired);
+        proceed
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn park_sync<R>(&self, mut poll_ready: impl FnMut() -> Option<R>) -> R {
+        struct SyncGuard<'a>(&'a BroadcastWake);
+        impl Drop for SyncGuard<'_> {
+            fn drop(&mut self) {
+                let mut waiters = self.0.waiters.lock();
+                waiters.sync_active -= 1;
+                if waiters.sync_active == 0 {
+                    waiters.sync_armed = false;
+                    if waiters.is_empty() {
+                        self.0.has_waiters.store(false, Ordering::Release);
+                    }
+                }
+            }
+        }
+
+        let mut seen = {
+            let mut waiters = self.waiters.lock();
+            waiters.sync_active += 1;
+            waiters.sync_armed = true;
+            self.has_waiters.store(true, Ordering::SeqCst);
+            waiters.sync_seq
+        };
+        let _guard = SyncGuard(self);
+        loop {
+            if let Some(ready) = poll_ready() {
+                return ready;
+            }
+            let mut waiters = self.waiters.lock();
+            if waiters.sync_seq == seen {
+                waiters.sync_sleeping += 1;
+                waiters = self
+                    .sync_condvar
+                    .wait(waiters)
+                    .unwrap_or_else(PoisonError::into_inner);
+                waiters.sync_sleeping -= 1;
+            }
+            seen = waiters.sync_seq;
+            // Re-arm before re-polling `poll_ready()` so the next publish observes `has_waiters`
+            // even though an earlier publish cleared `sync_armed` after bumping `sync_seq`.
+            waiters.sync_armed = true;
+            self.has_waiters.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_async_locked(&self, token: &mut Option<WakeToken>) {
+        let removed = {
+            let mut waiters = self.waiters.lock();
+            let removed = waiters.remove(token, self.wake_gen.load(Ordering::Relaxed));
+            if waiters.is_empty() {
+                self.has_waiters.store(false, Ordering::Release);
+            }
+            removed
+        };
+        drop(removed);
     }
 
     #[inline]
-    pub fn drain_overflow_into(&mut self, batch: &mut WakerBatch) {
-        self.overflow.drain_into(batch);
+    fn finish_notify_locked(&self, bump_gen: bool) {
+        if bump_gen {
+            let Some(next) = self.wake_gen.load(Ordering::Relaxed).checked_add(1) else {
+                process::abort();
+            };
+            self.wake_gen.store(next, Ordering::Release);
+        }
+        self.has_waiters.store(false, Ordering::Release);
+    }
+
+    #[inline(never)]
+    fn notify_all_cold(&self) {
+        let mut waiters = self.waiters.lock();
+        let wake_sync = waiters.sync_sleeping != 0;
+        if waiters.sync_armed {
+            waiters.sync_seq = waiters.sync_seq.wrapping_add(1);
+            waiters.sync_armed = false;
+        }
+        if waiters.overflow.is_empty() {
+            let waker = waiters.slot0.take();
+            self.finish_notify_locked(waker.is_some());
+            drop(waiters);
+            // Wake synchronous in-flight waiters ahead of external async `Waker::wake` callbacks.
+            if wake_sync {
+                self.sync_condvar.notify_all();
+            }
+            if let Some(w) = waker {
+                w.wake();
+            }
+            return;
+        }
+        let mut batch = WakerBatch::new();
+        if let Some(w0) = waiters.slot0.take() {
+            batch.push(w0);
+        }
+        waiters.overflow.drain_into(&mut batch);
+        self.finish_notify_locked(true);
+        drop(waiters);
+        if wake_sync {
+            self.sync_condvar.notify_all();
+        }
+        batch.wake_all();
+    }
+
+    #[cfg(test)]
+    pub fn has_waiters(&self) -> bool {
+        self.has_waiters.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn sync_waiter_count(&self) -> usize {
+        self.waiters.lock().sync_active
     }
 }
