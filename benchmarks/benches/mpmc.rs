@@ -19,6 +19,7 @@ use std::future::Future;
 use std::hint::black_box;
 use std::pin::pin;
 
+use asyncband::mpmc;
 use benchmarks::harness::Runner;
 use benchmarks::implementations;
 use benchmarks::poll::bench_context;
@@ -381,6 +382,33 @@ pub fn register(runner: &mut Runner) {
             });
         }),
     );
+
+    runner.local("mpmc/bounded/wake-receiver", 10_000_000, |bencher| {
+        let (tx, rx) = mpmc::bounded(BOUNDED_CAPACITY);
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            let mut recv = pin!(rx.recv());
+            poll_pending(recv.as_mut(), &mut cx);
+            tx.try_send(black_box(1usize)).unwrap();
+            poll_pinned_ready(recv.as_mut(), &mut cx).unwrap()
+        });
+    });
+
+    runner.local("mpmc/bounded/reserve-handoff", 7_500_000, |bencher| {
+        let (tx, rx) = mpmc::bounded(BOUNDED_CAPACITY);
+        for value in 0..BOUNDED_CAPACITY {
+            tx.try_send(value).unwrap();
+        }
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            let mut reserve = pin!(tx.reserve());
+            poll_pending(reserve.as_mut(), &mut cx);
+            let drained = rx.try_recv().unwrap();
+            let permit = poll_pinned_ready(reserve.as_mut(), &mut cx).unwrap();
+            permit.send(black_box(1usize)).unwrap();
+            drained
+        });
+    });
 
     runner.compare(
         "mpmc/unbounded/wake-receiver",
