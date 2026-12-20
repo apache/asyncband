@@ -38,6 +38,7 @@ use std::ptr;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::Condvar;
+use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
@@ -259,26 +260,33 @@ struct Shard {
 }
 
 impl Shard {
+    // Mark the shard being drained in the same word as its reader count. The last reader
+    // can then decide whether to signal the writer from the decrement alone.
+    const DRAINING: usize = 1;
+    const READER: usize = 2;
+
     const fn new() -> Self {
         Self {
             readers: AtomicUsize::new(0),
             pad: MaybeUninit::uninit(),
         }
     }
-}
 
-struct WriterState {
-    active: bool,
-    draining: bool,
-    waiting: usize,
+    #[inline(always)]
+    fn enter(&self) {
+        if self.readers.fetch_add(Self::READER, Ordering::SeqCst) > isize::MAX as usize {
+            process::abort();
+        }
+    }
 }
 
 /// Sharded reader-writer lock that avoids reader cache-line contention across concurrent
 /// publishers while blocking new fast-path readers once a writer starts draining.
 #[repr(C)]
 struct ShardedRwLock<T> {
-    writer_state: Mutex<WriterState>,
-    writer_cv: Condvar,
+    writer: Mutex<()>,
+    drain: Mutex<()>,
+    drained: Condvar,
     writing: AtomicBool,
     next_shard: AtomicUsize,
     data: UnsafeCell<T>,
@@ -287,19 +295,16 @@ struct ShardedRwLock<T> {
 }
 
 // SAFETY: `ShardedRwLock<T>` owns `T` and enforces shared `&T` access for concurrent readers and
-// exclusive `&mut T` access for writers via `writer_state`, `writing`, and per-shard counters.
+// exclusive `&mut T` access for writers via `writer`, `writing`, and per-shard counters.
 unsafe impl<T: Send> Send for ShardedRwLock<T> {}
 unsafe impl<T: Send + Sync> Sync for ShardedRwLock<T> {}
 
 impl<T> ShardedRwLock<T> {
     const fn new(value: T) -> Self {
         Self {
-            writer_state: Mutex::new(WriterState {
-                active: false,
-                draining: false,
-                waiting: 0,
-            }),
-            writer_cv: Condvar::new(),
+            writer: Mutex::new(()),
+            drain: Mutex::new(()),
+            drained: Condvar::new(),
             writing: AtomicBool::new(false),
             next_shard: AtomicUsize::new(1),
             data: UnsafeCell::new(value),
@@ -316,22 +321,19 @@ impl<T> ShardedRwLock<T> {
     #[inline(always)]
     fn read(&self, shard_idx: usize) -> ReadGuard<'_, T> {
         let shard = &self.shards[shard_idx];
-        if !self.writing.load(Ordering::Relaxed) {
-            if shard.readers.fetch_add(1, Ordering::SeqCst) > isize::MAX as usize {
-                process::abort();
-            }
-            if !self.writing.load(Ordering::SeqCst) {
-                return ReadGuard { lock: self, shard };
-            }
-            self.release_read(shard);
+        // Pair this increment and recheck with the writer's SeqCst store and shard scan.
+        shard.enter();
+        if !self.writing.load(Ordering::SeqCst) {
+            return ReadGuard { lock: self, shard };
         }
+        self.release_read(shard);
         self.read_slow(shard)
     }
 
     #[inline(always)]
     fn release_read(&self, shard: &Shard) {
-        if shard.readers.fetch_sub(1, Ordering::SeqCst) == 1 && self.writing.load(Ordering::SeqCst)
-        {
+        let prev = shard.readers.fetch_sub(Shard::READER, Ordering::Release);
+        if prev == (Shard::READER | Shard::DRAINING) {
             self.notify_writer();
         }
     }
@@ -339,63 +341,43 @@ impl<T> ShardedRwLock<T> {
     #[cold]
     #[inline(never)]
     fn notify_writer(&self) {
-        // Synchronize with `writer_state` before checking `draining` so a writer cannot miss this
-        // wakeup between observing a non-zero shard reader count and sleeping in `writer_cv.wait`.
-        let wake = self.writer_state.lock().draining;
-        if wake {
-            self.writer_cv.notify_all();
-        }
+        // Synchronize with the writer's check before signaling so it cannot miss the wakeup.
+        drop(self.drain.lock());
+        self.drained.notify_one();
     }
 
     #[cold]
     #[inline(never)]
     fn read_slow<'a>(&'a self, shard: &'a Shard) -> ReadGuard<'a, T> {
-        let mut state = self.writer_state.lock();
-        if state.active {
-            state.waiting += 1;
-            while state.active {
-                state = self
-                    .writer_cv
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            state.waiting -= 1;
-        }
-        // Holding `writer_state` with `!state.active` prevents any writer from setting
-        // `writing = true` until we finish incrementing `shard.readers`.
-        if shard.readers.fetch_add(1, Ordering::SeqCst) > isize::MAX as usize {
-            process::abort();
-        }
-        drop(state);
+        let _writer = self.writer.lock();
+        shard.enter();
         ReadGuard { lock: self, shard }
     }
 
     fn write(&self) -> WriteGuard<'_, T> {
-        let mut state = self.writer_state.lock();
-        if state.active {
-            state.waiting += 1;
-            while state.active {
-                state = self
-                    .writer_cv
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            state.waiting -= 1;
-        }
-        state.active = true;
+        let writer = self.writer.lock();
         self.writing.store(true, Ordering::SeqCst);
         for shard in &self.shards {
-            while shard.readers.load(Ordering::SeqCst) != 0 {
-                state.draining = true;
-                state = self
-                    .writer_cv
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-                state.draining = false;
+            if shard.readers.load(Ordering::SeqCst) != 0 {
+                self.drain_shard(shard);
             }
         }
-        drop(state);
-        WriteGuard { lock: self }
+        WriteGuard { lock: self, writer }
+    }
+
+    #[cold]
+    fn drain_shard(&self, shard: &Shard) {
+        // Only the writer holding the writer mutex can wait here. Mark before rechecking so a
+        // racing last reader either sees the bit or leaves before the acquire load.
+        let mut guard = self.drain.lock();
+        shard.readers.fetch_or(Shard::DRAINING, Ordering::Relaxed);
+        while shard.readers.load(Ordering::Acquire) != Shard::DRAINING {
+            guard = self
+                .drained
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        shard.readers.fetch_and(!Shard::DRAINING, Ordering::Relaxed);
     }
 
     fn try_write(&self) -> Option<WriteGuard<'_, T>> {
@@ -407,10 +389,7 @@ impl<T> ShardedRwLock<T> {
         {
             return None;
         }
-        let mut state = self.writer_state.try_lock()?;
-        if state.active {
-            return None;
-        }
+        let writer = self.writer.try_lock()?;
         self.writing.store(true, Ordering::SeqCst);
         if self
             .shards
@@ -420,9 +399,7 @@ impl<T> ShardedRwLock<T> {
             self.writing.store(false, Ordering::Release);
             return None;
         }
-        state.active = true;
-        drop(state);
-        Some(WriteGuard { lock: self })
+        Some(WriteGuard { lock: self, writer })
     }
 
     #[cfg(test)]
@@ -455,6 +432,11 @@ impl<T> Drop for ReadGuard<'_, T> {
 
 struct WriteGuard<'a, T> {
     lock: &'a ShardedRwLock<T>,
+    #[expect(
+        dead_code,
+        reason = "exclude writers and slow readers until the guard drops"
+    )]
+    writer: MutexGuard<'a, ()>,
 }
 
 impl<T> Deref for WriteGuard<'_, T> {
@@ -478,14 +460,7 @@ impl<T> DerefMut for WriteGuard<'_, T> {
 impl<T> Drop for WriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        let mut state = self.lock.writer_state.lock();
-        state.active = false;
-        let wake = state.waiting != 0;
         self.lock.writing.store(false, Ordering::Release);
-        drop(state);
-        if wake {
-            self.lock.writer_cv.notify_all();
-        }
     }
 }
 
@@ -1404,16 +1379,15 @@ mod tests {
         let reader = lock.read(SHARDS - 1);
         assert!(lock.try_write().is_none());
 
-        let writer_started = AtomicBool::new(false);
         let writer_done = AtomicBool::new(false);
         thread::scope(|scope| {
             let writer = scope.spawn(|| {
-                writer_started.store(true, Ordering::Release);
                 let mut guard = lock.write();
                 *guard += 1;
                 writer_done.store(true, Ordering::Release);
             });
-            while !writer_started.load(Ordering::Acquire) {
+            while lock.shards[SHARDS - 1].readers.load(Ordering::Acquire) & Shard::DRAINING == 0 {
+                assert!(!writer_done.load(Ordering::Acquire));
                 thread::yield_now();
             }
             assert!(!writer_done.load(Ordering::Acquire));
