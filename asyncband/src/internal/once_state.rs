@@ -644,10 +644,7 @@ mod tests {
     use std::pin::pin;
 
     use super::*;
-
-    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-        future.poll(&mut Context::from_waker(Waker::noop()))
-    }
+    use crate::test_support::poll_once;
 
     #[test]
     fn reclaims_overflow_storage_when_all_waiters_leave() {

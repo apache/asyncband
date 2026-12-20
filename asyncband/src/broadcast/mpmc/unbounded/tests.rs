@@ -31,6 +31,7 @@ use std::time::Duration;
 use super::*;
 use crate::broadcast::mpmc::unbounded::segment::HEAP_CAP;
 use crate::broadcast::mpmc::unbounded::segment::INLINE_CAP;
+use crate::test_support::WakeCounter;
 
 #[test]
 #[should_panic(expected = "broadcast channel version counter overflowed")]
@@ -202,23 +203,13 @@ fn draining_after_sender_disconnect_reclaims_heap_segments_immediately() {
 
 #[test]
 fn poll_recv_never_blocks_when_publisher_is_preempted_mid_slot() {
-    struct CountWake(AtomicUsize);
-
-    impl Wake for CountWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
     let (tx, mut rx) = unbounded();
     let (epoch, version, live_rcvs) = tx.shared.begin_inflight_publish_for_test();
 
-    let wake1 = Arc::new(CountWake(AtomicUsize::new(0)));
-    let waker1 = Waker::from(wake1.clone());
+    let (waker1, wake1) = WakeCounter::new();
     let mut cx1 = Context::from_waker(&waker1);
 
-    let wake2 = Arc::new(CountWake(AtomicUsize::new(0)));
-    let waker2 = Waker::from(wake2.clone());
+    let (waker2, wake2) = WakeCounter::new();
     let mut cx2 = Context::from_waker(&waker2);
 
     let mut fut = pin!(rx.recv());
@@ -226,13 +217,13 @@ fn poll_recv_never_blocks_when_publisher_is_preempted_mid_slot() {
     assert!(fut.as_mut().poll(&mut cx1).is_pending());
     // Re-polling with a replacement waker updates the registration in place without spurious wake.
     assert!(fut.as_mut().poll(&mut cx2).is_pending());
-    assert_eq!(wake1.0.load(Ordering::SeqCst), 0);
-    assert_eq!(wake2.0.load(Ordering::SeqCst), 0);
+    assert_eq!(wake1.count(), 0);
+    assert_eq!(wake2.count(), 0);
 
     tx.shared
         .finish_inflight_publish_for_test(epoch, version, live_rcvs, 42usize);
-    assert_eq!(wake1.0.load(Ordering::SeqCst), 0);
-    assert_eq!(wake2.0.load(Ordering::SeqCst), 1);
+    assert_eq!(wake1.count(), 0);
+    assert_eq!(wake2.count(), 1);
     assert_eq!(
         fut.as_mut().poll(&mut cx2).map(|res| res.map(|v| *v)),
         Poll::Ready(Ok(42))

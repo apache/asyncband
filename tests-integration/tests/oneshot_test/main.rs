@@ -35,10 +35,10 @@ use std::task::Poll;
 use asyncband::blocking::FutureExt;
 use asyncband::oneshot;
 use asyncband::oneshot::TryRecvError;
+use tests_integration::WakeCounter;
 use tests_integration::waker_on_clone;
 
 use crate::support::DropProbe;
-use crate::support::WakerProbe;
 use crate::support::spawn_named;
 use crate::support::spin_until;
 
@@ -160,23 +160,23 @@ fn poll_then_send() {
     let (sender, receiver) = oneshot::channel::<u128>();
     let mut receiver = receiver.into_future();
 
-    let (waker, waker_probe) = WakerProbe::new();
+    let (waker, wakes) = WakeCounter::new();
     let mut context = Context::from_waker(&waker);
 
     assert_eq!(Pin::new(&mut receiver).poll(&mut context), Poll::Pending);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 2);
-    assert_eq!(waker_probe.wake_count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 2);
+    assert_eq!(wakes.count(), 0);
 
     sender.send(1234).unwrap();
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 1);
-    assert_eq!(waker_probe.wake_count(), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 1);
+    assert_eq!(wakes.count(), 1);
 
     assert_eq!(
         Pin::new(&mut receiver).poll(&mut context),
         Poll::Ready(Ok(1234))
     );
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 1);
-    assert_eq!(waker_probe.wake_count(), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 1);
+    assert_eq!(wakes.count(), 1);
 }
 
 #[test]
@@ -184,23 +184,23 @@ fn poll_then_drop_sender() {
     let (sender, receiver) = oneshot::channel::<u128>();
     let mut receiver = receiver.into_future();
 
-    let (waker, waker_probe) = WakerProbe::new();
+    let (waker, wakes) = WakeCounter::new();
     let mut context = Context::from_waker(&waker);
 
     assert_eq!(Pin::new(&mut receiver).poll(&mut context), Poll::Pending);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 2);
-    assert_eq!(waker_probe.wake_count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 2);
+    assert_eq!(wakes.count(), 0);
 
     drop(sender);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 1);
-    assert_eq!(waker_probe.wake_count(), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 1);
+    assert_eq!(wakes.count(), 1);
 
     assert_eq!(
         Pin::new(&mut receiver).poll(&mut context),
         Poll::Ready(Err(oneshot::RecvError::Disconnected))
     );
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 1);
-    assert_eq!(waker_probe.wake_count(), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 1);
+    assert_eq!(wakes.count(), 1);
 }
 
 #[test]
@@ -208,27 +208,27 @@ fn poll_with_different_wakers() {
     let (sender, receiver) = oneshot::channel::<u128>();
     let mut receiver = receiver.into_future();
 
-    let (waker1, waker_probe1) = WakerProbe::new();
+    let (waker1, wakes1) = WakeCounter::new();
     let mut context1 = Context::from_waker(&waker1);
 
     assert_eq!(Pin::new(&mut receiver).poll(&mut context1), Poll::Pending);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe1), 2);
-    assert_eq!(waker_probe1.wake_count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes1), 2);
+    assert_eq!(wakes1.count(), 0);
 
-    let (waker2, waker_probe2) = WakerProbe::new();
+    let (waker2, wakes2) = WakeCounter::new();
     let mut context2 = Context::from_waker(&waker2);
 
     assert_eq!(Pin::new(&mut receiver).poll(&mut context2), Poll::Pending);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe1), 1);
-    assert_eq!(waker_probe1.wake_count(), 0);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe2), 2);
-    assert_eq!(waker_probe2.wake_count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes1), 1);
+    assert_eq!(wakes1.count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes2), 2);
+    assert_eq!(wakes2.count(), 0);
 
     sender.send(1234).unwrap();
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe1), 1);
-    assert_eq!(waker_probe1.wake_count(), 0);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe2), 1);
-    assert_eq!(waker_probe2.wake_count(), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes1), 1);
+    assert_eq!(wakes1.count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes2), 1);
+    assert_eq!(wakes2.count(), 1);
 }
 
 #[test]
@@ -274,27 +274,27 @@ fn poll_with_different_wakers_across_threads() {
     let (sender, receiver) = oneshot::channel::<u128>();
     let mut receiver = receiver.into_future();
 
-    let (waker1, waker_probe1) = WakerProbe::new();
+    let (waker1, wakes1) = WakeCounter::new();
     let mut context1 = Context::from_waker(&waker1);
 
     assert_eq!(Pin::new(&mut receiver).poll(&mut context1), Poll::Pending);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe1), 2);
-    assert_eq!(waker_probe1.wake_count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes1), 2);
+    assert_eq!(wakes1.count(), 0);
 
     let receiver_thread = spawn_named("receiver", move || {
-        let (waker2, waker_probe2) = WakerProbe::new();
+        let (waker2, wakes2) = WakeCounter::new();
         let mut context2 = Context::from_waker(&waker2);
 
         assert_eq!(Pin::new(&mut receiver).poll(&mut context2), Poll::Pending);
-        assert_eq!(WakerProbe::live_waker_count(&waker_probe2), 2);
-        assert_eq!(waker_probe2.wake_count(), 0);
+        assert_eq!(WakeCounter::live_wakers(&wakes2), 2);
+        assert_eq!(wakes2.count(), 0);
 
         drop(receiver);
-        assert_eq!(WakerProbe::live_waker_count(&waker_probe2), 1);
+        assert_eq!(WakeCounter::live_wakers(&wakes2), 1);
     });
 
     receiver_thread.join().unwrap();
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe1), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes1), 1);
     assert!(sender.is_disconnected());
 }
 
@@ -303,16 +303,16 @@ fn drop_pending_receiver_disconnects_channel_and_drops_waker() {
     let (sender, receiver) = oneshot::channel::<u128>();
     let mut receiver = receiver.into_future();
 
-    let (waker, waker_probe) = WakerProbe::new();
+    let (waker, wakes) = WakeCounter::new();
     let mut context = Context::from_waker(&waker);
 
     assert_eq!(Pin::new(&mut receiver).poll(&mut context), Poll::Pending);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 2);
-    assert_eq!(waker_probe.wake_count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 2);
+    assert_eq!(wakes.count(), 0);
 
     drop(receiver);
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 1);
-    assert_eq!(waker_probe.wake_count(), 0);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 1);
+    assert_eq!(wakes.count(), 0);
     assert!(sender.is_disconnected());
 
     let error = sender.send(1234).unwrap_err();
@@ -325,7 +325,7 @@ fn poll_then_drop_receiver_during_send() {
     let (message, message_drop_count) = DropProbe::new(1234u128);
     let mut receiver = receiver.into_future();
 
-    let (waker, _waker_probe) = WakerProbe::new();
+    let (waker, _wakes) = WakeCounter::new();
     let mut context = Context::from_waker(&waker);
 
     assert!(matches!(
@@ -345,7 +345,7 @@ fn poll_then_drop_receiver_during_send() {
 fn poll_then_drop_receiver_during_sender_drop() {
     let (sender, receiver) = oneshot::channel::<i32>();
     let mut receiver = receiver.into_future();
-    let (waker, waker_probe) = WakerProbe::new();
+    let (waker, wakes) = WakeCounter::new();
     let mut context = Context::from_waker(&waker);
 
     assert!(matches!(
@@ -358,7 +358,7 @@ fn poll_then_drop_receiver_during_sender_drop() {
     sender_thread.join().unwrap();
 
     // Either endpoint may claim the stored waker; neither may leave it in the freed channel.
-    assert_eq!(WakerProbe::live_waker_count(&waker_probe), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 1);
 }
 
 #[test]
@@ -408,7 +408,7 @@ fn concurrent_send_and_poll_to_completion() {
 
     let receiver_thread = spawn_named("receiver", move || {
         let mut receiver = receiver.into_future();
-        let (waker, _waker_probe) = WakerProbe::new();
+        let (waker, _wakes) = WakeCounter::new();
         let mut context = Context::from_waker(&waker);
 
         spin_until("poll ready with message", || {
@@ -434,7 +434,7 @@ fn concurrent_drop_sender_and_poll_to_completion() {
 
     let receiver_thread = spawn_named("receiver", move || {
         let mut receiver = receiver.into_future();
-        let (waker, _waker_probe) = WakerProbe::new();
+        let (waker, _wakes) = WakeCounter::new();
         let mut context = Context::from_waker(&waker);
 
         spin_until("poll ready with disconnection", || {
@@ -460,7 +460,7 @@ fn poll_then_complete_receiver_during_sender_wake() {
         let send = round % 2 == 0;
         let (sender, receiver) = oneshot::channel::<i32>();
         let mut receiver = receiver.into_future();
-        let (waker, _waker_probe) = WakerProbe::new();
+        let (waker, _wakes) = WakeCounter::new();
         let mut context = Context::from_waker(&waker);
 
         // Register the waker first so sending or dropping the sender takes the waking path.

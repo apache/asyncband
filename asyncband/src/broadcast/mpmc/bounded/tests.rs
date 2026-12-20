@@ -21,11 +21,10 @@
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::pin;
-use std::sync::atomic::AtomicBool;
-use std::task::Wake;
 use std::task::Waker;
 
 use super::*;
+use crate::test_support::WakeCounter;
 
 #[test]
 #[should_panic(expected = "broadcast channel version counter overflowed")]
@@ -62,15 +61,6 @@ fn full_channel_rejects_the_value_at_the_last_version() {
 
 #[test]
 fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
-    #[derive(Default)]
-    struct Woke(AtomicBool);
-
-    impl Wake for Woke {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
     let (tx, rx) = bounded(1);
     drop(rx);
     tx.shared.inner.lock().log.set_tail(u64::MAX);
@@ -81,8 +71,7 @@ fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
     let mut send = pin!(tx.send(None));
     assert!(send.as_mut().poll(&mut noop_cx).is_pending());
 
-    let woke = Arc::new(Woke::default());
-    let waker = Waker::from(woke.clone());
+    let (waker, wakes) = WakeCounter::new();
     let mut cx = Context::from_waker(&waker);
     let mut waiting = pin!(tx.reserve());
     assert!(waiting.as_mut().poll(&mut cx).is_pending());
@@ -98,8 +87,8 @@ fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
         |value| permit.send(Some(value)),
     );
 
-    assert!(!woke.0.load(Ordering::Relaxed));
+    assert_eq!(wakes.count(), 0);
     assert!(catch_unwind(AssertUnwindSafe(|| send.as_mut().poll(&mut noop_cx))).is_err());
-    assert!(woke.0.load(Ordering::Relaxed));
+    assert!(wakes.count() > 0);
     assert!(waiting.as_mut().poll(&mut cx).is_ready());
 }

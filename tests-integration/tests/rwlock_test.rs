@@ -25,6 +25,7 @@ use asyncband::rwlock::*;
 use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tokio::sync::Barrier;
+use tokio::sync::oneshot;
 
 #[test]
 fn try_methods_respect_held_guards() {
@@ -479,13 +480,15 @@ async fn aborted_task_releases_its_owned_mapped_rwlock_guard() {
     let write_guard = rwlock.clone().write_owned().await;
     let mut mapped = OwnedRwLockWriteGuard::map(write_guard, |values| &mut values[0]);
     *mapped = 10;
+    let (entered_tx, entered_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let _mapped = mapped;
+        entered_tx.send(()).unwrap();
         pending::<()>().await;
     });
     assert!(rwlock.try_read().is_none());
 
-    tokio::task::yield_now().await;
+    entered_rx.await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(*rwlock.try_read().unwrap(), [10, 2]);
