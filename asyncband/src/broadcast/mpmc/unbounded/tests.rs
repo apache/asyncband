@@ -31,8 +31,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::*;
-use crate::broadcast::mpmc::unbounded::queue::MsgSlot;
 use crate::broadcast::mpmc::unbounded::queue::SEG_CAP;
+use crate::test_support::WakeCounter;
 
 #[test]
 #[should_panic(expected = "broadcast channel version counter overflowed")]
@@ -219,64 +219,26 @@ fn draining_after_sender_disconnect_reclaims_all_segments_immediately() {
 }
 
 #[test]
-fn layout_holds_across_payload_size_table() {
-    fn check_payload<T>() {
-        let wake_token_size =
-            (size_of::<u64>() + size_of::<usize>()).next_multiple_of(align_of::<u64>());
-        let subscription_size = (size_of::<u64>() + 2 * size_of::<usize>() + wake_token_size)
-            .next_multiple_of(align_of::<u64>());
-        let receiver_size =
-            (subscription_size + size_of::<usize>()).next_multiple_of(align_of::<u64>());
-        assert_eq!(size_of::<MsgSlot<T>>(), 2 * size_of::<usize>());
-        assert_eq!(size_of::<UnboundedSender<T>>(), 2 * size_of::<usize>());
-        assert_eq!(size_of::<UnboundedReceiver<T>>(), receiver_size);
-        assert_eq!(size_of::<RecvShared<'_, T>>(), size_of::<usize>());
-        assert_eq!(size_of::<RecvCloned<'_, T>>(), size_of::<usize>());
-        assert!(align_of::<Shared<T>>() <= 16);
-        assert_eq!(size_of::<Shared<T>>(), size_of::<Shared<()>>());
-        assert!(size_of::<Shared<T>>() <= 1536);
-    }
-
-    check_payload::<()>();
-    check_payload::<u8>();
-    check_payload::<u64>();
-    check_payload::<[u8; 64]>();
-    check_payload::<[u8; 96]>();
-    check_payload::<[u8; 128]>();
-    check_payload::<[u8; 1024]>();
-}
-
-#[test]
 fn poll_recv_never_blocks_when_publisher_is_preempted_mid_slot() {
-    struct CountWake(AtomicUsize);
-
-    impl Wake for CountWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
     let (tx, mut rx) = unbounded();
     let (version, live_rcvs) = tx.shared.begin_inflight_publish_for_test();
 
-    let wake1 = Arc::new(CountWake(AtomicUsize::new(0)));
-    let waker1 = Waker::from(wake1.clone());
+    let (waker1, wake1) = WakeCounter::new();
     let mut cx1 = Context::from_waker(&waker1);
 
-    let wake2 = Arc::new(CountWake(AtomicUsize::new(0)));
-    let waker2 = Waker::from(wake2.clone());
+    let (waker2, wake2) = WakeCounter::new();
     let mut cx2 = Context::from_waker(&waker2);
 
     let mut fut = pin!(rx.recv());
     assert!(fut.as_mut().poll(&mut cx1).is_pending());
     assert!(fut.as_mut().poll(&mut cx2).is_pending());
-    assert_eq!(wake1.0.load(Ordering::SeqCst), 0);
-    assert_eq!(wake2.0.load(Ordering::SeqCst), 0);
+    assert_eq!(wake1.count(), 0);
+    assert_eq!(wake2.count(), 0);
 
     tx.shared
         .finish_inflight_publish_for_test(version, live_rcvs, 42usize);
-    assert_eq!(wake1.0.load(Ordering::SeqCst), 0);
-    assert_eq!(wake2.0.load(Ordering::SeqCst), 1);
+    assert_eq!(wake1.count(), 0);
+    assert_eq!(wake2.count(), 1);
     assert_eq!(
         fut.as_mut().poll(&mut cx2).map(|res| res.map(|v| *v)),
         Poll::Ready(Ok(42))

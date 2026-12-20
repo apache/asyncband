@@ -113,28 +113,22 @@ impl Waiters {
     #[must_use = "drop any retired overflow storage after releasing the waiter lock"]
     fn reclaim_unused(&mut self) -> (bool, Option<Box<OverflowWaiters>>) {
         let inline_empty = matches!(self.inline, InlineSlot::Empty);
-        let overflow_empty = self.overflow.as_ref().is_none_or(|overflow| {
-            !overflow.initializers.has_occupied_slots() && overflow.observers.is_empty()
-        });
-
-        if !overflow_empty {
+        let Some(overflow) = self.overflow.as_ref() else {
+            return (inline_empty, None);
+        };
+        if overflow.initializers.has_occupied_slots() || !overflow.observers.is_empty() {
             return (false, None);
         }
 
-        if inline_empty {
-            return (true, self.overflow.take());
-        }
-
-        let should_drop_burst = self.overflow.as_ref().is_some_and(|overflow| {
-            overflow.initializers.capacity() > MAX_RETAINED_OVERFLOW_CAPACITY
-                || overflow.observers.capacity() > MAX_RETAINED_OVERFLOW_CAPACITY
-        });
-        let retired = if should_drop_burst {
+        let retired = if inline_empty
+            || overflow.initializers.capacity() > MAX_RETAINED_OVERFLOW_CAPACITY
+            || overflow.observers.capacity() > MAX_RETAINED_OVERFLOW_CAPACITY
+        {
             self.overflow.take()
         } else {
             None
         };
-        (false, retired)
+        (inline_empty, retired)
     }
 
     fn register_initializer(&mut self, waker: &Waker) -> WaiterKey<WaiterId> {
@@ -163,6 +157,16 @@ impl Waiters {
         }
     }
 
+    fn grant_next_initializer(&mut self) -> Option<Waker> {
+        if let InlineSlot::Initializer(waiter) = &mut self.inline {
+            return Some(waiter.grant());
+        }
+
+        let overflow = self.overflow.as_mut()?;
+        let (_, waiter) = overflow.initializers.unlink_first_waiter()?;
+        Some(waiter.grant())
+    }
+
     fn claim_grant(&mut self, key: WaiterKey<WaiterId>) {
         // Handoff already unlinked the grantee. Only cancellation can remove a queued waiter.
         match key {
@@ -180,6 +184,36 @@ impl Waiters {
                 _ => unreachable!("inline initializer must occupy the inline slot"),
             },
             WaiterKey::Overflow(id) => self.overflow_mut().initializers.remove(id),
+        }
+    }
+
+    fn register_observer(&mut self, waker: &Waker) -> WaiterKey<WakerToken> {
+        if matches!(self.inline, InlineSlot::Empty) {
+            self.inline = InlineSlot::Observer(waker.clone());
+            WaiterKey::Inline
+        } else {
+            let token = self.overflow_or_init().observers.insert(waker);
+            WaiterKey::Overflow(token)
+        }
+    }
+
+    fn update_observer(&mut self, key: &WaiterKey<WakerToken>, waker: &Waker) -> Option<Waker> {
+        match key {
+            WaiterKey::Inline => match &mut self.inline {
+                InlineSlot::Observer(current) => update_waker(current, waker),
+                _ => unreachable!("inline observer registration must occupy the inline slot"),
+            },
+            WaiterKey::Overflow(token) => self.overflow_mut().observers.update(token, waker),
+        }
+    }
+
+    fn remove_observer(&mut self, key: WaiterKey<WakerToken>) -> Waker {
+        match key {
+            WaiterKey::Inline => match mem::take(&mut self.inline) {
+                InlineSlot::Observer(waker) => waker,
+                _ => unreachable!("inline observer registration must occupy the inline slot"),
+            },
+            WaiterKey::Overflow(token) => self.overflow_mut().observers.remove(token),
         }
     }
 
@@ -333,51 +367,25 @@ impl OnceState {
         &self,
         waiters: &mut Waiters,
     ) -> (Option<Waker>, Option<Box<OverflowWaiters>>) {
-        if let InlineSlot::Initializer(waiter) = &mut waiters.inline {
-            let waker = waiter.grant();
-            let (_, retired_overflow) = waiters.reclaim_unused();
-            return (Some(waker), retired_overflow);
-        }
-
-        if let Some(overflow) = waiters.overflow.as_mut() {
-            if let Some((_, waiter)) = overflow.initializers.unlink_first_waiter() {
-                return (Some(waiter.grant()), None);
-            }
-        }
-
-        // `RUNNING` is currently held by the caller and `waiters` is locked, so no other thread
-        // can transition `self.state` concurrently.
+        let next_waker = waiters.grant_next_initializer();
         let (all_empty, retired_overflow) = waiters.reclaim_unused();
-        if all_empty {
-            self.state.store(UNINIT, Ordering::Release);
-        } else {
-            self.state.store(HAS_WAITERS, Ordering::Release);
+        if next_waker.is_none() {
+            let state = if all_empty { UNINIT } else { HAS_WAITERS };
+            self.state.store(state, Ordering::Release);
         }
-        (None, retired_overflow)
+        (next_waker, retired_overflow)
     }
 
     #[must_use = "drop any retired overflow storage after releasing the waiter lock"]
     fn reclaim_if_unused(&self, waiters: &mut Waiters) -> Option<Box<OverflowWaiters>> {
         let (all_empty, retired_overflow) = waiters.reclaim_unused();
         if all_empty {
-            self.clear_has_waiters();
+            // COMPLETE never sets HAS_WAITERS. While the bit is set, complete_init and
+            // abort_init need this lock to reach COMPLETE or UNINIT. A relaxed RMW
+            // preserves any concurrent acquisition of RUNNING.
+            self.state.fetch_and(!HAS_WAITERS, Ordering::Relaxed);
         }
         retired_overflow
-    }
-
-    fn clear_has_waiters(&self) {
-        let mut s = self.state.load(Ordering::Relaxed);
-        while s & HAS_WAITERS != 0 && s != COMPLETE {
-            match self.state.compare_exchange_weak(
-                s,
-                s & !HAS_WAITERS,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => s = actual,
-            }
-        }
     }
 }
 
@@ -554,18 +562,37 @@ struct OnceWait<'a> {
 impl Future for OnceWait<'_> {
     type Output = ();
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self { once, key } = self.get_mut();
-        if once.is_completed() {
-            *key = None;
+        let this = self.get_mut();
+        if this.once.is_completed() {
+            this.key = None;
             return Poll::Ready(());
         }
+        this.poll_slow(cx)
+    }
+}
 
+impl OnceWait<'_> {
+    #[cold]
+    fn poll_slow(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Self { once, key } = self;
         let mut waiters = once.waiters.lock();
+        if let Some(k) = key {
+            if once.is_completed() {
+                *key = None;
+                return Poll::Ready(());
+            }
+
+            let retired_waker = waiters.update_observer(k, cx.waker());
+            drop(waiters);
+            drop(retired_waker);
+            return Poll::Pending;
+        }
+
         let mut s = once.state.load(Ordering::Acquire);
         while s & HAS_WAITERS == 0 {
             if s == COMPLETE {
-                *key = None;
                 return Poll::Ready(());
             }
             match once.state.compare_exchange_weak(
@@ -579,56 +606,36 @@ impl Future for OnceWait<'_> {
             }
         }
 
-        let retired_waker = match key {
-            None if matches!(waiters.inline, InlineSlot::Empty) => {
-                waiters.inline = InlineSlot::Observer(cx.waker().clone());
-                *key = Some(WaiterKey::Inline);
-                None
-            }
-            None => {
-                let token = waiters.overflow_or_init().observers.insert(cx.waker());
-                *key = Some(WaiterKey::Overflow(token));
-                None
-            }
-            Some(WaiterKey::Inline) => match &mut waiters.inline {
-                InlineSlot::Observer(current) => update_waker(current, cx.waker()),
-                _ => unreachable!("inline observer registration must occupy the inline slot"),
-            },
-            Some(WaiterKey::Overflow(token)) => {
-                waiters.overflow_mut().observers.update(token, cx.waker())
-            }
-        };
+        *key = Some(waiters.register_observer(cx.waker()));
         drop(waiters);
-        drop(retired_waker);
         Poll::Pending
+    }
+
+    #[cold]
+    fn drop_registered(&self, key: WaiterKey<WakerToken>) {
+        let once = self.once;
+        let mut waiters = once.waiters.lock();
+        if once.is_completed() {
+            return;
+        }
+
+        let removed_waker = waiters.remove_observer(key);
+        let retired_overflow = once.reclaim_if_unused(&mut waiters);
+        drop(waiters);
+        drop(removed_waker);
+        drop(retired_overflow);
     }
 }
 
 impl Drop for OnceWait<'_> {
+    #[inline]
     fn drop(&mut self) {
         let Some(key) = self.key.take() else {
             return;
         };
-        if self.once.is_completed() {
-            return;
+        if !self.once.is_completed() {
+            self.drop_registered(key);
         }
-
-        let mut waiters = self.once.waiters.lock();
-        if self.once.is_completed() {
-            return;
-        }
-
-        let removed_waker = match key {
-            WaiterKey::Inline => match mem::take(&mut waiters.inline) {
-                InlineSlot::Observer(waker) => waker,
-                _ => unreachable!("inline observer registration must occupy the inline slot"),
-            },
-            WaiterKey::Overflow(token) => waiters.overflow_mut().observers.remove(token),
-        };
-        let retired_overflow = self.once.reclaim_if_unused(&mut waiters);
-        drop(waiters);
-        drop(removed_waker);
-        drop(retired_overflow);
     }
 }
 
@@ -637,10 +644,7 @@ mod tests {
     use std::pin::pin;
 
     use super::*;
-
-    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-        future.poll(&mut Context::from_waker(Waker::noop()))
-    }
+    use crate::test_support::poll_once;
 
     #[test]
     fn reclaims_overflow_storage_when_all_waiters_leave() {

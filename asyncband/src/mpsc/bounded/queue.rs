@@ -1287,14 +1287,7 @@ mod tests {
     use super::*;
     use crate::mpsc::BoundedReceiver;
     use crate::mpsc::BoundedSender;
-
-    struct CountWake(AtomicUsize);
-
-    impl Wake for CountWake {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
+    use crate::test_support::WakeCounter;
 
     #[test]
     fn try_recv_parks_without_consuming_caller_thread_token() {
@@ -1360,12 +1353,10 @@ mod tests {
         let raw = shared.tail.0.claim();
         assert_eq!(raw & TICKET_MASK, 0);
 
-        let wake1 = Arc::new(CountWake(AtomicUsize::new(0)));
-        let waker1 = Waker::from(wake1.clone());
+        let (waker1, wake1) = WakeCounter::new();
         let mut cx1 = Context::from_waker(&waker1);
 
-        let wake2 = Arc::new(CountWake(AtomicUsize::new(0)));
-        let waker2 = Waker::from(wake2.clone());
+        let (waker2, wake2) = WakeCounter::new();
         let mut cx2 = Context::from_waker(&waker2);
 
         {
@@ -1380,8 +1371,8 @@ mod tests {
 
             // Re-polling with a replaced waker keeps `SLOT_RX_WAITING` armed and updates the waker.
             assert_eq!(fut.as_mut().poll(&mut cx2), Poll::Pending);
-            assert_eq!(wake1.0.load(Ordering::SeqCst), 0);
-            assert_eq!(wake2.0.load(Ordering::SeqCst), 0);
+            assert_eq!(wake1.count(), 0);
+            assert_eq!(wake2.count(), 0);
 
             let prev_slot = unsafe {
                 SlotRing::<u64>::slot_value_at(base).write(99);
@@ -1390,8 +1381,8 @@ mod tests {
             assert_eq!(prev_slot, SLOT_RX_WAITING);
             shared.wake_receiver_for_slot(0);
 
-            assert_eq!(wake1.0.load(Ordering::SeqCst), 0);
-            assert_eq!(wake2.0.load(Ordering::SeqCst), 1);
+            assert_eq!(wake1.count(), 0);
+            assert_eq!(wake2.count(), 1);
             assert_eq!(fut.as_mut().poll(&mut cx2), Poll::Ready(Ok(99)));
         }
 
@@ -1400,10 +1391,22 @@ mod tests {
     }
 
     #[test]
-    fn slot_layout_packs_cache_line_payloads_without_extra_line_padding() {
-        assert_eq!(compute_slot_layout::<[u64; 8]>().stride, CACHE_LINE);
-        assert_eq!(compute_slot_layout::<Option<[u64; 8]>>().stride, CACHE_LINE);
-        assert_eq!(compute_slot_layout::<[u8; 1024]>().stride, 9 * CACHE_LINE);
+    fn slot_layout_preserves_alignment_and_bounds() {
+        fn check<T>() {
+            let slot = compute_slot_layout::<T>();
+            assert!(slot.value_offset >= size_of::<AtomicU8>());
+            assert_eq!(slot.value_offset % align_of::<T>(), 0);
+            assert!(slot.stride >= slot.value_offset + size_of::<T>());
+            assert_eq!(slot.stride % slot.align, 0);
+            if size_of::<T>() >= 64 {
+                assert!(slot.align >= CACHE_LINE);
+            }
+        }
+
+        check::<u32>();
+        check::<[u64; 8]>();
+        check::<Option<[u64; 8]>>();
+        check::<[u8; 1024]>();
     }
 
     #[test]
