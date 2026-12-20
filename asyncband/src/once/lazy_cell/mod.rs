@@ -30,7 +30,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
-use std::task::ready;
 
 use crate::internal::once_state::InitGuard;
 use crate::internal::once_state::OnceState;
@@ -129,9 +128,9 @@ unsafe impl<T: Send + Sync, Fut: Send, F: Send> Sync for LazyCell<T, Fut, F> {}
 // Keep mutually exclusive phases in an enum so an inline future shares storage with its
 // initializer instead of making the cell large enough to hold both at once.
 enum State<F, Fut> {
-    Initializer(Option<F>),
+    Initializer(F),
     Attempt(Fut),
-    Complete,
+    Empty,
 }
 
 impl<T, Fut, F> LazyCell<T, Fut, F> {
@@ -173,7 +172,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
     {
         Self {
             value: ValueCell::empty(),
-            state: UnsafeCell::new(State::Initializer(Some(initializer))),
+            state: UnsafeCell::new(State::Initializer(initializer)),
             once: OnceState::new(false),
             poisoned: AtomicBool::new(false),
         }
@@ -425,46 +424,31 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
-    // SAFETY: The initializer is not structurally pinned. We only move it from the initializer
-    // variant, which cannot contain a pinned future.
-    let initializer = match unsafe { state.as_mut().get_unchecked_mut() } {
-        State::Initializer(initializer) => Some(
-            initializer
-                .take()
-                .expect("LazyCell initializer missing while uninitialized"),
-        ),
-        State::Attempt(_) => None,
-        State::Complete => panic!("LazyCell state complete while value is uninitialized"),
-    };
-
-    if let Some(initializer) = initializer {
-        let poison = PoisonOnUnwind(poisoned);
-        let future = initializer();
-        mem::forget(poison);
-
-        state.set(State::Attempt(future));
+    // A panic during creation, polling, or destruction of the completed future poisons the cell.
+    let poison = PoisonOnUnwind(poisoned);
+    // SAFETY: Inspect the discriminant without borrowing the whole suspended future as shared.
+    // Only the initializer can be moved out, since the attempt is structurally pinned.
+    let slot = unsafe { state.as_mut().get_unchecked_mut() };
+    if matches!(slot, State::Initializer(_)) {
+        let State::Initializer(initializer) = mem::replace(slot, State::Empty) else {
+            unreachable!();
+        };
+        state.set(State::Attempt(initializer()));
     }
 
-    let poll = {
-        let poison = PoisonOnUnwind(poisoned);
-        // SAFETY: The state remains pinned while this future is polled, and the attempt is never
-        // moved after it is installed.
-        let attempt = match unsafe { state.as_mut().get_unchecked_mut() } {
-            State::Attempt(attempt) => attempt,
-            State::Initializer(_) => unreachable!(),
-            State::Complete => unreachable!(),
+    // SAFETY: The attempt stays pinned across polls and is dropped in place by `Pin::set`.
+    let attempt = unsafe {
+        let State::Attempt(attempt) = state.as_mut().get_unchecked_mut() else {
+            unreachable!("uninitialized LazyCell must have an active attempt");
         };
-        let poll = unsafe { Pin::new_unchecked(attempt) }.poll(cx);
-        mem::forget(poison);
-        poll
+        Pin::new_unchecked(attempt)
     };
-
-    let value = ready!(poll);
-    // A panic while dropping the completed future also poisons the cell.
-    let poison = PoisonOnUnwind(poisoned);
-    state.set(State::Complete);
+    let poll = attempt.poll(cx);
+    if poll.is_ready() {
+        state.set(State::Empty);
+    }
     mem::forget(poison);
-    Poll::Ready(value)
+    poll
 }
 
 // A default cell starts empty, so `Ready<T>` is a real attempt type: forcing the cell creates
@@ -509,7 +493,7 @@ impl<T> LazyCell<T, Pending<T>> {
     pub const fn from_value(value: T) -> Self {
         Self {
             value: ValueCell::with_value(value),
-            state: UnsafeCell::new(State::Complete),
+            state: UnsafeCell::new(State::Empty),
             once: OnceState::new(true),
             poisoned: AtomicBool::new(false),
         }

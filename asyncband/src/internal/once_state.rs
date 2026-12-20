@@ -382,12 +382,6 @@ impl<'a> Future for AcquireInit<'a> {
             .once
             .expect("Once initialization polled after completion");
 
-        if once.is_completed() {
-            this.once = None;
-            this.registration = InitRegistration::Unregistered;
-            return Poll::Ready(None);
-        }
-
         if matches!(this.registration, InitRegistration::Unregistered) {
             match once.try_begin_init() {
                 TryBegin::Completed => {
@@ -400,6 +394,10 @@ impl<'a> Future for AcquireInit<'a> {
                 }
                 TryBegin::Contended => {}
             }
+        } else if once.is_completed() {
+            this.once = None;
+            this.registration = InitRegistration::Unregistered;
+            return Poll::Ready(None);
         }
 
         this.poll_contended(once, cx)
@@ -414,7 +412,8 @@ impl<'a> AcquireInit<'a> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<InitGuard<'a>>> {
         let mut waiters = once.waiters.lock();
-        if once.is_completed() {
+        let mut s = once.state.load(Ordering::Acquire);
+        if s == COMPLETE {
             self.once = None;
             self.registration = InitRegistration::Unregistered;
             return Poll::Ready(None);
@@ -465,7 +464,6 @@ impl<'a> AcquireInit<'a> {
             InitRegistration::Unregistered => {}
         }
 
-        let mut s = once.state.load(Ordering::Acquire);
         loop {
             if s == COMPLETE {
                 self.once = None;
@@ -593,11 +591,6 @@ impl Future for OnceWait<'_> {
         }
 
         let mut waiters = once.waiters.lock();
-        if once.is_completed() {
-            *registration = ObserverRegistration::Unregistered;
-            return Poll::Ready(());
-        }
-
         let mut s = once.state.load(Ordering::Acquire);
         while s & HAS_WAITERS == 0 {
             if s == COMPLETE {
