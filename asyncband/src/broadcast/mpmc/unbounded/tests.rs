@@ -443,7 +443,7 @@ fn mixed_fast_and_slow_receiver_drops_reclaim_all_live_receivers() {
 }
 
 #[test]
-fn reentrant_waker_sending_past_first_heap_segment_and_subscribing_preserves_chain() {
+fn reentrant_subscription_at_first_segment_boundary_preserves_chain() {
     struct SendAndSubscribeWake {
         tx: UnboundedSender<usize>,
         late_rx: Mutex<Option<UnboundedReceiver<usize>>>,
@@ -455,11 +455,12 @@ fn reentrant_waker_sending_past_first_heap_segment_and_subscribing_preserves_cha
             if self.fired.swap(true, Ordering::AcqRel) {
                 return;
             }
-            for i in 9..(SEG_CAP + 16) {
+            // Stop before the next boundary publisher can install the anchor.
+            for i in 9..SEG_CAP {
                 self.tx.send(i);
             }
             let late = self.tx.subscribe();
-            self.tx.send(SEG_CAP + 16);
+            self.tx.send(SEG_CAP);
             *self.late_rx.lock().unwrap() = Some(late);
         }
     }
@@ -480,8 +481,8 @@ fn reentrant_waker_sending_past_first_heap_segment_and_subscribing_preserves_cha
     let mut cx = Context::from_waker(&waker);
 
     // Park `rx_async` at version 8 before `anchor_seg` is installed; sending version 8 wakes it
-    // while `anchor_seg` is still `None`, so the reentrant waker overflows past `SEG_CAP` and
-    // calls `subscribe()` before the outer send installs `anchor_seg`.
+    // while `anchor_seg` is still `None`. The new subscription must link the next segment to the
+    // existing chain even though its first message belongs to a different segment.
     {
         let mut fut = pin!(rx_async.recv());
         assert!(fut.as_mut().poll(&mut cx).is_pending());
@@ -495,13 +496,13 @@ fn reentrant_waker_sending_past_first_heap_segment_and_subscribing_preserves_cha
     }
 
     let mut rx_late = wake_state.late_rx.lock().unwrap().take().unwrap();
-    for i in 9..=(SEG_CAP + 16) {
+    for i in 9..=SEG_CAP {
         assert_eq!(*rx_async.try_recv().unwrap(), i);
     }
-    for i in 0..=(SEG_CAP + 16) {
+    for i in 0..=SEG_CAP {
         assert_eq!(*rx_inline.try_recv().unwrap(), i);
     }
-    assert_eq!(*rx_late.try_recv().unwrap(), SEG_CAP + 16);
+    assert_eq!(*rx_late.try_recv().unwrap(), SEG_CAP);
     assert_eq!(rx_async.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(rx_inline.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(rx_late.try_recv(), Err(TryRecvError::Empty));

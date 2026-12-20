@@ -882,50 +882,47 @@ impl<T> Shared<T> {
             None if lag >= ANCHOR_LAG_LIMIT => self.state.write(),
             None => return,
         };
-        if self.live_receivers.load(Ordering::Acquire) == 0 {
+        if let Some(anchor) = &state.anchor_seg {
+            // The write guard pins the tail on this chain. Only the initial anchor needs to
+            // publish the tail and coordinate with inline receivers through `first_next`.
+            let tip = self.tail_ptr.load(Ordering::Relaxed);
+            if ptr::eq(Arc::as_ptr(anchor), tip) {
+                return;
+            }
+            let mut next = anchor;
+            while !ptr::eq(Arc::as_ptr(next), tip) {
+                next = next
+                    .next
+                    .get()
+                    .expect("tail_ptr must be reachable from anchor_seg");
+            }
+            let next = next.clone();
+            let old = state.anchor_seg.replace(next);
+            drop(state);
+            drop(old);
             return;
         }
-        let new_anchor = match state.anchor_seg.as_ref() {
-            Some(cur) => {
-                let tip = self.tail_ptr.load(Ordering::Acquire);
-                let mut walked = cur;
-                if !tip.is_null() {
-                    // SAFETY: `WriteGuard` excludes all publishers and `tip` is reachable from
-                    // `state.anchor_seg`.
-                    let tip_base = unsafe { (*tip).base };
-                    while walked.base < tip_base {
-                        walked = walked
-                            .next
-                            .get()
-                            .expect("tail_ptr must be reachable from anchor_seg");
-                    }
-                }
-                if walked.base <= cur.base {
-                    return;
-                }
-                walked.clone()
-            }
-            None => {
-                let first = {
-                    let Some(first) = self.first_next.lock().clone() else {
-                        return;
-                    };
-                    first
-                };
-                let mut walked = &first;
-                while let Some(next) = walked.next.get() {
-                    walked = next;
-                }
-                walked.clone()
-            }
+
+        // Only a publisher installs the initial anchor. A receiver retry may have raced the
+        // last sender releasing it.
+        if self.is_disconnected() || self.live_receivers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(first) = self.first_next.lock().clone() else {
+            return;
         };
+        let mut walked = &first;
+        while let Some(next) = walked.next.get() {
+            walked = next;
+        }
+        let new_anchor = walked.clone();
 
         // Publish non-null `tail_ptr` (`SeqCst`) before checking `inline_subs` (`SeqCst`) so a
         // concurrent `advance_receiver_seg` clearing the last inline subscriber cannot miss both
         // `tail_ptr != null` and our `first_next` cleanup.
         self.tail_ptr
             .store(Arc::as_ptr(&new_anchor).cast_mut(), Ordering::SeqCst);
-        let old_anchor = state.anchor_seg.replace(new_anchor);
+        state.anchor_seg = Some(new_anchor);
         self.has_heap_segs.store(true, Ordering::SeqCst);
         let old_first = if self.inline_subs.load(Ordering::SeqCst) == 0 {
             self.first_next.lock().take()
@@ -933,7 +930,7 @@ impl<T> Shared<T> {
             None
         };
         drop(state);
-        drop((old_anchor, old_first));
+        drop(old_first);
     }
 
     pub fn subscribe(&self) -> Subscription<T> {
@@ -1298,6 +1295,11 @@ impl<T> Shared<T> {
         }
         if let Some(prev) = &sub.seg {
             let next = prev.next_or_init(self);
+            // The publisher that advanced the tail may have lost its try_write to another
+            // publisher. Retry once on reaching that tail, even if no more messages arrive.
+            if ptr::eq(self.tail_ptr.load(Ordering::Relaxed), Arc::as_ptr(&next)) {
+                self.maybe_advance_anchor(0);
+            }
             sub.slot_ptr = Segment::slot_ptr(&next, 0);
             sub.seg = Some(next);
             return;
@@ -1460,19 +1462,20 @@ mod tests {
     }
 
     #[test]
-    fn boundary_tail_cas_winner_advances_anchor_even_when_slot_zero_is_delayed() {
+    fn draining_after_a_contended_segment_boundary_releases_the_old_anchor() {
         let (shared, mut sub) = Shared::<usize>::channel();
         for i in 0..SEG_CAP {
             shared.send(0, i);
         }
         assert_eq!(shared.state.read(0).anchor_seg.as_ref().unwrap().base, 0);
 
-        // Preempt the boundary-0 publisher (`version == SEG_CAP`) before it loads `tail_ptr`, then
-        // let a peer publish `SEG_CAP + 1` and win the `tail_ptr` CAS onto segment `SEG_CAP`.
+        // A preempted publisher holds its read guard from the claim through the slot write.
+        // Its peer can advance the tail, but cannot acquire the write lock to move the anchor.
+        let publisher = shared.state.read(0);
         let (boundary_ver, live_rcvs) = shared.begin_inflight_publish_for_test();
-        assert_eq!(boundary_ver, SEG_CAP as u64);
         shared.send(1, SEG_CAP + 1);
         shared.finish_inflight_publish_for_test(boundary_ver, live_rcvs, SEG_CAP);
+        drop(publisher);
 
         for expected in 0..=(SEG_CAP + 1) {
             assert_eq!(*shared.try_recv(&mut sub).unwrap().msg, expected);
