@@ -44,7 +44,8 @@ pub fn expected_checksum(messages: usize) -> usize {
     if messages == 0 {
         0
     } else {
-        messages * (messages - 1) / 2
+        // Long batches can exceed a 32-bit checksum. Match the receivers' wrapping sums.
+        (messages as u128 * (messages - 1) as u128 / 2) as usize
     }
 }
 
