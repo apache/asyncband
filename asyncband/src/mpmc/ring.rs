@@ -188,6 +188,8 @@ impl<T> Shared<T> {
             return;
         }
         // The producer lock waits out any publication that observed a live receiver.
+        // Taking producer before consumer also lets a racing Reserve::poll acquire
+        // consumer and register before close drains the waiters.
         let tail = self.producer.lock().tail;
         let (head, mut waiters) = {
             let mut consumer = self.consumer.lock();
@@ -282,18 +284,24 @@ impl<T> Shared<T> {
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         let (value, wake) = {
             let mut consumer = self.consumer.lock();
-            // Observing the last sender's release must precede the final tail check.
-            let closed = !self.has_senders();
             match self.pop(&mut consumer) {
                 Some(result) => result,
-                None if closed => return Err(TryRecvError::Disconnected),
-                None => return Err(TryRecvError::Empty),
+                None => self.pop_or_closed(&mut consumer)?,
             }
         };
         if let Some(waker) = wake {
             waker.wake();
         }
         Ok(value)
+    }
+
+    #[cold]
+    fn pop_or_closed(&self, consumer: &mut Consumer) -> Result<(T, Option<Waker>), TryRecvError> {
+        if self.has_senders() {
+            return Err(TryRecvError::Empty);
+        }
+        // Observing the last sender's release must precede the final tail check.
+        self.pop(consumer).ok_or(TryRecvError::Disconnected)
     }
 
     pub async fn recv(&self) -> Result<T, RecvError> {
@@ -350,10 +358,12 @@ impl<T> Reserve<'_, T> {
             if self.shared.acquire(&mut producer) {
                 return Poll::Ready(Ok(()));
             }
-            // Acquire in producer -> consumer order. Recheck after excluding releases
-            // to cover a pop or permit cancellation between the first check and parking.
+            // Hold producer until we acquire consumer so drop_receiver cannot
+            // drain waiters before we register. Recheck capacity under consumer.
             let consumer = self.shared.consumer.lock();
-            if self.shared.acquire(&mut producer) {
+            if producer.acquired != consumer.limit {
+                producer.cached_limit = consumer.limit;
+                producer.acquired = producer.acquired.wrapping_add(1);
                 return Poll::Ready(Ok(()));
             }
             consumer

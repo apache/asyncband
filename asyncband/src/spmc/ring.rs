@@ -102,7 +102,7 @@ impl<T> Shared<T> {
     }
 
     pub fn has_receivers(&self) -> bool {
-        self.published.load(Ordering::Relaxed) & CLOSED == 0
+        self.published.load(Ordering::Acquire) & CLOSED == 0
     }
 
     pub fn is_empty(&self) -> bool {
@@ -338,28 +338,38 @@ struct Recv<'a, T> {
 impl<T> Recv<'_, T> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
         let mut consumer = self.shared.consumer.lock();
-        if consumer.sender_alive {
-            // Pair with the sender's SeqCst publication followed by its recv_waiting load.
-            // Either this recheck sees the value or the sender takes the lock to notify us.
-            self.shared.recv_waiting.store(true, Ordering::SeqCst);
-        } else {
+        if !consumer.sender_alive {
             // Closing detached every registration.
             self.waiter = None;
         }
-        let Some(value) = self.shared.pop(&mut consumer) else {
-            if !consumer.sender_alive {
-                return Poll::Ready(Err(RecvError::Disconnected));
+        let mut flipped_waiting = false;
+        if consumer.head == consumer.cached_tail {
+            if consumer.sender_alive {
+                // Pair with the sender's SeqCst publication followed by its recv_waiting load.
+                // Either this check sees the value or the sender takes the lock to notify us.
+                self.shared.recv_waiting.store(true, Ordering::SeqCst);
+                flipped_waiting = true;
             }
-            let retired = consumer.recv_waiters.register(&mut self.waiter, cx.waker());
-            drop(consumer);
-            drop(retired);
-            return Poll::Pending;
-        };
+            if !self.shared.has_value(&mut consumer) {
+                if !consumer.sender_alive {
+                    return Poll::Ready(Err(RecvError::Disconnected));
+                }
+                let retired = consumer.recv_waiters.register(&mut self.waiter, cx.waker());
+                drop(consumer);
+                drop(retired);
+                return Poll::Pending;
+            }
+        }
         let retired = self
             .waiter
             .take()
             .map(|id| consumer.recv_waiters.remove(id));
-        self.shared.update_recv_waiting(&consumer);
+        if flipped_waiting || matches!(retired, Some(RetryWaiter::Waiting(_))) {
+            self.shared.update_recv_waiting(&consumer);
+        }
+        let Some(value) = self.shared.pop(&mut consumer) else {
+            unreachable!("value verified present under consumer lock");
+        };
         let wake = consumer.send_waker.take();
         drop(consumer);
         if let Some(waker) = wake {
