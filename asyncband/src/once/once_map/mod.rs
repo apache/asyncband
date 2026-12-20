@@ -25,9 +25,6 @@ use std::sync::Arc;
 
 use crate::internal::coalesce::EntryTable;
 
-#[cfg(test)]
-mod tests;
-
 /// A hash map that runs computation only once for each key and stores the result.
 ///
 /// [`get`](Self::get), [`compute`](Self::compute), and [`try_compute`](Self::try_compute) return

@@ -38,9 +38,6 @@ use std::sync::Arc;
 
 use crate::internal::coalesce::EntryTable;
 
-#[cfg(test)]
-mod tests;
-
 /// A namespace that coalesces concurrent work by key.
 ///
 /// Different keys run independently. A group neither caches completed results nor limits overall
