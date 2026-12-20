@@ -25,6 +25,7 @@ use benchmarks::implementations;
 use benchmarks::poll::bench_context;
 use benchmarks::poll::poll_pending;
 use benchmarks::poll::poll_pinned_ready;
+use benchmarks::runtime::BATCH_MESSAGES;
 use benchmarks::runtime::BOUNDED_CAPACITY;
 use benchmarks::runtime::BROADCAST_MESSAGES;
 use benchmarks::runtime::WORKERS;
@@ -473,4 +474,20 @@ pub fn register(runner: &mut Runner) {
             |B, bencher| bench_no_backpressure_tasks_1p4r::<B>(bencher)
         ),
     );
+
+    runner.local("broadcast/unbounded/tasks-4p1r", 500, |bencher| {
+        let runtime = multi_thread(WORKERS);
+        bencher.bench_local(|| {
+            let (tx, rx) = asyncband::broadcast::mpmc::unbounded::<usize>();
+            let senders = vec![tx.clone(), tx.clone(), tx.clone(), tx];
+            run_broadcast_batch(
+                &runtime,
+                BATCH_MESSAGES,
+                senders,
+                vec![rx],
+                AsyncbandUnbounded::send_range,
+                AsyncbandUnbounded::recv_exact,
+            );
+        });
+    });
 }
