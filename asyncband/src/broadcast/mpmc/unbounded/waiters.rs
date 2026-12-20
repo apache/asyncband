@@ -151,21 +151,22 @@ impl BroadcastWake {
         can_proceed: impl FnOnce() -> bool,
     ) -> bool {
         let mut waiters = self.waiters.lock();
-        let cur_gen = self.wake_gen.load(Ordering::Relaxed);
-        let retired = waiters.register(token, cur_gen, cx.waker());
+        // Arm before rechecking readiness to pair with publication. A racing notifier must
+        // acquire this lock before it can drain the registration.
         self.has_waiters.store(true, Ordering::SeqCst);
         let proceed = can_proceed();
-        let cleared = if proceed {
+        let cur_gen = self.wake_gen.load(Ordering::Relaxed);
+        let retired = if proceed {
             let removed = waiters.remove(token, cur_gen);
             if waiters.is_empty() {
                 self.has_waiters.store(false, Ordering::Release);
             }
             removed
         } else {
-            None
+            waiters.register(token, cur_gen, cx.waker())
         };
         drop(waiters);
-        drop((retired, cleared));
+        drop(retired);
         proceed
     }
 
@@ -230,16 +231,14 @@ impl BroadcastWake {
     }
 
     #[inline]
-    fn finish_notify_locked(&self, waiters: &Waiters, bump_gen: bool) {
+    fn finish_notify_locked(&self, bump_gen: bool) {
         if bump_gen {
             let Some(next) = self.wake_gen.load(Ordering::Relaxed).checked_add(1) else {
                 process::abort();
             };
             self.wake_gen.store(next, Ordering::Release);
         }
-        if waiters.is_empty() {
-            self.has_waiters.store(false, Ordering::Release);
-        }
+        self.has_waiters.store(false, Ordering::Release);
     }
 
     #[inline(never)]
@@ -252,7 +251,7 @@ impl BroadcastWake {
         }
         if waiters.overflow.is_empty() {
             let waker = waiters.slot0.take();
-            self.finish_notify_locked(&waiters, waker.is_some());
+            self.finish_notify_locked(waker.is_some());
             drop(waiters);
             // Wake synchronous in-flight waiters ahead of external async `Waker::wake` callbacks.
             if wake_sync {
@@ -268,7 +267,7 @@ impl BroadcastWake {
             batch.push(w0);
         }
         waiters.overflow.drain_into(&mut batch);
-        self.finish_notify_locked(&waiters, true);
+        self.finish_notify_locked(true);
         drop(waiters);
         if wake_sync {
             self.sync_condvar.notify_all();

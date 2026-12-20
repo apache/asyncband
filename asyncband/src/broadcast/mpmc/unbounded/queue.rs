@@ -1159,10 +1159,7 @@ impl<T> Shared<T> {
             if self.is_detached(sub) {
                 return Poll::Ready(Err(RecvError::Disconnected));
             }
-            if self.tail.load(Ordering::Acquire) <= cur_ver
-                && self.is_disconnected()
-                && self.tail.load(Ordering::Acquire) <= cur_ver
-            {
+            if self.is_disconnected() && self.tail.load(Ordering::Acquire) <= cur_ver {
                 self.wake.clear_async(&mut sub.wait_token);
                 self.detach_disconnected_sub(sub);
                 return Poll::Ready(Err(RecvError::Disconnected));
