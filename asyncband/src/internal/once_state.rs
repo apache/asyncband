@@ -30,6 +30,7 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
+use std::task::ready;
 
 use crate::internal::mutex::Mutex;
 use crate::internal::update_waker;
@@ -198,15 +199,15 @@ impl OnceState {
 
     pub fn acquire_init(&self) -> impl Future<Output = Option<InitGuard<'_>>> + '_ {
         AcquireInit {
-            once: Some(self),
-            registration: InitRegistration::Unregistered,
+            once: self,
+            phase: AcquirePhase::New,
         }
     }
 
     pub fn wait(&self) -> impl Future<Output = ()> + '_ {
         OnceWait {
             once: self,
-            registration: ObserverRegistration::Unregistered,
+            key: None,
         }
     }
 
@@ -359,17 +360,21 @@ impl Drop for InitGuard<'_> {
     }
 }
 
-#[derive(Default)]
-enum InitRegistration {
-    #[default]
-    Unregistered,
+#[derive(Clone, Copy)]
+enum WaiterKey<K> {
     Inline,
-    Overflow(WaiterId),
+    Overflow(K),
+}
+
+enum AcquirePhase {
+    New,
+    Registered(WaiterKey<WaiterId>),
+    Done,
 }
 
 struct AcquireInit<'a> {
-    once: Option<&'a OnceState>,
-    registration: InitRegistration,
+    once: &'a OnceState,
+    phase: AcquirePhase,
 }
 
 impl<'a> Future for AcquireInit<'a> {
@@ -378,95 +383,30 @@ impl<'a> Future for AcquireInit<'a> {
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let once = this
-            .once
-            .expect("Once initialization polled after completion");
-
-        if matches!(this.registration, InitRegistration::Unregistered) {
-            match once.try_begin_init() {
-                TryBegin::Completed => {
-                    this.once = None;
-                    return Poll::Ready(None);
-                }
-                TryBegin::Leading => {
-                    this.once = None;
-                    return Poll::Ready(Some(InitGuard { once }));
-                }
-                TryBegin::Contended => {}
-            }
-        } else if once.is_completed() {
-            this.once = None;
-            this.registration = InitRegistration::Unregistered;
-            return Poll::Ready(None);
-        }
-
-        this.poll_contended(once, cx)
+        let once = this.once;
+        let guard = match this.phase {
+            AcquirePhase::New => match once.try_begin_init() {
+                TryBegin::Completed => None,
+                TryBegin::Leading => Some(InitGuard { once }),
+                TryBegin::Contended => ready!(this.poll_contended(cx)),
+            },
+            AcquirePhase::Registered(_) if once.is_completed() => None,
+            AcquirePhase::Registered(key) => ready!(this.poll_registered(key, cx)),
+            AcquirePhase::Done => panic!("Once initialization polled after completion"),
+        };
+        this.phase = AcquirePhase::Done;
+        Poll::Ready(guard)
     }
 }
 
 impl<'a> AcquireInit<'a> {
     #[cold]
-    fn poll_contended(
-        &mut self,
-        once: &'a OnceState,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<InitGuard<'a>>> {
+    fn poll_contended(&mut self, cx: &mut Context<'_>) -> Poll<Option<InitGuard<'a>>> {
+        let once = self.once;
         let mut waiters = once.waiters.lock();
         let mut s = once.state.load(Ordering::Acquire);
-        if s == COMPLETE {
-            self.once = None;
-            self.registration = InitRegistration::Unregistered;
-            return Poll::Ready(None);
-        }
-
-        match &self.registration {
-            InitRegistration::Inline => match &mut waiters.inline {
-                InlineSlot::Granted => {
-                    waiters.inline = InlineSlot::Empty;
-                    let retired_overflow = once.reclaim_if_unused(&mut waiters);
-                    drop(waiters);
-                    drop(retired_overflow);
-                    self.once = None;
-                    self.registration = InitRegistration::Unregistered;
-                    return Poll::Ready(Some(InitGuard { once }));
-                }
-                InlineSlot::Initializer(current) => {
-                    let retired = update_waker(current, cx.waker());
-                    drop(waiters);
-                    drop(retired);
-                    return Poll::Pending;
-                }
-                _ => unreachable!("inline initializer registration must occupy the inline slot"),
-            },
-            InitRegistration::Overflow(id) => {
-                let id = *id;
-                match waiters.overflow_mut().initializers.waiter_mut(id) {
-                    OverflowInitWaiter::Granted => {
-                        waiters
-                            .overflow_mut()
-                            .initializers
-                            .remove_unlinked_waiter(id);
-                        let retired_overflow = once.reclaim_if_unused(&mut waiters);
-                        drop(waiters);
-                        drop(retired_overflow);
-                        self.once = None;
-                        self.registration = InitRegistration::Unregistered;
-                        return Poll::Ready(Some(InitGuard { once }));
-                    }
-                    OverflowInitWaiter::Waiting(current) => {
-                        let retired = update_waker(current, cx.waker());
-                        drop(waiters);
-                        drop(retired);
-                        return Poll::Pending;
-                    }
-                }
-            }
-            InitRegistration::Unregistered => {}
-        }
-
         loop {
             if s == COMPLETE {
-                self.once = None;
                 return Poll::Ready(None);
             }
             if s & RUNNING == 0 {
@@ -476,10 +416,7 @@ impl<'a> AcquireInit<'a> {
                     Ordering::Acquire,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => {
-                        self.once = None;
-                        return Poll::Ready(Some(InitGuard { once }));
-                    }
+                    Ok(_) => return Poll::Ready(Some(InitGuard { once })),
                     Err(actual) => {
                         s = actual;
                         continue;
@@ -502,20 +439,71 @@ impl<'a> AcquireInit<'a> {
 
         if matches!(waiters.inline, InlineSlot::Empty) && waiters.has_no_overflow_initializers() {
             waiters.inline = InlineSlot::Initializer(cx.waker().clone());
-            self.registration = InitRegistration::Inline;
+            self.phase = AcquirePhase::Registered(WaiterKey::Inline);
         } else {
             let id = waiters
                 .overflow_or_init()
                 .initializers
                 .push_back(OverflowInitWaiter::Waiting(cx.waker().clone()));
-            self.registration = InitRegistration::Overflow(id);
+            self.phase = AcquirePhase::Registered(WaiterKey::Overflow(id));
         }
         drop(waiters);
         Poll::Pending
     }
 
     #[cold]
-    fn drop_registered(&mut self, once: &'a OnceState) {
+    fn poll_registered(
+        &self,
+        key: WaiterKey<WaiterId>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<InitGuard<'a>>> {
+        let once = self.once;
+        let mut waiters = once.waiters.lock();
+        if once.is_completed() {
+            return Poll::Ready(None);
+        }
+
+        match key {
+            WaiterKey::Inline => match &mut waiters.inline {
+                InlineSlot::Granted => {
+                    waiters.inline = InlineSlot::Empty;
+                    let retired_overflow = once.reclaim_if_unused(&mut waiters);
+                    drop(waiters);
+                    drop(retired_overflow);
+                    Poll::Ready(Some(InitGuard { once }))
+                }
+                InlineSlot::Initializer(current) => {
+                    let retired = update_waker(current, cx.waker());
+                    drop(waiters);
+                    drop(retired);
+                    Poll::Pending
+                }
+                _ => unreachable!("inline initializer registration must occupy the inline slot"),
+            },
+            WaiterKey::Overflow(id) => match waiters.overflow_mut().initializers.waiter_mut(id) {
+                OverflowInitWaiter::Granted => {
+                    waiters
+                        .overflow_mut()
+                        .initializers
+                        .remove_unlinked_waiter(id);
+                    let retired_overflow = once.reclaim_if_unused(&mut waiters);
+                    drop(waiters);
+                    drop(retired_overflow);
+                    Poll::Ready(Some(InitGuard { once }))
+                }
+                OverflowInitWaiter::Waiting(current) => {
+                    let retired = update_waker(current, cx.waker());
+                    drop(waiters);
+                    drop(retired);
+                    Poll::Pending
+                }
+            },
+        }
+    }
+
+    #[cold]
+    fn drop_registered(&self, key: WaiterKey<WaiterId>) {
+        let once = self.once;
         let mut waiters = once.waiters.lock();
         if once.is_completed() {
             return;
@@ -523,19 +511,16 @@ impl<'a> AcquireInit<'a> {
 
         let mut removed_waker = None;
         let mut was_granted = false;
-        match mem::take(&mut self.registration) {
-            InitRegistration::Unregistered => unreachable!(),
-            InitRegistration::Inline => match mem::take(&mut waiters.inline) {
+        match key {
+            WaiterKey::Inline => match mem::take(&mut waiters.inline) {
                 InlineSlot::Initializer(waker) => removed_waker = Some(waker),
                 InlineSlot::Granted => was_granted = true,
                 _ => unreachable!("inline initializer registration must occupy the inline slot"),
             },
-            InitRegistration::Overflow(id) => {
-                match waiters.overflow_mut().initializers.remove(id) {
-                    OverflowInitWaiter::Waiting(waker) => removed_waker = Some(waker),
-                    OverflowInitWaiter::Granted => was_granted = true,
-                }
-            }
+            WaiterKey::Overflow(id) => match waiters.overflow_mut().initializers.remove(id) {
+                OverflowInitWaiter::Waiting(waker) => removed_waker = Some(waker),
+                OverflowInitWaiter::Granted => was_granted = true,
+            },
         }
 
         let (next_waker, retired_overflow) = if was_granted {
@@ -555,38 +540,27 @@ impl<'a> AcquireInit<'a> {
 impl Drop for AcquireInit<'_> {
     #[inline]
     fn drop(&mut self) {
-        let Some(once) = self.once else {
+        let AcquirePhase::Registered(key) = self.phase else {
             return;
         };
-        if matches!(self.registration, InitRegistration::Unregistered) {
-            return;
-        }
-        if !once.is_completed() {
-            self.drop_registered(once);
+        if !self.once.is_completed() {
+            self.drop_registered(key);
         }
     }
 }
 
-#[derive(Default)]
-enum ObserverRegistration {
-    #[default]
-    Unregistered,
-    Inline,
-    Overflow(WakerToken),
-}
-
 struct OnceWait<'a> {
     once: &'a OnceState,
-    registration: ObserverRegistration,
+    key: Option<WaiterKey<WakerToken>>,
 }
 
 impl Future for OnceWait<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self { once, registration } = self.get_mut();
+        let Self { once, key } = self.get_mut();
         if once.is_completed() {
-            *registration = ObserverRegistration::Unregistered;
+            *key = None;
             return Poll::Ready(());
         }
 
@@ -594,7 +568,7 @@ impl Future for OnceWait<'_> {
         let mut s = once.state.load(Ordering::Acquire);
         while s & HAS_WAITERS == 0 {
             if s == COMPLETE {
-                *registration = ObserverRegistration::Unregistered;
+                *key = None;
                 return Poll::Ready(());
             }
             match once.state.compare_exchange_weak(
@@ -608,22 +582,22 @@ impl Future for OnceWait<'_> {
             }
         }
 
-        let retired_waker = match registration {
-            ObserverRegistration::Unregistered if matches!(waiters.inline, InlineSlot::Empty) => {
+        let retired_waker = match key {
+            None if matches!(waiters.inline, InlineSlot::Empty) => {
                 waiters.inline = InlineSlot::Observer(cx.waker().clone());
-                *registration = ObserverRegistration::Inline;
+                *key = Some(WaiterKey::Inline);
                 None
             }
-            ObserverRegistration::Unregistered => {
+            None => {
                 let token = waiters.overflow_or_init().observers.insert(cx.waker());
-                *registration = ObserverRegistration::Overflow(token);
+                *key = Some(WaiterKey::Overflow(token));
                 None
             }
-            ObserverRegistration::Inline => match &mut waiters.inline {
+            Some(WaiterKey::Inline) => match &mut waiters.inline {
                 InlineSlot::Observer(current) => update_waker(current, cx.waker()),
                 _ => unreachable!("inline observer registration must occupy the inline slot"),
             },
-            ObserverRegistration::Overflow(token) => {
+            Some(WaiterKey::Overflow(token)) => {
                 waiters.overflow_mut().observers.update(token, cx.waker())
             }
         };
@@ -635,9 +609,9 @@ impl Future for OnceWait<'_> {
 
 impl Drop for OnceWait<'_> {
     fn drop(&mut self) {
-        if matches!(self.registration, ObserverRegistration::Unregistered) {
+        let Some(key) = self.key.take() else {
             return;
-        }
+        };
         if self.once.is_completed() {
             return;
         }
@@ -647,13 +621,12 @@ impl Drop for OnceWait<'_> {
             return;
         }
 
-        let removed_waker = match mem::take(&mut self.registration) {
-            ObserverRegistration::Unregistered => unreachable!(),
-            ObserverRegistration::Inline => match mem::take(&mut waiters.inline) {
+        let removed_waker = match key {
+            WaiterKey::Inline => match mem::take(&mut waiters.inline) {
                 InlineSlot::Observer(waker) => waker,
                 _ => unreachable!("inline observer registration must occupy the inline slot"),
             },
-            ObserverRegistration::Overflow(token) => waiters.overflow_mut().observers.remove(token),
+            WaiterKey::Overflow(token) => waiters.overflow_mut().observers.remove(token),
         };
         let retired_overflow = self.once.reclaim_if_unused(&mut waiters);
         drop(waiters);
