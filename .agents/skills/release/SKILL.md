@@ -1,6 +1,6 @@
 ---
 name: release
-description: Run or resume an Apache Asyncband (Incubating) release, from its tracking issue and frozen source through RC composition, ATR voting, publication, and follow-up; also verify an existing candidate.
+description: Run or resume an Apache Asyncband release, from its tracking issue and frozen source through RC composition, ATR voting, publication, and follow-up; also verify an existing candidate.
 ---
 
 <!--
@@ -22,7 +22,7 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# Release Apache Asyncband (Incubating)
+# Release Apache Asyncband
 
 Use the release tracking issue to coordinate the release. The normal path assumes that signing, GitHub environments, ATR, and crates.io Trusted Publishing are already configured: GitHub builds and stages the candidate; ATR runs the votes and publishes the approved source; the final Git tag publishes the convenience crate.
 
@@ -71,7 +71,7 @@ For a semver-major release, including a pre-1.0 minor bump, document and review 
 
 ## 4. Push the RC and verify the ATR candidate
 
-Use the release manager's personal OpenPGP code-signing key. It must be valid for signing, have a user ID containing their `<asf-id>@apache.org` address, and have its public key published in the [KEYS](https://downloads.apache.org/incubator/asyncband/KEYS) file. A new release manager appends their exported public key to that file in `https://dist.apache.org/repos/dist/release/incubator/asyncband`, keeping every existing key; ATR imports the committee's keys from there. List the matching local keys and set `SIGNING_KEY_FINGERPRINT` to the selected key's primary fingerprint:
+Use the release manager's personal OpenPGP code-signing key. It must be valid for signing, have a user ID containing their `<asf-id>@apache.org` address, and have its public key published in the [KEYS](https://downloads.apache.org/asyncband/KEYS) file. A new release manager appends their exported public key to that file in `https://dist.apache.org/repos/dist/release/asyncband`, keeping every existing key; ATR imports the committee's keys from there. List the matching local keys and set `SIGNING_KEY_FINGERPRINT` to the selected key's primary fingerprint:
 
 ```shell
 gpg --list-secret-keys --with-fingerprint '<asf-id>@apache.org'
@@ -84,7 +84,7 @@ Set `RC` to the next unused positive candidate number. The package and ATR versi
 RC_TAG="v${VERSION}-rc.${RC}"
 test "$(git rev-parse HEAD)" = "${RELEASE_COMMIT}"
 test -z "$(git status --porcelain)"
-git tag --sign --local-user "${SIGNING_KEY_FINGERPRINT}" "${RC_TAG}" --message "Apache Asyncband (Incubating) ${VERSION} release candidate ${RC}" "${RELEASE_COMMIT}"
+git tag --sign --local-user "${SIGNING_KEY_FINGERPRINT}" "${RC_TAG}" --message "Apache Asyncband ${VERSION} release candidate ${RC}" "${RELEASE_COMMIT}"
 git verify-tag "${RC_TAG}"
 git push https://github.com/apache/asyncband.git "${RC_TAG}"
 ```
@@ -92,7 +92,7 @@ git push https://github.com/apache/asyncband.git "${RC_TAG}"
 Follow both workflows for this tag:
 
 - `Release` checks the `${VERSION}` Cargo package.
-- `Compose source release` builds `apache-asyncband-${VERSION}-incubating-src.tar.gz` and its checksum. After a `release` environment reviewer listed in `.asf.yaml` approves its job, which the release manager can do when listed there, it signs with the automated project key and uploads the archive, `.asc`, and `.sha512` to ATR project `asyncband`, version `${VERSION}`.
+- `Compose source release` builds `apache-asyncband-${VERSION}-src.tar.gz` and its checksum. After a `release` environment reviewer listed in `.asf.yaml` approves its job, which the release manager can do when listed there, it signs with the automated project key and uploads the archive, `.asc`, and `.sha512` to ATR project `asyncband`, version `${VERSION}`.
 
 Open the candidate in [ATR](https://releases.apache.org/projects/asyncband), inspect its checks, and record its URL, ATR revision, workflow run, and SHA-512 in the issue. Download that revision and complete [verification](references/verification.md) and `license-audit` on the actual distributions before voting. The `release_verifier` and `license_auditor` agents can perform these checks independently; reuse completed checks for the same candidate.
 
@@ -100,21 +100,20 @@ Open the candidate in [ATR](https://releases.apache.org/projects/asyncband), ins
 
 Follow the [ATR operations guide](references/atr.md). In the configured email-vote mode, the normal sequence is:
 
-1. Review the candidate and vote email, then start the PPMC vote in ATR.
-2. After at least 72 hours and sufficient PPMC votes, review the tally and resolve it as `Passed`. ATR sends the result and starts the IPMC vote automatically; check that thread and supply the PPMC result/tally link and any carried IPMC votes if missing.
-3. After at least another 72 hours and sufficient binding IPMC votes, review and resolve that vote as `Passed`. ATR sends the result and moves the release to Finish.
-4. In Finish, publish the exact approved revision to ASF distribution, or verify the completed automatic publication if it was enabled. Keep the candidate bytes unchanged.
+1. Review the candidate and vote email, then start the PMC vote in ATR.
+2. After at least 72 hours and sufficient binding PMC votes, review the tally and resolve the vote as `Passed`. ATR sends the result and moves the release to Finish.
+3. In Finish, publish the exact approved revision to ASF distribution, or verify the completed automatic publication if it was enabled. Keep the candidate bytes unchanged.
 
-Record both rounds' `[VOTE]` threads and `[RESULT]` messages in the tracking issue using their `lists.apache.org` permalinks.
+Record the `[VOTE]` thread and `[RESULT]` message in the tracking issue using their `lists.apache.org` permalinks.
 
 ## 6. Publish the crate and close the issue
 
-Once both votes have passed and the source publication is confirmed, create the signed final tag at the approved commit:
+Once the PMC vote has passed and the source publication is confirmed, create the signed final tag at the approved commit:
 
 ```shell
 git verify-tag "${RC_TAG}"
 test "$(git rev-parse "${RC_TAG}^{commit}")" = "${RELEASE_COMMIT}"
-git tag --sign --local-user "${SIGNING_KEY_FINGERPRINT}" "v${VERSION}" --message "Apache Asyncband (Incubating) ${VERSION}" "${RELEASE_COMMIT}"
+git tag --sign --local-user "${SIGNING_KEY_FINGERPRINT}" "v${VERSION}" --message "Apache Asyncband ${VERSION}" "${RELEASE_COMMIT}"
 git push https://github.com/apache/asyncband.git "v${VERSION}"
 ```
 

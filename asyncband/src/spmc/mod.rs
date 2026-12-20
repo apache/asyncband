@@ -66,3 +66,4 @@ pub use self::unbounded::UnboundedSender;
 pub use self::unbounded::unbounded;
 
 mod queue;
+mod ring;

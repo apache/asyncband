@@ -85,6 +85,11 @@ pub mod once_state;
 #[allow(dead_code)]
 pub mod retry_waiter;
 
+#[cfg(any(feature = "mpmc", feature = "spmc"))]
+// Only SPMC tests for a full ring using the cursor opposite the producer.
+#[allow(dead_code)]
+pub mod ring;
+
 #[cfg(any(
     feature = "mutex",
     feature = "pool",

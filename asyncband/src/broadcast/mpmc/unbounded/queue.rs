@@ -735,7 +735,8 @@ impl<T> Shared<T> {
                 return;
             }
         } else if version < INLINE_CAP as u64 {
-            // SAFETY: `version < INLINE_CAP` was uniquely claimed and maps to `first_slots[version]`.
+            // SAFETY: `version < INLINE_CAP` was uniquely claimed and maps to
+            // `first_slots[version]`.
             unsafe { Self::write_slot(&self.first_slots[version as usize], live_rcvs, arc_msg) };
             drop(state);
             self.wake.notify_if_waiting();

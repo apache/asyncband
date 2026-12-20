@@ -48,6 +48,7 @@
 //! # }
 //! ```
 
+use std::fmt;
 use std::ptr;
 use std::sync::Arc;
 
@@ -56,9 +57,16 @@ use crate::internal::semaphore;
 /// Asynchronous counting semaphore that bounds concurrent access with permits.
 ///
 /// See the [module level documentation](self) for more.
-#[derive(Debug)]
 pub struct Semaphore {
     s: semaphore::Semaphore,
+}
+
+impl fmt::Debug for Semaphore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Semaphore")
+            .field("available_permits", &self.available_permits())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Semaphore {
@@ -322,10 +330,17 @@ impl Semaphore {
 /// Created by [`Semaphore::acquire`] and [`Semaphore::try_acquire`]. Dropping this guard returns
 /// its permits to the semaphore unless [`SemaphorePermit::forget`] is called first.
 #[must_use = "permits are released immediately when dropped"]
-#[derive(Debug)]
 pub struct SemaphorePermit<'a> {
     sem: &'a Semaphore,
     permits: usize,
+}
+
+impl fmt::Debug for SemaphorePermit<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SemaphorePermit")
+            .field("permits", &self.permits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SemaphorePermit<'_> {
@@ -448,10 +463,17 @@ impl Drop for SemaphorePermit<'_> {
 /// guard returns its permits to the semaphore unless [`OwnedSemaphorePermit::forget`] is called
 /// first.
 #[must_use = "permits are released immediately when dropped"]
-#[derive(Debug)]
 pub struct OwnedSemaphorePermit {
     sem: Arc<Semaphore>,
     permits: usize,
+}
+
+impl fmt::Debug for OwnedSemaphorePermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedSemaphorePermit")
+            .field("permits", &self.permits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OwnedSemaphorePermit {

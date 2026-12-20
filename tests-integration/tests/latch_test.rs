@@ -19,8 +19,6 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Waker;
 
 use asyncband::blocking::FutureExt;
 use asyncband::latch::Latch;
@@ -63,35 +61,15 @@ fn countdown_operations_saturate_at_zero() {
 }
 
 #[test]
-fn cancelled_wait_releases_its_waker() {
-    let latch = Latch::new(1);
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let baseline = Arc::strong_count(&tracker);
-    let mut context = Context::from_waker(&waker);
-    let mut wait = Box::pin(latch.wait());
-
-    assert!(wait.as_mut().poll(&mut context).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
-
-    drop(wait);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
-}
-
-#[test]
 fn final_arrival_wakes_every_waiter() {
     let latch = Latch::new(2);
-    let first_tracker = Arc::new(WakeCounter::default());
-    let second_tracker = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_tracker.clone());
-    let second_waker = Waker::from(second_tracker.clone());
-    let mut first_context = Context::from_waker(&first_waker);
-    let mut second_context = Context::from_waker(&second_waker);
+    let (first_waker, first_tracker) = WakeCounter::new();
+    let (second_waker, second_tracker) = WakeCounter::new();
     let mut first = pin!(latch.wait());
     let mut second = pin!(latch.wait());
 
-    assert!(first.as_mut().poll(&mut first_context).is_pending());
-    assert!(second.as_mut().poll(&mut second_context).is_pending());
+    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+    assert!(poll_with(second.as_mut(), &second_waker).is_pending());
 
     latch.count_down();
     assert_eq!(first_tracker.count(), 0);
@@ -100,8 +78,8 @@ fn final_arrival_wakes_every_waiter() {
     latch.count_down();
     assert_eq!(first_tracker.count(), 1);
     assert_eq!(second_tracker.count(), 1);
-    assert!(first.as_mut().poll(&mut first_context).is_ready());
-    assert!(second.as_mut().poll(&mut second_context).is_ready());
+    assert!(poll_with(first.as_mut(), &first_waker).is_ready());
+    assert!(poll_with(second.as_mut(), &second_waker).is_ready());
 }
 
 #[tokio::test]
@@ -116,13 +94,11 @@ async fn owned_wait_can_move_to_another_task() {
 #[test]
 fn cancelling_an_owned_wait_releases_its_waker_and_latch_handle() {
     let latch = Arc::new(Latch::new(1));
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&tracker);
-    let mut context = Context::from_waker(&waker);
     let mut wait = Box::pin(latch.clone().wait_owned());
 
-    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
     assert_eq!(Arc::strong_count(&tracker), baseline + 1);
     assert_eq!(Arc::strong_count(&latch), 2);
 

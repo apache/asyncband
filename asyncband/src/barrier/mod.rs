@@ -73,10 +73,23 @@ mod tests;
 /// A reusable rendezvous point that releases tasks in fixed-size generations.
 ///
 /// See the [module level documentation](self) for more.
-#[derive(Debug)]
 pub struct Barrier {
     n: u32,
     state: Mutex<BarrierState>,
+}
+
+impl fmt::Debug for Barrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (arrived, generation) = {
+            let state = self.state.lock();
+            (state.arrived, state.generation)
+        };
+        f.debug_struct("Barrier")
+            .field("n", &self.n)
+            .field("arrived", &arrived)
+            .field("generation", &generation)
+            .finish_non_exhaustive()
+    }
 }
 
 struct BarrierState {
@@ -86,15 +99,6 @@ struct BarrierState {
     // keeps an old waiter from matching again unless it survives a full 2^64-generation cycle.
     generation: u64,
     waiters: WakerSet,
-}
-
-impl fmt::Debug for BarrierState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BarrierState")
-            .field("arrived", &self.arrived)
-            .field("generation", &self.generation)
-            .finish_non_exhaustive()
-    }
 }
 
 /// The result of participating in one [`Barrier`] generation.

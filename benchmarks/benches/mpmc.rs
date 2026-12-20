@@ -19,11 +19,14 @@ use std::future::Future;
 use std::hint::black_box;
 use std::pin::pin;
 
+use asyncband::mpmc;
+use asyncband::spmc;
 use benchmarks::harness::Runner;
 use benchmarks::implementations;
 use benchmarks::poll::bench_context;
 use benchmarks::poll::poll_pending;
 use benchmarks::poll::poll_pinned_ready;
+use benchmarks::poll::poll_ready;
 use benchmarks::runtime::BATCH_MESSAGES;
 use benchmarks::runtime::BOUNDED_CAPACITY;
 use benchmarks::runtime::WORKERS;
@@ -365,6 +368,15 @@ pub fn register(runner: &mut Runner) {
         }),
     );
 
+    runner.local("mpmc/bounded/ready-roundtrip", 18_000_000, |bencher| {
+        let (tx, rx) = mpmc::bounded(BOUNDED_CAPACITY);
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            poll_ready(tx.send(black_box(1usize)), &mut cx).unwrap();
+            poll_ready(rx.recv(), &mut cx).unwrap()
+        });
+    });
+
     runner.compare(
         "mpmc/bounded/backpressure-handoff",
         8_500_000,
@@ -382,6 +394,33 @@ pub fn register(runner: &mut Runner) {
         }),
     );
 
+    runner.local("mpmc/bounded/wake-receiver", 10_000_000, |bencher| {
+        let (tx, rx) = mpmc::bounded(BOUNDED_CAPACITY);
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            let mut recv = pin!(rx.recv());
+            poll_pending(recv.as_mut(), &mut cx);
+            tx.try_send(black_box(1usize)).unwrap();
+            poll_pinned_ready(recv.as_mut(), &mut cx).unwrap()
+        });
+    });
+
+    runner.local("mpmc/bounded/reserve-handoff", 7_500_000, |bencher| {
+        let (tx, rx) = mpmc::bounded(BOUNDED_CAPACITY);
+        for value in 0..BOUNDED_CAPACITY {
+            tx.try_send(value).unwrap();
+        }
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            let mut reserve = pin!(tx.reserve());
+            poll_pending(reserve.as_mut(), &mut cx);
+            let drained = rx.try_recv().unwrap();
+            let permit = poll_pinned_ready(reserve.as_mut(), &mut cx).unwrap();
+            permit.send(black_box(1usize)).unwrap();
+            drained
+        });
+    });
+
     runner.compare(
         "mpmc/unbounded/wake-receiver",
         10_000_000,
@@ -393,6 +432,25 @@ pub fn register(runner: &mut Runner) {
                 poll_pending(recv.as_mut(), &mut cx);
                 M::send_unbounded(&tx, black_box(1usize));
                 poll_pinned_ready(recv.as_mut(), &mut cx)
+            });
+        }),
+    );
+
+    runner.compare(
+        "mpmc/bounded/tasks-1p1c-cap64",
+        850,
+        implementations!([AsyncbandMpmc, AsyncChannel, Flume], |M, bencher| {
+            let runtime = multi_thread(WORKERS);
+            bencher.bench_local(|| {
+                let (tx, rx) = M::bounded::<usize>(BOUNDED_CAPACITY);
+                run_queue_batch(
+                    &runtime,
+                    BATCH_MESSAGES,
+                    vec![tx],
+                    vec![rx],
+                    M::send_range_bounded,
+                    M::drain_recv_bounded,
+                );
             });
         }),
     );
@@ -474,6 +532,15 @@ pub fn register(runner: &mut Runner) {
             }
         ),
     );
+
+    runner.local("spmc/bounded/ready-roundtrip", 25_000_000, |bencher| {
+        let (mut tx, rx) = spmc::bounded(BOUNDED_CAPACITY);
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            poll_ready(tx.send(black_box(1usize)), &mut cx).unwrap();
+            poll_ready(rx.recv(), &mut cx).unwrap()
+        });
+    });
 
     runner.compare(
         "spmc/bounded/tasks-1p4c-cap64",

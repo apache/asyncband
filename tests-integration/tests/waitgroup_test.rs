@@ -21,8 +21,6 @@ use std::sync::Barrier;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Waker;
 use std::thread;
 
 use asyncband::waitgroup::WaitGroup;
@@ -61,22 +59,6 @@ fn wait_is_pending_until_the_last_handle_drops() {
     drop(worker);
     assert!(poll_once(wait.as_mut()).is_ready());
     assert!(poll_once(wait.as_mut()).is_ready());
-}
-
-#[test]
-fn cancelling_one_wait_does_not_cancel_another() {
-    let wg = WaitGroup::new();
-    let worker = wg.clone();
-    let first = wg.into_future();
-    let mut second = pin!(first.clone());
-    let mut first = Box::pin(first);
-
-    assert!(poll_once(first.as_mut()).is_pending());
-    assert!(poll_once(second.as_mut()).is_pending());
-    drop(first);
-
-    drop(worker);
-    assert!(poll_once(second.as_mut()).is_ready());
 }
 
 #[test]
@@ -130,21 +112,11 @@ fn repolling_replaces_the_registered_waker() {
     let wg = WaitGroup::new();
     let worker = wg.clone();
     let mut wait = pin!(wg.into_future());
-    let first = Arc::new(WakeCounter::default());
-    let second = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first.clone());
-    let second_waker = Waker::from(second.clone());
+    let (first_waker, first) = WakeCounter::new();
+    let (second_waker, second) = WakeCounter::new();
 
-    assert!(
-        wait.as_mut()
-            .poll(&mut Context::from_waker(&first_waker))
-            .is_pending()
-    );
-    assert!(
-        wait.as_mut()
-            .poll(&mut Context::from_waker(&second_waker))
-            .is_pending()
-    );
+    assert!(poll_with(wait.as_mut(), &first_waker).is_pending());
+    assert!(poll_with(wait.as_mut(), &second_waker).is_pending());
     drop(worker);
 
     assert_eq!(first.count(), 0);

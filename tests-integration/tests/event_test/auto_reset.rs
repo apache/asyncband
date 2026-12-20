@@ -15,14 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Waker;
 use std::thread;
 
 use asyncband::blocking::FutureExt;
@@ -103,24 +100,12 @@ fn reset_preserves_cancellation_handoff() {
 #[test]
 fn assigned_signals_cannot_be_stolen() {
     let event = AutoResetEvent::new();
-    let first_wake = Arc::new(WakeCounter::default());
-    let second_wake = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_wake.clone());
-    let second_waker = Waker::from(second_wake.clone());
+    let (first_waker, first_wake) = WakeCounter::new();
+    let (second_waker, second_wake) = WakeCounter::new();
     let mut first = pin!(event.wait());
     let mut second = pin!(event.wait());
-    assert!(
-        first
-            .as_mut()
-            .poll(&mut Context::from_waker(&first_waker))
-            .is_pending()
-    );
-    assert!(
-        second
-            .as_mut()
-            .poll(&mut Context::from_waker(&second_waker))
-            .is_pending()
-    );
+    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+    assert!(poll_with(second.as_mut(), &second_waker).is_pending());
 
     event.set();
     assert_eq!(first_wake.count() + second_wake.count(), 1);
@@ -130,11 +115,7 @@ fn assigned_signals_cannot_be_stolen() {
     } else {
         (second.as_mut(), &second_waker)
     };
-    assert!(
-        unselected
-            .poll(&mut Context::from_waker(waker))
-            .is_pending()
-    );
+    assert!(poll_with(unselected, waker).is_pending());
 
     // Another set serves the remaining waiter before the selected wait is polled again.
     event.set();
@@ -224,24 +205,14 @@ fn completed_owned_waits_do_not_return_their_signal() {
 #[test]
 fn waker_replacement_and_cancellation_release_registrations() {
     let event = AutoResetEvent::new();
-    let first = Arc::new(WakeCounter::default());
-    let second = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first.clone());
-    let second_waker = Waker::from(second.clone());
+    let (first_waker, first) = WakeCounter::new();
+    let (second_waker, second) = WakeCounter::new();
     let mut wait = Box::pin(event.wait());
     for _ in 0..2 {
-        assert!(
-            wait.as_mut()
-                .poll(&mut Context::from_waker(&first_waker))
-                .is_pending()
-        );
+        assert!(poll_with(wait.as_mut(), &first_waker).is_pending());
         assert_eq!(Arc::strong_count(&first), 3);
     }
-    assert!(
-        wait.as_mut()
-            .poll(&mut Context::from_waker(&second_waker))
-            .is_pending()
-    );
+    assert!(poll_with(wait.as_mut(), &second_waker).is_pending());
     assert_eq!(Arc::strong_count(&first), 2);
     assert_eq!(Arc::strong_count(&second), 3);
     drop(wait);

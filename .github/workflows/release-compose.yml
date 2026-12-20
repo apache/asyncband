@@ -82,7 +82,7 @@ jobs:
             echo "::error::The package must have a stable X.Y.Z version."
             exit 1
           fi
-          source="apache-asyncband-${version}-incubating-src"
+          source="apache-asyncband-${version}-src"
           mkdir "${RUNNER_TEMP}/source"
           git -c core.attributesFile=/dev/null -c tar.umask=0022 archive \
             --format=tar --prefix="${source}/" "${commit}" \
@@ -128,7 +128,7 @@ jobs:
           merge-multiple: true
       - id: gpg
         name: Import the ASF project key
-        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
+        uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
         with:
           gpg_private_key: ${{ secrets.GPG_SECRET_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -154,7 +154,7 @@ jobs:
             | awk -v fingerprint="${SIGNING_FINGERPRINT}" \
               '$2 == "VALIDSIG" && ($3 == fingerprint || $NF == fingerprint) { valid = 1 } END { exit !valid }'
       - name: Upload to ATR compose
-        uses: apache/tooling-actions/upload-to-atr@526e3c794e47ba6d24d0263346261ef29c530714
+        uses: apache/tooling-actions/upload-to-atr@d2badc71f7908ccb4ec94fe2f64b2f85f061b5a2
         with:
           project: asyncband
           version: ${{ needs.compose.outputs.version }}
