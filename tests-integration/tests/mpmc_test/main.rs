@@ -17,6 +17,9 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use asyncband::mpmc;
 use asyncband::mpmc::RecvError;
@@ -247,4 +250,29 @@ fn unbounded_buffered_values_drain_in_order_before_disconnection() {
         |sender, value| sender.send(value).unwrap(),
         receiver,
     );
+}
+
+#[test]
+fn bounded_last_receiver_drops_buffered_values_across_wrap() {
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (sender, receiver) = mpmc::bounded(2);
+    sender.try_send(CountDrop(drops.clone())).unwrap();
+    sender.try_send(CountDrop(drops.clone())).unwrap();
+    drop(receiver.try_recv().unwrap());
+    sender.try_send(CountDrop(drops.clone())).unwrap();
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    drop(receiver);
+    assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert!(matches!(
+        sender.try_send(CountDrop(drops.clone())),
+        Err(TrySendError::Disconnected(_))
+    ));
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
 }
