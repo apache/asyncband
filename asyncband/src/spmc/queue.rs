@@ -157,18 +157,6 @@ impl<T> Shared<T> {
         Ok(())
     }
 
-    pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
-        let value = match self.try_send(value) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
-            Err(TrySendError::Full(value)) => value,
-        };
-        match self.reserve().await {
-            Ok(()) => self.send_reserved(value),
-            Err(_) => Err(SendError::new(value)),
-        }
-    }
-
     pub fn try_reserve(&self) -> Result<(), TrySendError<()>> {
         let state = self.state.lock();
         if state.receivers == 0 {

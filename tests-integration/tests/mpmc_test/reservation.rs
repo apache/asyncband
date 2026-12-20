@@ -45,7 +45,8 @@ fn large_logical_capacities_keep_lazy_storage_and_reservation_semantics() {
 
 #[test]
 fn large_payload_fallback_preserves_exact_capacity_and_cancelled_grants() {
-    let (sender, receiver) = mpmc::bounded::<[u8; 32769]>(2);
+    let (sender, receiver) = mpmc::bounded::<[u8; 32769]>(3);
+    let _extra = sender.try_reserve().unwrap();
     let held = sender.try_reserve().unwrap();
     sender.try_send([7; 32769]).unwrap();
     let (waker, wakes) = WakeCounter::new();
@@ -304,7 +305,7 @@ fn last_receiver_drop_fails_pending_and_granted_reservations() {
 
 #[test]
 fn permit_does_not_keep_receivers_alive_and_returns_the_unsent_value() {
-    let (sender, receiver) = mpmc::bounded(2);
+    let (sender, receiver) = mpmc::bounded(3);
     let competing = receiver.clone();
     let permit = sender.try_reserve().unwrap();
     drop(receiver);

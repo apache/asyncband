@@ -262,17 +262,18 @@ fn bounded_last_receiver_drops_buffered_values_across_wrap() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let (sender, receiver) = mpmc::bounded(2);
-    sender.try_send(CountDrop(drops.clone())).unwrap();
-    sender.try_send(CountDrop(drops.clone())).unwrap();
+    let (sender, receiver) = mpmc::bounded(3);
+    for _ in 0..3 {
+        sender.try_send(CountDrop(drops.clone())).unwrap();
+    }
     drop(receiver.try_recv().unwrap());
     sender.try_send(CountDrop(drops.clone())).unwrap();
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     drop(receiver);
-    assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
     assert!(matches!(
         sender.try_send(CountDrop(drops.clone())),
         Err(TrySendError::Disconnected(_))
     ));
-    assert_eq!(drops.load(Ordering::Relaxed), 4);
+    assert_eq!(drops.load(Ordering::Relaxed), 5);
 }
