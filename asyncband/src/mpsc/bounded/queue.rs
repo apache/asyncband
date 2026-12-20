@@ -40,6 +40,7 @@ use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
+use crate::internal::cache_padded::CachePadded;
 use crate::internal::mutex::Mutex;
 use crate::internal::register_waker;
 use crate::internal::update_waker;
@@ -62,9 +63,6 @@ const RX_REL_MASK: u64 = (1 << 63) - 1;
 const SLOT_EMPTY: u8 = 0;
 const SLOT_READY: u8 = 1;
 const SLOT_RX_WAITING: u8 = 2;
-
-#[repr(align(128))]
-struct CachePadded<T>(T);
 
 #[cfg(target_has_atomic = "64")]
 struct Atomic64(AtomicU64);

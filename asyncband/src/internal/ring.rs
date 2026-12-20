@@ -19,6 +19,14 @@ use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ptr;
 
+/// Put the storage choice in the handles so only a ring pays for cache-line padding.
+/// Both variants hold an `Arc`, which can be cloned without requiring `T: Clone`.
+#[derive(Clone)]
+pub enum Storage<R, G> {
+    Ring(R),
+    General(G),
+}
+
 /// Preallocated ring buffer storage addressed by cursors that wrap at `2 * capacity`.
 pub struct RingSlots<T> {
     slots: Box<[UnsafeCell<MaybeUninit<T>>]>,

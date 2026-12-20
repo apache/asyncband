@@ -25,6 +25,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use crate::internal::cache_padded::CachePadded;
 use crate::internal::mutex::Mutex;
 use crate::internal::register_waker;
 use crate::internal::retry_waiter::RetryWaiter;
@@ -40,6 +41,11 @@ use crate::spmc::TrySendError;
 // compete on the same word so the last receiver knows exactly which values it owns.
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
+struct Producer {
+    published: AtomicUsize,
+    cached_limit: AtomicUsize,
+}
+
 struct Consumer {
     head: usize,
     cached_tail: usize,
@@ -51,13 +57,14 @@ struct Consumer {
 
 /// The exclusive sender borrow serializes publication. Receivers share one lock for the
 /// read cursor, waiters and endpoint state. Sending only needs that lock to notify a
-/// receiver or park on a full ring.
+/// receiver or park on a full ring. Keep publication, reclamation and the contended
+/// consumer lock on separate cache lines.
 pub struct Shared<T> {
-    published: AtomicUsize,
+    producer: CachePadded<Producer>,
+    consumer: CachePadded<Mutex<Consumer>>,
+    reclaimed: CachePadded<AtomicUsize>,
     slots: RingSlots<T>,
     recv_waiting: AtomicBool,
-    reclaimed: AtomicUsize,
-    consumer: Mutex<Consumer>,
 }
 
 // SAFETY: Only the unique producer writes slots. The consumer lock serializes reads.
@@ -71,30 +78,39 @@ impl<T> RefUnwindSafe for Shared<T> {}
 impl<T> Shared<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
-            published: AtomicUsize::new(0),
-            slots: RingSlots::new(capacity),
-            recv_waiting: AtomicBool::new(false),
-            reclaimed: AtomicUsize::new(0),
-            consumer: Mutex::new(Consumer {
+            producer: CachePadded(Producer {
+                published: AtomicUsize::new(0),
+                cached_limit: AtomicUsize::new(capacity),
+            }),
+            consumer: CachePadded(Mutex::new(Consumer {
                 head: 0,
                 cached_tail: 0,
                 sender_alive: true,
                 receivers: 1,
                 recv_waiters: WaitList::new(),
                 send_waker: None,
-            }),
+            })),
+            reclaimed: CachePadded(AtomicUsize::new(0)),
+            slots: RingSlots::new(capacity),
+            recv_waiting: AtomicBool::new(false),
         }
     }
 
     fn next_slot(&self) -> Result<usize, TrySendError<()>> {
-        let next = self.published.load(Ordering::Relaxed);
+        let next = self.producer.published.load(Ordering::Relaxed);
         if next & CLOSED != 0 {
-            Err(TrySendError::Disconnected(()))
-        } else if self.slots.opposite(next) == self.reclaimed.load(Ordering::Acquire) {
-            Err(TrySendError::Full(()))
-        } else {
-            Ok(next)
+            return Err(TrySendError::Disconnected(()));
         }
+        // Only the exclusive sender advances toward this limit. Reclamation can only
+        // extend the free range, so acquire a new range when the old one runs out.
+        if next == self.producer.cached_limit.load(Ordering::Relaxed) {
+            let limit = self.slots.opposite(self.reclaimed.load(Ordering::Acquire));
+            if next == limit {
+                return Err(TrySendError::Full(()));
+            }
+            self.producer.cached_limit.store(limit, Ordering::Relaxed);
+        }
+        Ok(next)
     }
 
     pub fn has_sender(&self) -> bool {
@@ -102,7 +118,7 @@ impl<T> Shared<T> {
     }
 
     pub fn has_receivers(&self) -> bool {
-        self.published.load(Ordering::Acquire) & CLOSED == 0
+        self.producer.published.load(Ordering::Acquire) & CLOSED == 0
     }
 
     pub fn is_empty(&self) -> bool {
@@ -111,7 +127,7 @@ impl<T> Shared<T> {
 
     fn has_value(&self, consumer: &mut Consumer) -> bool {
         if consumer.head == consumer.cached_tail {
-            consumer.cached_tail = self.published.load(Ordering::SeqCst) & !CLOSED;
+            consumer.cached_tail = self.producer.published.load(Ordering::SeqCst) & !CLOSED;
         }
         consumer.head != consumer.cached_tail
     }
@@ -171,7 +187,7 @@ impl<T> Shared<T> {
             if consumer.receivers != 0 {
                 return;
             }
-            let tail = self.published.fetch_or(CLOSED, Ordering::AcqRel);
+            let tail = self.producer.published.fetch_or(CLOSED, Ordering::AcqRel);
             (
                 mem::replace(&mut consumer.head, tail),
                 tail,
@@ -189,17 +205,17 @@ impl<T> Shared<T> {
 
     /// # Safety
     ///
-    /// The caller must be the queue's only producer and its sends must not overlap.
+    /// The caller must have exclusive access to the only producer, including reservations.
     pub unsafe fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
         let next = match self.next_slot() {
             Ok(next) => next,
             Err(TrySendError::Disconnected(())) => return Err(TrySendError::Disconnected(value)),
             Err(TrySendError::Full(())) => return Err(TrySendError::Full(value)),
         };
-        // SAFETY: The producer owns this free slot. On reuse next_slot acquired the
-        // receiver's reclamation store. No receiver can see the write before publication.
+        // SAFETY: The producer owns this free slot. On reuse the acquire that extended
+        // cached_limit covers this slot. No receiver can see the write before publication.
         unsafe { self.slots.write(next, value) };
-        match self.published.compare_exchange(
+        match self.producer.published.compare_exchange(
             next,
             self.slots.advance(next),
             Ordering::SeqCst,
@@ -287,7 +303,7 @@ impl<T> Shared<T> {
 impl<T> Drop for Shared<T> {
     fn drop(&mut self) {
         let head = self.consumer.get_mut().head;
-        let tail = self.published.load(Ordering::Relaxed) & !CLOSED;
+        let tail = self.producer.published.load(Ordering::Relaxed) & !CLOSED;
         // SAFETY: Exclusive access covers every remaining initialized slot.
         unsafe { self.slots.drop_range(head, tail) };
     }
@@ -305,7 +321,7 @@ impl<T> Reserve<'_, T> {
             self.registered = false;
             return Poll::Ready(Err(SendError::new(())));
         }
-        let next = self.shared.published.load(Ordering::Relaxed);
+        let next = self.shared.producer.published.load(Ordering::Relaxed);
         if consumer.head == self.shared.slots.opposite(next) {
             let retired = register_waker(&mut consumer.send_waker, cx.waker());
             self.registered = true;

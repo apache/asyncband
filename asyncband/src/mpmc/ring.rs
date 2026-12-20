@@ -32,6 +32,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use crate::internal::cache_padded::CachePadded;
 use crate::internal::mutex::Mutex;
 use crate::internal::retry_waiter::RetryWaiter;
 use crate::internal::ring::RingSlots;
@@ -51,17 +52,17 @@ use crate::mpmc::queue::SendWaiter;
 /// permits or grants to waiting senders. Contention fallbacks take both locks,
 /// always producer first.
 ///
-/// Group fields written by the same side and keep the two locks apart.
-#[repr(C)]
+/// Waiters contend on their side's lock. Keep lock traffic off the progress counters
+/// that the other side reads without taking the lock.
 pub struct Shared<T> {
-    published: AtomicUsize,
-    producer: Mutex<Producer>,
+    published: CachePadded<AtomicUsize>,
+    producer: CachePadded<Mutex<Producer>>,
     receiver_count: AtomicUsize,
     slots: RingSlots<T>,
     sender_count: AtomicUsize,
-    consumer: Mutex<Consumer>,
-    capacity_limit: AtomicUsize,
-    consumed: AtomicUsize,
+    consumer: CachePadded<Mutex<Consumer>>,
+    capacity_limit: CachePadded<AtomicUsize>,
+    consumed: CachePadded<AtomicUsize>,
 }
 
 struct Producer {
@@ -89,21 +90,21 @@ impl<T> RefUnwindSafe for Shared<T> {}
 impl<T> Shared<T> {
     pub fn new(capacity: usize) -> Self {
         Self {
-            producer: Mutex::new(Producer {
+            producer: CachePadded(Mutex::new(Producer {
                 tail: 0,
                 acquired: 0,
                 cached_limit: capacity,
                 recv_waiters: WaitList::new(),
-            }),
-            consumer: Mutex::new(Consumer {
+            })),
+            consumer: CachePadded(Mutex::new(Consumer {
                 head: 0,
                 cached_tail: 0,
                 limit: capacity,
                 send_waiters: WaitList::new(),
-            }),
-            published: AtomicUsize::new(0),
-            capacity_limit: AtomicUsize::new(capacity),
-            consumed: AtomicUsize::new(0),
+            })),
+            published: CachePadded(AtomicUsize::new(0)),
+            capacity_limit: CachePadded(AtomicUsize::new(capacity)),
+            consumed: CachePadded(AtomicUsize::new(0)),
             sender_count: AtomicUsize::new(1),
             receiver_count: AtomicUsize::new(1),
             slots: RingSlots::new(capacity),
