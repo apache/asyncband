@@ -36,6 +36,7 @@ use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
 use tests_integration::waker_on_drop;
+use tests_integration::waker_on_wake;
 
 #[derive(Debug)]
 struct Payload {
@@ -347,6 +348,27 @@ fn receiver_close_finishes_cleanup_after_a_payload_panics() {
     }
     assert!(catch_unwind(AssertUnwindSafe(|| drop(receiver))).is_err());
     assert_eq!(drops.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn waking_a_blocked_sender_can_drop_another_receiver() {
+    assert_completes_without_deadlock(|| {
+        let (mut sender, receiver) = spmc::bounded(2);
+        sender.try_send(1).unwrap();
+        sender.try_send(2).unwrap();
+
+        let other = receiver.clone();
+        let waker = waker_on_wake(move || {
+            assert_eq!(other.try_recv(), Ok(2));
+            drop(other);
+        });
+        let mut send = pin!(sender.send(3));
+        assert!(poll_with(send.as_mut(), &waker).is_pending());
+        assert_eq!(receiver.try_recv(), Ok(1));
+        assert!(receiver.is_empty());
+        expect_ready(poll_once(send)).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(3));
+    });
 }
 
 #[test]

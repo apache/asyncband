@@ -239,7 +239,8 @@ impl<T> Shared<T> {
         if !self.send_waiting.load(Ordering::SeqCst) {
             return;
         }
-        if let Some(waker) = self.take_send_waker(&mut self.control.lock()) {
+        let wake = self.take_send_waker(&mut self.control.lock());
+        if let Some(waker) = wake {
             waker.wake();
         }
     }
