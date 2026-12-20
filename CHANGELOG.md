@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+* Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
+
 ### Improvements
 
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
