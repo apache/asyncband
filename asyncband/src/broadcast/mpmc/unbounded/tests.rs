@@ -120,15 +120,24 @@ fn partial_and_full_drain_reclaims_burst_segments_without_waiting_for_idle() {
 fn multi_segment_bursts_bound_retained_segments_and_release_on_disconnect() {
     let (tx, mut rx) = unbounded();
 
-    for _ in 0..4 {
-        for i in 0..(SEG_CAP * 2) {
+    for round in 0..4 {
+        let burst = (round * 2 * SEG_CAP)..((round + 1) * 2 * SEG_CAP);
+        for i in burst.clone() {
             tx.send(i);
         }
-        for i in 0..(SEG_CAP * 2) {
+        for i in burst {
             assert_eq!(rx.try_recv().as_deref(), Ok(&i));
         }
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
         assert!(tx.shared.buffer_capacity() <= 2 * SEG_CAP);
     }
+
+    // A subscription created exactly at a recycled boundary must join the original receiver.
+    let mut late = tx.subscribe();
+    tx.send(8 * SEG_CAP);
+    assert_eq!(rx.try_recv().as_deref(), Ok(&(8 * SEG_CAP)));
+    assert_eq!(late.try_recv().as_deref(), Ok(&(8 * SEG_CAP)));
+    drop(late);
 
     // Disconnecting after an already-drained burst releases the tail segment immediately.
     drop(tx);

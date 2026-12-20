@@ -673,10 +673,10 @@ impl<T> Shared<T> {
     /// # Safety
     ///
     /// The caller must hold exclusive write ownership of `slot` (its version was uniquely claimed
-    /// and never written before) and `live_rcvs` must be non-zero.
+    /// and any earlier value fully reclaimed) and `live_rcvs` must be non-zero.
     #[inline(always)]
     unsafe fn write_slot(slot: &MsgSlot<T>, live_rcvs: usize, arc_msg: Arc<T>) {
-        // SAFETY: Caller guarantees exclusive write access to this write-once slot.
+        // SAFETY: Caller guarantees exclusive access to an empty slot for this version.
         unsafe { (*slot.msg.get()).write(arc_msg) };
         slot.state.store(live_rcvs, Ordering::SeqCst);
     }
@@ -1264,6 +1264,43 @@ impl<T> Shared<T> {
         drop((prev_seg, old_first));
     }
 
+    fn reuse_drained_tail(&self, seg: &mut Arc<Segment<T>>, next_ver: u64) -> bool {
+        // Leave the partial first segment and linked segments on the normal handoff path.
+        if seg.base == 0
+            || seg.next.get().is_some()
+            || self.live_receivers.load(Ordering::Relaxed) != 1
+        {
+            return false;
+        }
+        let Some(mut state) = self.state.try_write() else {
+            return false;
+        };
+        if self.tail.load(Ordering::Relaxed) != next_ver
+            || !state
+                .anchor_seg
+                .as_ref()
+                .is_some_and(|anchor| Arc::ptr_eq(anchor, seg))
+        {
+            return false;
+        }
+
+        // The write guard excludes publishers using the raw tail. Release the anchor's pin so
+        // get_mut can rule out lagging receivers, including those finishing a concurrent drop.
+        state.anchor_seg = None;
+        let reused = if let Some(owned) = Arc::get_mut(seg).filter(|s| s.next.get().is_none()) {
+            // All slots have been reclaimed. Their final readers already cleared the counts.
+            owned.base = next_ver;
+            true
+        } else {
+            false
+        };
+        state.anchor_seg = Some(seg.clone());
+        // Refresh the raw pointer after the exclusive borrow, before admitting publishers.
+        self.tail_ptr
+            .store(Arc::as_ptr(seg).cast_mut(), Ordering::Release);
+        reused
+    }
+
     #[cold]
     #[inline(never)]
     fn advance_receiver_seg(&self, sub: &mut Subscription<T>, next_ver: u64) {
@@ -1271,7 +1308,11 @@ impl<T> Shared<T> {
             self.detach_disconnected_sub(sub);
             return;
         }
-        if let Some(prev) = &sub.seg {
+        if let Some(prev) = &mut sub.seg {
+            if self.reuse_drained_tail(prev, next_ver) {
+                sub.slot_ptr = Segment::slot_ptr(prev, 0);
+                return;
+            }
             let next = prev.next_or_init(self);
             // The publisher that advanced the tail may have lost its try_write to another
             // publisher. Retry once on reaching that tail, even if no more messages arrive.
