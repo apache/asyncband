@@ -31,7 +31,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
 
 use crate::internal::mutex::Mutex;
 use crate::internal::retry_waiter::RetryWaiter;
@@ -55,7 +54,6 @@ use crate::mpmc::queue::SendWaiter;
 pub struct Shared<T> {
     producer: CachePadded<Mutex<Producer>>,
     consumer: CachePadded<Mutex<Consumer>>,
-    recv_waiters: Mutex<WaitList<RetryWaiter>>,
     published: CachePadded<AtomicUsize>,
     reclaimed: CachePadded<AtomicUsize>,
     send_waiting: AtomicBool,
@@ -78,6 +76,7 @@ struct Producer {
 struct Consumer {
     cursor: usize,
     cached_published: usize,
+    waiters: WaitList<RetryWaiter>,
 }
 
 // SAFETY: Producer and consumer locks each serialize their side's slot accesses. Publication makes
@@ -102,8 +101,8 @@ impl<T> Shared<T> {
             consumer: CachePadded::new(Mutex::new(Consumer {
                 cursor: 0,
                 cached_published: 0,
+                waiters: WaitList::new(),
             })),
-            recv_waiters: Mutex::new(WaitList::new()),
             published: CachePadded::new(AtomicUsize::new(0)),
             reclaimed: CachePadded::new(AtomicUsize::new(0)),
             send_waiting: AtomicBool::new(false),
@@ -166,10 +165,11 @@ impl<T> Shared<T> {
             return;
         }
         let mut waiters = {
-            let mut waiters = self.recv_waiters.lock();
+            let mut consumer = self.consumer.lock();
+            // Receivers check for a final value and disconnection under this same lock.
             self.senders_closed.store(true, Ordering::SeqCst);
             self.recv_waiting.store(false, Ordering::SeqCst);
-            mem::replace(&mut *waiters, WaitList::new())
+            mem::replace(&mut consumer.waiters, WaitList::new())
         };
         while let Some(waker) = waiters.notify_one() {
             waker.wake();
@@ -220,23 +220,6 @@ impl<T> Shared<T> {
 
     pub fn is_empty(&self) -> bool {
         !self.has_value(&mut self.consumer.lock())
-    }
-
-    fn peek(&self) -> Result<(), TryRecvError> {
-        let mut consumer = self.consumer.lock();
-        if self.has_value(&mut consumer) {
-            Ok(())
-        } else if self.senders_closed.load(Ordering::Acquire) {
-            // Closing is independent of the cursor lock. Acquire the close before rechecking
-            // publication so the final sender's messages cannot be mistaken for a drained queue.
-            if self.has_value(&mut consumer) {
-                Ok(())
-            } else {
-                Err(TryRecvError::Disconnected)
-            }
-        } else {
-            Err(TryRecvError::Empty)
-        }
     }
 
     fn try_acquire<V>(
@@ -380,15 +363,19 @@ impl<T> Shared<T> {
         wakers.wake_all();
     }
 
+    fn update_recv_waiting(&self, consumer: &Consumer) {
+        self.recv_waiting
+            .store(!consumer.waiters.is_empty(), Ordering::SeqCst);
+    }
+
     fn notify_receiver(&self) {
         if !self.recv_waiting.load(Ordering::SeqCst) {
             return;
         }
         let wake = {
-            let mut waiters = self.recv_waiters.lock();
-            let wake = waiters.notify_one();
-            self.recv_waiting
-                .store(!waiters.is_empty(), Ordering::SeqCst);
+            let mut consumer = self.consumer.lock();
+            let wake = consumer.waiters.notify_one();
+            self.update_recv_waiting(&consumer);
             wake
         };
         if let Some(waker) = wake {
@@ -401,8 +388,8 @@ impl<T> Shared<T> {
             let mut consumer = self.consumer.lock();
             match self.pop(&mut consumer) {
                 Some(value) => value,
-                None if self.senders_closed.load(Ordering::Acquire) => {
-                    self.pop(&mut consumer).ok_or(TryRecvError::Disconnected)?
+                None if self.senders_closed.load(Ordering::Relaxed) => {
+                    return Err(TryRecvError::Disconnected);
                 }
                 None => return Err(TryRecvError::Empty),
             }
@@ -412,11 +399,6 @@ impl<T> Shared<T> {
     }
 
     pub async fn recv(&self) -> Result<T, RecvError> {
-        match self.try_recv() {
-            Ok(value) => return Ok(value),
-            Err(TryRecvError::Disconnected) => return Err(RecvError::Disconnected),
-            Err(TryRecvError::Empty) => {}
-        }
         let mut recv = Recv {
             shared: self,
             waiter: None,
@@ -501,71 +483,35 @@ struct Recv<'a, T> {
 
 impl<T> Recv<'_, T> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
-        let mut check_first = self.waiter.is_some();
-        loop {
-            let state = if check_first {
-                self.shared.peek()
-            } else {
-                check_first = true;
-                Err(TryRecvError::Empty)
-            };
-            match state {
-                Ok(()) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.waiter = None;
-                    return Poll::Ready(Err(RecvError::Disconnected));
-                }
-                Err(TryRecvError::Empty) => {
-                    if !self.register(cx.waker()) {
-                        continue;
-                    }
-                    if self.shared.peek() == Err(TryRecvError::Empty) {
-                        return Poll::Pending;
-                    }
-                }
-            }
-            // Leave the wait queue before consuming. No notification may be assigned to this
-            // future after it takes another value. Neither hot-path lock is nested in the other.
-            self.unregister();
-            match self.shared.try_recv() {
-                Ok(value) => return Poll::Ready(Ok(value)),
-                Err(TryRecvError::Disconnected) => {
-                    return Poll::Ready(Err(RecvError::Disconnected));
-                }
-                Err(TryRecvError::Empty) => {}
-            }
+        let mut consumer = self.shared.consumer.lock();
+        let closed = self.shared.senders_closed.load(Ordering::Relaxed);
+        if closed {
+            self.waiter = None;
         }
-    }
-
-    fn register(&mut self, waker: &Waker) -> bool {
-        let retired = {
-            let mut waiters = self.shared.recv_waiters.lock();
-            if self.shared.senders_closed.load(Ordering::Relaxed) {
-                self.waiter = None;
-                return false;
-            }
-            let retired = waiters.register(&mut self.waiter, waker);
+        let mut retired = None;
+        let value = if let Some(value) = self.shared.pop(&mut consumer) {
+            value
+        } else if closed {
+            return Poll::Ready(Err(RecvError::Disconnected));
+        } else {
+            retired = consumer.waiters.register(&mut self.waiter, cx.waker());
             self.shared.recv_waiting.store(true, Ordering::SeqCst);
-            retired
+            let Some(value) = self.shared.pop(&mut consumer) else {
+                drop(consumer);
+                drop(retired);
+                return Poll::Pending;
+            };
+            value
         };
+        let registration = self.waiter.take().map(|id| consumer.waiters.remove(id));
+        if registration.is_some() {
+            self.shared.update_recv_waiting(&consumer);
+        }
+        drop(consumer);
+        self.shared.notify_sender();
+        drop(registration);
         drop(retired);
-        true
-    }
-
-    fn unregister(&mut self) {
-        let Some(id) = self.waiter.take() else { return };
-        let retired = {
-            let mut waiters = self.shared.recv_waiters.lock();
-            if self.shared.senders_closed.load(Ordering::Relaxed) {
-                return;
-            }
-            let retired = waiters.remove(id);
-            self.shared
-                .recv_waiting
-                .store(!waiters.is_empty(), Ordering::SeqCst);
-            retired
-        };
-        drop(retired);
+        Poll::Ready(Ok(value))
     }
 }
 
@@ -573,21 +519,19 @@ impl<T> Drop for Recv<'_, T> {
     fn drop(&mut self) {
         let Some(id) = self.waiter.take() else { return };
         let (retired, wake) = {
-            let mut waiters = self.shared.recv_waiters.lock();
+            let mut consumer = self.shared.consumer.lock();
             if self.shared.senders_closed.load(Ordering::Relaxed) {
                 return;
             }
-            let retired = waiters.remove(id);
+            let retired = consumer.waiters.remove(id);
             let wake = if matches!(retired, RetryWaiter::Notified)
-                && self.shared.has_value(&mut self.shared.consumer.lock())
+                && self.shared.has_value(&mut consumer)
             {
-                waiters.notify_one()
+                consumer.waiters.notify_one()
             } else {
                 None
             };
-            self.shared
-                .recv_waiting
-                .store(!waiters.is_empty(), Ordering::SeqCst);
+            self.shared.update_recv_waiting(&consumer);
             (retired, wake)
         };
         if let Some(waker) = wake {
@@ -602,6 +546,7 @@ mod tests {
     use std::pin::pin;
     use std::sync::Arc;
     use std::task::Wake;
+    use std::task::Waker;
 
     use super::*;
 
