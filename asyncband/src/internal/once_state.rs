@@ -56,17 +56,25 @@ enum InlineSlot {
     #[default]
     Empty,
     Observer(Waker),
-    Initializer(Waker),
-    Granted,
+    Initializer(InitWaiter),
 }
 
-enum OverflowInitWaiter {
+enum InitWaiter {
     Waiting(Waker),
     Granted,
 }
 
+impl InitWaiter {
+    fn grant(&mut self) -> Waker {
+        let Self::Waiting(waker) = mem::replace(self, Self::Granted) else {
+            unreachable!("only waiting initializers can be granted leadership");
+        };
+        waker
+    }
+}
+
 struct OverflowWaiters {
-    initializers: WaitList<OverflowInitWaiter>,
+    initializers: WaitList<InitWaiter>,
     observers: WakerSet,
 }
 
@@ -129,10 +137,50 @@ impl Waiters {
         (false, retired)
     }
 
-    fn has_no_overflow_initializers(&self) -> bool {
-        self.overflow
-            .as_ref()
-            .is_none_or(|overflow| overflow.initializers.is_empty())
+    fn register_initializer(&mut self, waker: &Waker) -> WaiterKey<WaiterId> {
+        let waiter = InitWaiter::Waiting(waker.clone());
+        if matches!(self.inline, InlineSlot::Empty)
+            && self
+                .overflow
+                .as_ref()
+                .is_none_or(|overflow| overflow.initializers.is_empty())
+        {
+            self.inline = InlineSlot::Initializer(waiter);
+            WaiterKey::Inline
+        } else {
+            let id = self.overflow_or_init().initializers.push_back(waiter);
+            WaiterKey::Overflow(id)
+        }
+    }
+
+    fn initializer_mut(&mut self, key: WaiterKey<WaiterId>) -> &mut InitWaiter {
+        match key {
+            WaiterKey::Inline => match &mut self.inline {
+                InlineSlot::Initializer(waiter) => waiter,
+                _ => unreachable!("inline initializer must occupy the inline slot"),
+            },
+            WaiterKey::Overflow(id) => self.overflow_mut().initializers.waiter_mut(id),
+        }
+    }
+
+    fn claim_grant(&mut self, key: WaiterKey<WaiterId>) {
+        // Handoff already unlinked the grantee. Only cancellation can remove a queued waiter.
+        match key {
+            WaiterKey::Inline => self.inline = InlineSlot::Empty,
+            WaiterKey::Overflow(id) => {
+                self.overflow_mut().initializers.remove_unlinked_waiter(id);
+            }
+        }
+    }
+
+    fn cancel_initializer(&mut self, key: WaiterKey<WaiterId>) -> InitWaiter {
+        match key {
+            WaiterKey::Inline => match mem::take(&mut self.inline) {
+                InlineSlot::Initializer(waiter) => waiter,
+                _ => unreachable!("inline initializer must occupy the inline slot"),
+            },
+            WaiterKey::Overflow(id) => self.overflow_mut().initializers.remove(id),
+        }
     }
 
     fn overflow_or_init(&mut self) -> &mut OverflowWaiters {
@@ -147,12 +195,14 @@ impl Waiters {
 
     fn wake_all(self) {
         match self.inline {
-            InlineSlot::Observer(waker) | InlineSlot::Initializer(waker) => waker.wake(),
-            InlineSlot::Empty | InlineSlot::Granted => {}
+            InlineSlot::Observer(waker) | InlineSlot::Initializer(InitWaiter::Waiting(waker)) => {
+                waker.wake();
+            }
+            InlineSlot::Empty | InlineSlot::Initializer(InitWaiter::Granted) => {}
         }
         if let Some(overflow) = self.overflow {
             for waiter in overflow.initializers.into_values() {
-                if let OverflowInitWaiter::Waiting(waker) = waiter {
+                if let InitWaiter::Waiting(waker) = waiter {
                     waker.wake();
                 }
             }
@@ -283,24 +333,15 @@ impl OnceState {
         &self,
         waiters: &mut Waiters,
     ) -> (Option<Waker>, Option<Box<OverflowWaiters>>) {
-        if matches!(waiters.inline, InlineSlot::Initializer(_)) {
-            let InlineSlot::Initializer(waker) =
-                mem::replace(&mut waiters.inline, InlineSlot::Granted)
-            else {
-                unreachable!();
-            };
+        if let InlineSlot::Initializer(waiter) = &mut waiters.inline {
+            let waker = waiter.grant();
             let (_, retired_overflow) = waiters.reclaim_unused();
             return (Some(waker), retired_overflow);
         }
 
         if let Some(overflow) = waiters.overflow.as_mut() {
-            if let Some((_, slot)) = overflow.initializers.unlink_first_waiter() {
-                let OverflowInitWaiter::Waiting(waker) =
-                    mem::replace(slot, OverflowInitWaiter::Granted)
-                else {
-                    unreachable!("only waiting initializers remain linked");
-                };
-                return (Some(waker), None);
+            if let Some((_, waiter)) = overflow.initializers.unlink_first_waiter() {
+                return (Some(waiter.grant()), None);
             }
         }
 
@@ -437,16 +478,7 @@ impl<'a> AcquireInit<'a> {
             }
         }
 
-        if matches!(waiters.inline, InlineSlot::Empty) && waiters.has_no_overflow_initializers() {
-            waiters.inline = InlineSlot::Initializer(cx.waker().clone());
-            self.phase = AcquirePhase::Registered(WaiterKey::Inline);
-        } else {
-            let id = waiters
-                .overflow_or_init()
-                .initializers
-                .push_back(OverflowInitWaiter::Waiting(cx.waker().clone()));
-            self.phase = AcquirePhase::Registered(WaiterKey::Overflow(id));
-        }
+        self.phase = AcquirePhase::Registered(waiters.register_initializer(cx.waker()));
         drop(waiters);
         Poll::Pending
     }
@@ -463,41 +495,20 @@ impl<'a> AcquireInit<'a> {
             return Poll::Ready(None);
         }
 
-        match key {
-            WaiterKey::Inline => match &mut waiters.inline {
-                InlineSlot::Granted => {
-                    waiters.inline = InlineSlot::Empty;
-                    let retired_overflow = once.reclaim_if_unused(&mut waiters);
-                    drop(waiters);
-                    drop(retired_overflow);
-                    Poll::Ready(Some(InitGuard { once }))
-                }
-                InlineSlot::Initializer(current) => {
-                    let retired = update_waker(current, cx.waker());
-                    drop(waiters);
-                    drop(retired);
-                    Poll::Pending
-                }
-                _ => unreachable!("inline initializer registration must occupy the inline slot"),
-            },
-            WaiterKey::Overflow(id) => match waiters.overflow_mut().initializers.waiter_mut(id) {
-                OverflowInitWaiter::Granted => {
-                    waiters
-                        .overflow_mut()
-                        .initializers
-                        .remove_unlinked_waiter(id);
-                    let retired_overflow = once.reclaim_if_unused(&mut waiters);
-                    drop(waiters);
-                    drop(retired_overflow);
-                    Poll::Ready(Some(InitGuard { once }))
-                }
-                OverflowInitWaiter::Waiting(current) => {
-                    let retired = update_waker(current, cx.waker());
-                    drop(waiters);
-                    drop(retired);
-                    Poll::Pending
-                }
-            },
+        match waiters.initializer_mut(key) {
+            InitWaiter::Waiting(current) => {
+                let retired = update_waker(current, cx.waker());
+                drop(waiters);
+                drop(retired);
+                Poll::Pending
+            }
+            InitWaiter::Granted => {
+                waiters.claim_grant(key);
+                let retired_overflow = once.reclaim_if_unused(&mut waiters);
+                drop(waiters);
+                drop(retired_overflow);
+                Poll::Ready(Some(InitGuard { once }))
+            }
         }
     }
 
@@ -509,27 +520,13 @@ impl<'a> AcquireInit<'a> {
             return;
         }
 
-        let mut removed_waker = None;
-        let mut was_granted = false;
-        match key {
-            WaiterKey::Inline => match mem::take(&mut waiters.inline) {
-                InlineSlot::Initializer(waker) => removed_waker = Some(waker),
-                InlineSlot::Granted => was_granted = true,
-                _ => unreachable!("inline initializer registration must occupy the inline slot"),
-            },
-            WaiterKey::Overflow(id) => match waiters.overflow_mut().initializers.remove(id) {
-                OverflowInitWaiter::Waiting(waker) => removed_waker = Some(waker),
-                OverflowInitWaiter::Granted => was_granted = true,
-            },
-        }
-
-        let (next_waker, retired_overflow) = if was_granted {
-            once.pass_or_release_leadership(&mut waiters)
-        } else {
-            (None, once.reclaim_if_unused(&mut waiters))
+        let removed = waiters.cancel_initializer(key);
+        let (next_waker, retired_overflow) = match removed {
+            InitWaiter::Waiting(_) => (None, once.reclaim_if_unused(&mut waiters)),
+            InitWaiter::Granted => once.pass_or_release_leadership(&mut waiters),
         };
         drop(waiters);
-        drop(removed_waker);
+        drop(removed);
         drop(retired_overflow);
         if let Some(waker) = next_waker {
             waker.wake();
