@@ -185,7 +185,8 @@ mod internal;
         feature = "once-cell",
         feature = "once-map",
         feature = "phaser",
-        feature = "singleflight"
+        feature = "singleflight",
+        feature = "spmc"
     )
 ))]
 #[allow(dead_code)] // Single-feature builds use a subset of shared test helpers.
