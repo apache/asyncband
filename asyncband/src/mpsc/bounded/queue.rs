@@ -567,12 +567,12 @@ impl<T> Shared<T> {
     pub fn clone_sender(&self) {
         // `BoundedSender::clone` clones `Arc<Shared<T>>` first, which already aborts at
         // `isize::MAX` before `senders` can overflow.
-        self.endpoint.0.senders.fetch_add(1, Ordering::Relaxed);
+        self.endpoint.senders.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn drop_sender(&self) {
-        let prev = self.endpoint.0.senders.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.endpoint.senders.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "a live sender must own one sender count");
         if prev == 1 {
             self.notify_last_sender_dropped();
@@ -588,31 +588,29 @@ impl<T> Shared<T> {
 
     #[cold]
     fn take_recv_waker(&self) -> Option<Waker> {
-        let mut control = self.endpoint.0.control.lock();
-        self.tail.0.clear_rx_waiting();
+        let mut control = self.endpoint.control.lock();
+        self.tail.clear_rx_waiting();
         control.recv_slot_ticket = None;
         control.recv_waker.take()
     }
 
     pub fn drop_receiver(&self, head: u64) {
         let (final_tail, recv_waker, mut waiters) = {
-            let mut control = self.endpoint.0.control.lock();
+            let mut control = self.endpoint.control.lock();
             control.rx_alive = false;
             // Seal `acquired` and `tail` under `control` before storing `rx_alive = false` so no
             // concurrent send on a non-full channel can report `Full` during teardown, and any
             // caller observing disconnection immediately observes `has_receiver() == false`.
             self.permits
-                .0
                 .acquired
                 .fetch_or(ACQ_CLOSED_BIT, Ordering::SeqCst);
             self.permits
-                .0
                 .acquired
                 .fetch_and(!ACQ_WAITERS_BIT, Ordering::SeqCst);
-            self.rx_state.0.fetch_and(!RX_WAITERS_BIT, Ordering::SeqCst);
-            let final_tail = self.tail.0.close() & TICKET_MASK;
-            self.tail.0.clear_rx_waiting();
-            self.endpoint.0.rx_alive.store(false, Ordering::Release);
+            self.rx_state.fetch_and(!RX_WAITERS_BIT, Ordering::SeqCst);
+            let final_tail = self.tail.close() & TICKET_MASK;
+            self.tail.clear_rx_waiting();
+            self.endpoint.rx_alive.store(false, Ordering::Release);
             control.recv_slot_ticket = None;
             let recv_waker = control.recv_waker.take();
             let waiters = mem::replace(&mut control.send_waiters, WaitList::new());
@@ -636,27 +634,24 @@ impl<T> Shared<T> {
 
     #[inline]
     pub fn has_receiver(&self) -> bool {
-        self.endpoint.0.rx_alive.load(Ordering::Acquire)
+        self.endpoint.rx_alive.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn has_senders(&self) -> bool {
-        self.endpoint.0.senders.load(Ordering::Acquire) != 0
+        self.endpoint.senders.load(Ordering::Acquire) != 0
     }
 
     #[inline]
     pub fn is_empty_at(&self, head: u64) -> bool {
-        (self.tail.0.load(Ordering::Acquire) & TICKET_MASK) == head
+        (self.tail.load(Ordering::Acquire) & TICKET_MASK) == head
     }
 
     #[inline]
     fn sync_waiting_flag_locked(&self, control: &Control) {
         if control.send_waiters.is_empty() {
-            self.rx_state
-                .0
-                .fetch_and(!RX_WAITERS_BIT, Ordering::Release);
+            self.rx_state.fetch_and(!RX_WAITERS_BIT, Ordering::Release);
             self.permits
-                .0
                 .acquired
                 .fetch_and(!ACQ_WAITERS_BIT, Ordering::Release);
         }
@@ -665,8 +660,8 @@ impl<T> Shared<T> {
     #[inline]
     pub fn try_acquire_capacity(&self) -> Result<(), TrySendError<()>> {
         let cap = self.ring.capacity.get() as u64;
-        let cached_rx = self.permits.0.cached_rx_rel.load(Ordering::Acquire);
-        let mut raw_acq = self.permits.0.acquired.load(Ordering::Relaxed);
+        let cached_rx = self.permits.cached_rx_rel.load(Ordering::Acquire);
+        let mut raw_acq = self.permits.acquired.load(Ordering::Relaxed);
         loop {
             if raw_acq & ACQ_CLOSED_BIT != 0 {
                 self.on_closed_tail();
@@ -679,7 +674,7 @@ impl<T> Shared<T> {
             if acq >= ACQ_COUNT_MASK - 1 {
                 process::abort();
             }
-            match self.permits.0.acquired.compare_exchange_weak(
+            match self.permits.acquired.compare_exchange_weak(
                 raw_acq,
                 raw_acq + 1,
                 Ordering::AcqRel,
@@ -699,15 +694,14 @@ impl<T> Shared<T> {
         mut raw_acq: u64,
     ) -> Result<(), TrySendError<()>> {
         loop {
-            let true_rx = self.rx_state.0.load(Ordering::Acquire) & RX_REL_MASK;
+            let true_rx = self.rx_state.load(Ordering::Acquire) & RX_REL_MASK;
             if true_rx != cached_rx {
                 self.permits
-                    .0
                     .cached_rx_rel
                     .fetch_max(true_rx, Ordering::Release);
                 cached_rx = true_rx;
             }
-            let fresh_acq = self.permits.0.acquired.load(Ordering::Acquire);
+            let fresh_acq = self.permits.acquired.load(Ordering::Acquire);
             if fresh_acq & ACQ_CLOSED_BIT != 0 {
                 self.on_closed_tail();
                 return Err(TrySendError::Disconnected(()));
@@ -717,7 +711,7 @@ impl<T> Shared<T> {
                 if acq >= ACQ_COUNT_MASK - 1 {
                     process::abort();
                 }
-                match self.permits.0.acquired.compare_exchange(
+                match self.permits.acquired.compare_exchange(
                     fresh_acq,
                     fresh_acq + 1,
                     Ordering::AcqRel,
@@ -734,12 +728,11 @@ impl<T> Shared<T> {
                 raw_acq = fresh_acq;
                 continue;
             }
-            let verify_rx = self.rx_state.0.load(Ordering::Acquire) & RX_REL_MASK;
+            let verify_rx = self.rx_state.load(Ordering::Acquire) & RX_REL_MASK;
             if verify_rx == cached_rx {
                 return Err(TrySendError::Full(()));
             }
             self.permits
-                .0
                 .cached_rx_rel
                 .fetch_max(verify_rx, Ordering::Release);
             cached_rx = verify_rx;
@@ -748,18 +741,18 @@ impl<T> Shared<T> {
 
     fn try_acquire_permit_seqcst(&self) -> bool {
         let cap = self.ring.capacity.get() as u64;
-        let mut true_rx = self.rx_state.0.load(Ordering::SeqCst) & RX_REL_MASK;
-        let mut raw_acq = self.permits.0.acquired.load(Ordering::SeqCst);
+        let mut true_rx = self.rx_state.load(Ordering::SeqCst) & RX_REL_MASK;
+        let mut raw_acq = self.permits.acquired.load(Ordering::SeqCst);
         loop {
             if raw_acq & ACQ_CLOSED_BIT != 0 {
                 return false;
             }
             let acq = raw_acq & ACQ_COUNT_MASK;
             if acq.saturating_sub(true_rx) >= cap {
-                let latest_rx = self.rx_state.0.load(Ordering::SeqCst) & RX_REL_MASK;
+                let latest_rx = self.rx_state.load(Ordering::SeqCst) & RX_REL_MASK;
                 if latest_rx != true_rx {
                     true_rx = latest_rx;
-                    raw_acq = self.permits.0.acquired.load(Ordering::SeqCst);
+                    raw_acq = self.permits.acquired.load(Ordering::SeqCst);
                     continue;
                 }
                 return false;
@@ -767,7 +760,7 @@ impl<T> Shared<T> {
             if acq >= ACQ_COUNT_MASK - 1 {
                 process::abort();
             }
-            match self.permits.0.acquired.compare_exchange(
+            match self.permits.acquired.compare_exchange(
                 raw_acq,
                 raw_acq + 1,
                 Ordering::SeqCst,
@@ -784,7 +777,7 @@ impl<T> Shared<T> {
         waiter_slot: &mut Option<WaiterId>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), SendError<()>>> {
-        let mut control = self.endpoint.0.control.lock();
+        let mut control = self.endpoint.control.lock();
         if !control.rx_alive {
             *waiter_slot = None;
             return Poll::Ready(Err(SendError::new(())));
@@ -803,9 +796,8 @@ impl<T> Shared<T> {
         }
 
         if control.send_waiters.is_empty() {
-            self.rx_state.0.fetch_or(RX_WAITERS_BIT, Ordering::SeqCst);
+            self.rx_state.fetch_or(RX_WAITERS_BIT, Ordering::SeqCst);
             self.permits
-                .0
                 .acquired
                 .fetch_or(ACQ_WAITERS_BIT, Ordering::SeqCst);
             if self.try_acquire_permit_seqcst() {
@@ -823,7 +815,7 @@ impl<T> Shared<T> {
     #[cold]
     pub fn cancel_waiter_id(&self, id: WaiterId) {
         let (waiter, wake) = {
-            let mut control = self.endpoint.0.control.lock();
+            let mut control = self.endpoint.control.lock();
             if !control.rx_alive {
                 return;
             }
@@ -845,7 +837,7 @@ impl<T> Shared<T> {
 
     #[inline]
     fn release_from_receiver(&self) {
-        let mut cur = self.rx_state.0.load(Ordering::Relaxed);
+        let mut cur = self.rx_state.load(Ordering::Relaxed);
         loop {
             if (cur & RX_WAITERS_BIT) != 0 {
                 self.release_from_receiver_slow();
@@ -854,7 +846,7 @@ impl<T> Shared<T> {
             if (cur & RX_REL_MASK) >= RX_REL_MASK - 1 {
                 process::abort();
             }
-            match self.rx_state.0.compare_exchange_weak(
+            match self.rx_state.compare_exchange_weak(
                 cur,
                 cur + 1,
                 Ordering::Release,
@@ -869,7 +861,7 @@ impl<T> Shared<T> {
     #[cold]
     fn release_from_receiver_slow(&self) {
         let wake = {
-            let mut control = self.endpoint.0.control.lock();
+            let mut control = self.endpoint.control.lock();
             if !control.rx_alive {
                 None
             } else if let Some(waker) = control.send_waiters.grant_one() {
@@ -879,7 +871,7 @@ impl<T> Shared<T> {
                 Some(waker)
             } else {
                 self.sync_waiting_flag_locked(&control);
-                let prev = self.rx_state.0.fetch_add(1, Ordering::Release);
+                let prev = self.rx_state.fetch_add(1, Ordering::Release);
                 if (prev & RX_REL_MASK) >= RX_REL_MASK - 1 {
                     process::abort();
                 }
@@ -893,7 +885,7 @@ impl<T> Shared<T> {
 
     #[inline]
     pub fn release_capacity(&self) {
-        let mut cur = self.permits.0.acquired.load(Ordering::Relaxed);
+        let mut cur = self.permits.acquired.load(Ordering::Relaxed);
         loop {
             if cur & ACQ_CLOSED_BIT != 0 {
                 return;
@@ -903,7 +895,7 @@ impl<T> Shared<T> {
                 return;
             }
             debug_assert!((cur & ACQ_COUNT_MASK) > 0);
-            match self.permits.0.acquired.compare_exchange_weak(
+            match self.permits.acquired.compare_exchange_weak(
                 cur,
                 cur - 1,
                 Ordering::AcqRel,
@@ -918,7 +910,7 @@ impl<T> Shared<T> {
     #[cold]
     fn release_capacity_slow(&self) {
         let wake = {
-            let mut control = self.endpoint.0.control.lock();
+            let mut control = self.endpoint.control.lock();
             self.release_capacity_locked(&mut control)
         };
         if let Some(waker) = wake {
@@ -935,7 +927,7 @@ impl<T> Shared<T> {
             return Some(waker);
         }
         self.sync_waiting_flag_locked(control);
-        self.permits.0.acquired.fetch_sub(1, Ordering::AcqRel);
+        self.permits.acquired.fetch_sub(1, Ordering::AcqRel);
         None
     }
 
@@ -943,7 +935,7 @@ impl<T> Shared<T> {
     /// returning `true`. Returns `false` without reading `*src` if the receiver has disconnected.
     #[inline]
     pub unsafe fn publish_from_ptr(&self, src: *const T) -> bool {
-        let raw = self.tail.0.claim();
+        let raw = self.tail.claim();
         if raw & CLOSED_BIT != 0 {
             self.on_closed_tail();
             return false;
@@ -974,13 +966,13 @@ impl<T> Shared<T> {
     fn on_closed_tail(&self) {
         // Synchronize with `drop_receiver` so any caller observing `SendError` immediately
         // observes `has_receiver() == false` and disconnected reservations.
-        drop(self.endpoint.0.control.lock());
+        drop(self.endpoint.control.lock());
     }
 
     #[cold]
     fn wake_receiver_for_slot(&self, ticket: u64) {
         let waker = {
-            let mut control = self.endpoint.0.control.lock();
+            let mut control = self.endpoint.control.lock();
             if control.recv_slot_ticket == Some(ticket) {
                 control.recv_slot_ticket = None;
                 control.recv_waker.take()
@@ -995,12 +987,12 @@ impl<T> Shared<T> {
 
     #[cold]
     fn wake_receiver_on_tail(&self) {
-        if self.tail.0.load(Ordering::Acquire) & RX_WAITING_BIT == 0 {
+        if self.tail.load(Ordering::Acquire) & RX_WAITING_BIT == 0 {
             return;
         }
         let waker = {
-            let mut control = self.endpoint.0.control.lock();
-            self.tail.0.clear_rx_waiting();
+            let mut control = self.endpoint.control.lock();
+            self.tail.clear_rx_waiting();
             if control.recv_slot_ticket.is_none() {
                 control.recv_waker.take()
             } else {
@@ -1014,20 +1006,20 @@ impl<T> Shared<T> {
 
     #[cold]
     fn clear_recv_waker_if_waiting(&self) {
-        if self.tail.0.load(Ordering::Relaxed) & RX_WAITING_BIT != 0 {
+        if self.tail.load(Ordering::Relaxed) & RX_WAITING_BIT != 0 {
             drop(self.take_recv_waker());
         }
     }
 
     #[cold]
     fn register_recv_wait(&self, head: u64, cx: &mut Context<'_>) -> bool {
-        let mut control = self.endpoint.0.control.lock();
+        let mut control = self.endpoint.control.lock();
         control.recv_slot_ticket = None;
         let old_waker = register_waker(&mut control.recv_waker, cx.waker());
-        let prev_tail = self.tail.0.set_rx_waiting() & TICKET_MASK;
+        let prev_tail = self.tail.set_rx_waiting() & TICKET_MASK;
 
         if prev_tail != head || !self.has_senders() {
-            self.tail.0.clear_rx_waiting();
+            self.tail.clear_rx_waiting();
             let cleared = control.recv_waker.take();
             drop(control);
             drop(old_waker);
@@ -1048,8 +1040,8 @@ impl<T> Shared<T> {
             return true;
         }
 
-        let mut control = self.endpoint.0.control.lock();
-        self.tail.0.clear_rx_waiting();
+        let mut control = self.endpoint.control.lock();
+        self.tail.clear_rx_waiting();
         control.recv_slot_ticket = Some(head);
         let old_waker = register_waker(&mut control.recv_waker, cx.waker());
 
@@ -1164,13 +1156,13 @@ impl<T> Shared<T> {
 
     #[inline]
     fn ensure_non_empty(&self, head: u64) -> Result<(), TryRecvError> {
-        if (self.tail.0.load(Ordering::Acquire) & TICKET_MASK) != head {
+        if (self.tail.load(Ordering::Acquire) & TICKET_MASK) != head {
             return Ok(());
         }
         if self.has_senders() {
             return Err(TryRecvError::Empty);
         }
-        if (self.tail.0.load(Ordering::Acquire) & TICKET_MASK) == head {
+        if (self.tail.load(Ordering::Acquire) & TICKET_MASK) == head {
             Err(TryRecvError::Disconnected)
         } else {
             Ok(())
@@ -1193,8 +1185,8 @@ impl<T> Shared<T> {
 
         loop {
             {
-                let mut control = self.endpoint.0.control.lock();
-                self.tail.0.clear_rx_waiting();
+                let mut control = self.endpoint.control.lock();
+                self.tail.clear_rx_waiting();
                 control.recv_slot_ticket = Some(ticket);
                 let old_waker = control.recv_waker.replace(waker.clone());
                 match state.compare_exchange(
@@ -1294,7 +1286,7 @@ mod tests {
         let mut rx = BoundedReceiver::new(shared.clone());
 
         shared.try_acquire_capacity().unwrap();
-        let raw = shared.tail.0.claim();
+        let raw = shared.tail.claim();
         assert_eq!(raw & TICKET_MASK, 0);
 
         let base = shared.ring.slot_base(0);
@@ -1348,7 +1340,7 @@ mod tests {
         let mut rx = BoundedReceiver::new(shared.clone());
 
         shared.try_acquire_capacity().unwrap();
-        let raw = shared.tail.0.claim();
+        let raw = shared.tail.claim();
         assert_eq!(raw & TICKET_MASK, 0);
 
         let (waker1, wake1) = WakeCounter::new();
