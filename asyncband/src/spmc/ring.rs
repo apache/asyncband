@@ -101,8 +101,9 @@ impl<T> Shared<T> {
         if next & CLOSED != 0 {
             return Err(TrySendError::Disconnected(()));
         }
-        // Only the exclusive sender advances toward this limit. Reclamation can only
-        // extend the free range, so acquire a new range when the old one runs out.
+        // Reclamation can only extend the free range. A reservation may acquire the
+        // range for a later send. The relaxed cache relies on the exclusive sender
+        // to order those operations.
         if next == self.producer.cached_limit.load(Ordering::Relaxed) {
             let limit = self.slots.opposite(self.reclaimed.load(Ordering::Acquire));
             if next == limit {
@@ -237,14 +238,20 @@ impl<T> Shared<T> {
         }
     }
 
-    // A permit borrows the only sender exclusively, so no one can use this capacity
-    // until the permit sends or is dropped.
-    pub fn try_reserve(&self) -> Result<(), TrySendError<()>> {
+    /// # Safety
+    ///
+    /// The caller must have exclusive access to the only producer during this call.
+    pub unsafe fn try_reserve(&self) -> Result<(), TrySendError<()>> {
         self.next_slot().map(|_| ())
     }
 
-    pub async fn reserve(&self) -> Result<(), SendError<()>> {
-        match self.try_reserve() {
+    /// # Safety
+    ///
+    /// The caller must retain exclusive access to the only producer until this future
+    /// completes or is dropped.
+    pub async unsafe fn reserve(&self) -> Result<(), SendError<()>> {
+        // SAFETY: The caller holds exclusive access throughout this reservation.
+        match unsafe { self.try_reserve() } {
             Ok(()) => return Ok(()),
             Err(TrySendError::Disconnected(())) => return Err(SendError::new(())),
             Err(TrySendError::Full(())) => {}

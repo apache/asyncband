@@ -146,7 +146,8 @@ impl<T> BoundedSender<T> {
     /// ```
     pub async fn reserve(&mut self) -> Result<Permit<'_, T>, SendError<()>> {
         match &self.shared {
-            Shared::Ring(shared) => shared.reserve().await?,
+            // SAFETY: The future and the returned permit exclusively borrow the only sender.
+            Shared::Ring(shared) => unsafe { shared.reserve() }.await?,
             Shared::General(shared) => shared.reserve().await?,
         }
         Ok(Permit {
@@ -166,7 +167,8 @@ impl<T> BoundedSender<T> {
     /// because no value has been supplied.
     pub fn try_reserve(&mut self) -> Result<Permit<'_, T>, TrySendError<()>> {
         match &self.shared {
-            Shared::Ring(shared) => shared.try_reserve()?,
+            // SAFETY: The permit retains this exclusive borrow of the only sender.
+            Shared::Ring(shared) => unsafe { shared.try_reserve() }?,
             Shared::General(shared) => shared.try_reserve()?,
         }
         Ok(Permit {
