@@ -183,6 +183,7 @@ impl<T> BoundedSender<T> {
     /// Returns [`TrySendError::Full`] if capacity is unavailable, or
     /// [`TrySendError::Disconnected`] if all receivers have been dropped. Both errors contain the
     /// unsent value; nothing is enqueued on error.
+    #[inline]
     pub fn try_send(&mut self, value: T) -> Result<(), TrySendError<T>> {
         match &self.shared {
             // SAFETY: This non-cloneable endpoint is the queue's only producer.
