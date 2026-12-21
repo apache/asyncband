@@ -19,6 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::internal::ring::RingSlots;
+use crate::internal::ring::Storage;
 use crate::spmc::RecvError;
 use crate::spmc::SendError;
 use crate::spmc::TryRecvError;
@@ -26,10 +27,7 @@ use crate::spmc::TrySendError;
 use crate::spmc::queue;
 use crate::spmc::ring;
 
-enum Shared<T> {
-    Ring(ring::Shared<T>),
-    General(queue::Shared<T>),
-}
+type Shared<T> = Storage<Arc<ring::Shared<T>>, Arc<queue::Shared<T>>>;
 
 /// Creates a bounded single-producer, multi-consumer queue.
 ///
@@ -49,12 +47,12 @@ enum Shared<T> {
 #[track_caller]
 pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
     assert!(capacity > 0, "spmc bounded queue requires capacity > 0");
-    let shared = Arc::new(if RingSlots::<T>::supports(capacity) {
-        Shared::Ring(ring::Shared::new(capacity))
+    let shared = if RingSlots::<T>::supports(capacity) {
+        Shared::Ring(Arc::new(ring::Shared::new(capacity)))
     } else {
         // Preserve the single-slot handoff and lazy storage for oversized queues.
-        Shared::General(queue::Shared::bounded(capacity))
-    });
+        Shared::General(Arc::new(queue::Shared::bounded(capacity)))
+    };
     (
         BoundedSender {
             shared: shared.clone(),
@@ -68,7 +66,7 @@ pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
 /// Instances are created by [`bounded`] and cannot be cloned. Sending requires exclusive access to
 /// this endpoint.
 pub struct BoundedSender<T> {
-    shared: Arc<Shared<T>>,
+    shared: Shared<T>,
 }
 
 impl<T> fmt::Debug for BoundedSender<T> {
@@ -79,7 +77,7 @@ impl<T> fmt::Debug for BoundedSender<T> {
 
 impl<T> Drop for BoundedSender<T> {
     fn drop(&mut self) {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => shared.drop_sender(),
             Shared::General(shared) => shared.drop_sender(),
         }
@@ -147,8 +145,9 @@ impl<T> BoundedSender<T> {
     /// # }
     /// ```
     pub async fn reserve(&mut self) -> Result<Permit<'_, T>, SendError<()>> {
-        match &*self.shared {
-            Shared::Ring(shared) => shared.reserve().await?,
+        match &self.shared {
+            // SAFETY: The future and the returned permit exclusively borrow the only sender.
+            Shared::Ring(shared) => unsafe { shared.reserve() }.await?,
             Shared::General(shared) => shared.reserve().await?,
         }
         Ok(Permit {
@@ -167,8 +166,9 @@ impl<T> BoundedSender<T> {
     /// [`TrySendError::Disconnected`] if all receivers have been dropped. Errors carry `()`
     /// because no value has been supplied.
     pub fn try_reserve(&mut self) -> Result<Permit<'_, T>, TrySendError<()>> {
-        match &*self.shared {
-            Shared::Ring(shared) => shared.try_reserve()?,
+        match &self.shared {
+            // SAFETY: The permit retains this exclusive borrow of the only sender.
+            Shared::Ring(shared) => unsafe { shared.try_reserve() }?,
             Shared::General(shared) => shared.try_reserve()?,
         }
         Ok(Permit {
@@ -184,7 +184,7 @@ impl<T> BoundedSender<T> {
     /// [`TrySendError::Disconnected`] if all receivers have been dropped. Both errors contain the
     /// unsent value; nothing is enqueued on error.
     pub fn try_send(&mut self, value: T) -> Result<(), TrySendError<T>> {
-        match &*self.shared {
+        match &self.shared {
             // SAFETY: This non-cloneable endpoint is the queue's only producer.
             Shared::Ring(shared) => unsafe { shared.try_send(value) },
             Shared::General(shared) => shared.try_send(value),
@@ -211,7 +211,7 @@ impl<T> BoundedSender<T> {
     /// assert!(sender.is_disconnected());
     /// ```
     pub fn is_disconnected(&self) -> bool {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => !shared.has_receivers(),
             Shared::General(shared) => !shared.has_receivers(),
         }
@@ -223,12 +223,12 @@ impl<T> BoundedSender<T> {
 /// Cloned receivers compete for values, and every accepted value is returned by exactly one
 /// receiver while a receiver remains. Dropping the final receiver releases buffered values.
 pub struct BoundedReceiver<T> {
-    shared: Arc<Shared<T>>,
+    shared: Shared<T>,
 }
 
 impl<T> Clone for BoundedReceiver<T> {
     fn clone(&self) -> Self {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => shared.clone_receiver(),
             Shared::General(shared) => shared.clone_receiver(),
         }
@@ -246,7 +246,7 @@ impl<T> fmt::Debug for BoundedReceiver<T> {
 
 impl<T> Drop for BoundedReceiver<T> {
     fn drop(&mut self) {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => shared.drop_receiver(),
             Shared::General(shared) => shared.drop_receiver(),
         }
@@ -267,7 +267,7 @@ impl<T> BoundedReceiver<T> {
     /// Dropping a pending future does not remove a value from the queue or prevent another receiver
     /// from receiving it.
     pub async fn recv(&self) -> Result<T, RecvError> {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => shared.recv().await,
             Shared::General(shared) => shared.recv().await,
         }
@@ -281,7 +281,7 @@ impl<T> BoundedReceiver<T> {
     /// Returns [`TryRecvError::Disconnected`] once the sender has been dropped and the queue is
     /// empty.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => shared.try_recv(),
             Shared::General(shared) => shared.try_recv(),
         }
@@ -307,7 +307,7 @@ impl<T> BoundedReceiver<T> {
     /// assert_eq!(receiver.try_recv(), Ok(1));
     /// ```
     pub fn is_disconnected(&self) -> bool {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => !shared.has_sender(),
             Shared::General(shared) => !shared.has_sender(),
         }
@@ -331,7 +331,7 @@ impl<T> BoundedReceiver<T> {
     /// assert!(receiver.is_empty());
     /// ```
     pub fn is_empty(&self) -> bool {
-        match &*self.shared {
+        match &self.shared {
             Shared::Ring(shared) => shared.is_empty(),
             Shared::General(shared) => shared.is_empty(),
         }
