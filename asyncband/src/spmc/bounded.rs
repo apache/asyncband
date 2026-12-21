@@ -147,7 +147,7 @@ impl<T> BoundedSender<T> {
     pub async fn reserve(&mut self) -> Result<Permit<'_, T>, SendError<()>> {
         match &self.shared {
             // SAFETY: The future and the returned permit exclusively borrow the only sender.
-            Shared::Ring(shared) => unsafe { shared.reserve() }.await?,
+            Shared::Ring(shared) => unsafe { shared.reserve().await? },
             Shared::General(shared) => shared.reserve().await?,
         }
         Ok(Permit {
