@@ -281,16 +281,9 @@ impl Latch {
     }
 
     fn unregister_waiter(&self, token: &mut Option<WakerToken>) {
-        if self.count() == 0 {
-            // The terminal zero transition owns this registration or has already detached it.
-            *token = None;
-            return;
-        }
-
         let mut waiters = self.waiters.lock();
         if self.count() == 0 {
-            // A concurrent zero transition detaches the registrations under this same lock.
-            *token = None;
+            // The terminal zero transition owns this registration or has already detached it.
             return;
         }
 
@@ -316,7 +309,7 @@ impl<L: Deref<Target = Latch> + Unpin> Future for LatchWait<L> {
 
 impl<L: Deref<Target = Latch>> Drop for LatchWait<L> {
     fn drop(&mut self) {
-        if self.token.is_some() {
+        if self.token.is_some() && self.latch.count() != 0 {
             self.latch.unregister_waiter(&mut self.token);
         }
     }
