@@ -56,8 +56,9 @@ use crate::internal::value_cell::ValueCell;
 ///
 /// # Poisoning
 ///
-/// A panic while creating or polling the initialization future permanently poisons the cell. The
-/// panic is propagated to its caller, and future calls to any forcing method panic.
+/// A panic while creating or polling the initialization future propagates to the caller and
+/// permanently poisons the cell. The same applies if dropping the completed future panics
+/// before the value is published. All subsequent attempts to force the cell panic.
 ///
 /// # Examples
 ///
@@ -223,8 +224,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Propagates panics during initialization. Forcing a [poisoned](Self#poisoning) cell panics.
     ///
     /// # Deadlocks
     ///
@@ -263,8 +263,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Propagates panics during initialization. Forcing a [poisoned](Self#poisoning) cell panics.
     ///
     /// # Examples
     ///
@@ -302,8 +301,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Propagates panics during initialization. Forcing a [poisoned](Self#poisoning) cell panics.
     ///
     /// # Deadlocks
     ///
@@ -371,8 +369,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Propagates panics during initialization. Forcing a [poisoned](Self#poisoning) cell panics.
     ///
     /// # Examples
     ///
