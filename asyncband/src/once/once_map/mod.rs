@@ -85,7 +85,7 @@ where
     K: Eq + Hash,
     V: Clone,
 {
-    /// Creates a new OnceMap with the default hasher.
+    /// Creates a new [`OnceMap`] with the default hasher.
     pub fn new() -> Self {
         Self::with_hasher(RandomState::new())
     }
@@ -97,7 +97,7 @@ where
     V: Clone,
     S: BuildHasher,
 {
-    /// Creates a new OnceMap with the given hasher.
+    /// Creates a new [`OnceMap`] with the given hasher.
     pub fn with_hasher(hasher: S) -> Self {
         Self {
             table: EntryTable::with_hasher(hasher),
@@ -113,9 +113,11 @@ where
     ///
     /// # Cancellation
     ///
-    /// Dropping a caller that is waiting for a result does not cancel the active computation.
-    /// Dropping the caller executing `func` drops that attempt; another caller on the entry may
-    /// run its own `func`. Effects already performed by the cancelled attempt are not rolled back.
+    /// Joining an in-flight entry drops the duplicate `key` before waiting. Dropping a waiting call
+    /// does not interrupt the active computation. Dropping the call running `func` cancels that
+    /// attempt without undoing its effects. Another caller on the entry may run its own `func`.
+    /// If all callers drop while the computation is in flight, the map removes the abandoned
+    /// entry and drops its stored `key`.
     ///
     /// # Panics
     ///
@@ -154,9 +156,11 @@ where
     ///
     /// # Cancellation
     ///
-    /// Dropping a caller that is waiting for a result does not cancel the active computation.
-    /// Dropping the caller executing `func` drops that attempt; another caller on the entry may
-    /// run its own `func`. Effects already performed by the cancelled attempt are not rolled back.
+    /// Joining an in-flight entry drops the duplicate `key` before waiting. Dropping a waiting call
+    /// does not interrupt the active computation. Dropping the call running `func` cancels that
+    /// attempt without undoing its effects. Another caller on the entry may run its own `func`.
+    /// If all callers drop while the computation is in flight, the map removes the abandoned
+    /// entry and drops its stored `key`.
     ///
     /// # Panics
     ///
@@ -182,7 +186,7 @@ where
 
     /// Returns a clone of the value for the given key without waiting.
     ///
-    /// Returns `None` when the key is absent or its computation is still in flight.
+    /// Returns [`None`] when the key is absent or its computation is still in flight.
     pub fn get<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -210,7 +214,7 @@ where
     /// Moves the value out without cloning when no other caller still holds a reference to the
     /// evicted entry. Otherwise, returns a clone of the completed value.
     ///
-    /// Returns `None` when `key` is absent or its computation is still in flight. Detaching an
+    /// Returns [`None`] when `key` is absent or its computation is still in flight. Detaching an
     /// in-flight entry leaves callers that already joined that attempt unaffected while preventing
     /// its result from being stored in the map. Use [`discard`](Self::discard) to evict an entry
     /// without returning or cloning its value.

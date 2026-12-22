@@ -122,7 +122,7 @@
 //! use asyncband::pool::ObjectStatus;
 //! use asyncband::pool::bounded::Object;
 //! use asyncband::pool::bounded::Pool;
-//! # use asyncband::pool::bounded::PoolConfig;
+//! use asyncband::pool::bounded::PoolConfig;
 //!
 //! # struct Connection;
 //! # #[derive(Debug)]

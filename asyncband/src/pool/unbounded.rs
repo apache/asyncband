@@ -265,8 +265,8 @@ impl<T: Send> Pool<T> {
 
     /// Retrieves an idle [`Object`] without waiting or creating a new one.
     ///
-    /// This method only exists for [`NeverManageObject`] pools. It returns `None` when the pool is
-    /// empty.
+    /// This method only exists for [`NeverManageObject`] pools. It returns [`None`] when the pool
+    /// is empty.
     pub fn try_get(self: &Arc<Self>) -> Option<Object<T>> {
         let mut state = self.core.slots.lock().pop(self.core.queue_strategy)?;
         state.status.mark_recycled();
@@ -338,6 +338,11 @@ impl<T, M: ManageObject<Object = T>> Pool<T, M> {
     /// already detached by failed recycling checks stay detached. Cancelling while
     /// [`ManageObject::is_recyclable`] is checking an idle object follows
     /// [`PoolConfig::recycle_cancelled_strategy`].
+    ///
+    /// # Panics
+    ///
+    /// If [`ManageObject::is_recyclable`] panics, [`PoolConfig::recycle_cancelled_strategy`]
+    /// determines whether the pool detaches the checked object or returns it to the idle queue.
     pub async fn get(self: &Arc<Self>) -> Result<Object<T, M>, M::Error> {
         let state = self.core.acquire().await?;
         Ok(Object {
@@ -414,10 +419,14 @@ impl<T, M: ManageObject<Object = T>> Pool<T, M> {
     /// terminate if the pool is dropped.
     ///
     /// ```rust,no_run
-    /// # use std::sync::Arc;
-    /// # use std::time::Duration;
-    /// # use asyncband::pool::unbounded::Pool;
-    /// # use asyncband::pool::unbounded::PoolConfig;
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    ///
+    /// use asyncband::pool::unbounded::Pool;
+    /// use asyncband::pool::unbounded::PoolConfig;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() {
     /// let interval = Duration::from_secs(30);
     /// let max_age = Duration::from_secs(60);
     ///
@@ -433,6 +442,7 @@ impl<T, M: ManageObject<Object = T>> Pool<T, M> {
     ///         }
     ///     }
     /// });
+    /// # }
     /// ```
     pub fn retain(
         &self,

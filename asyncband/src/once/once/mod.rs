@@ -30,8 +30,9 @@ use crate::internal::once_state::OnceState;
 /// Retrying does not undo side effects from the abandoned attempt.
 ///
 /// [`call_once`](Self::call_once) accepts only initializers returning `()`. For fallible
-/// initialization, enable the `once-cell` feature and use `OnceCell::get_or_try_init`, which leaves
-/// the cell empty on error. Use `OnceCell<()>` when no initialized value needs to be stored.
+/// initialization, enable the `once-cell` feature and use
+/// [`OnceCell::get_or_try_init`](crate::once::OnceCell::get_or_try_init), which leaves the cell
+/// empty on error. Use [`OnceCell<()>`](crate::once::OnceCell) when no value needs to be stored.
 ///
 /// See the [module level documentation](super) for additional context.
 ///
@@ -134,8 +135,8 @@ impl Once {
     ///
     /// # Deadlocks
     ///
-    /// An initializer must not await `call_once` or `wait` on the same `Once`, because completion
-    /// depends on that initializer returning.
+    /// An initializer must not await [`call_once`](Self::call_once) or [`wait`](Self::wait) on the
+    /// same `Once`, because completion depends on that initializer returning.
     ///
     /// # Examples
     ///
@@ -186,6 +187,11 @@ impl Once {
     ///
     /// Dropping a pending future unregisters only this wait. It does not cancel initialization,
     /// change the completed state, or affect other waiters.
+    ///
+    /// # Deadlocks
+    ///
+    /// An initializer passed to [`call_once`](Self::call_once) must not await `wait` on the same
+    /// `Once`, because completion depends on that initializer returning.
     ///
     /// # Examples
     ///

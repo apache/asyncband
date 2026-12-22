@@ -302,6 +302,18 @@ impl<M: ManageObject> Pool<M> {
     /// the capacity queue. Objects already detached by failed recycling checks stay detached.
     /// Cancelling while [`ManageObject::is_recyclable`] is checking an idle object
     /// follows [`PoolConfig::recycle_cancelled_strategy`].
+    ///
+    /// # Panics
+    ///
+    /// If [`ManageObject::is_recyclable`] panics, [`PoolConfig::recycle_cancelled_strategy`]
+    /// determines whether the pool detaches the checked object or returns it to the idle queue.
+    /// The pool releases the reserved capacity in either case.
+    ///
+    /// # Deadlocks
+    ///
+    /// [`ManageObject::create`], [`ManageObject::is_recyclable`], and [`ManageObject::on_detached`]
+    /// must not reenter `get` on the same pool when no capacity is available. The nested call can
+    /// wait for capacity held by this call.
     pub async fn get(self: &Arc<Self>) -> Result<Object<M>, M::Error> {
         self.permits.acquire(1).await;
         let permit = CheckoutPermit(Some(&self.permits));
@@ -330,13 +342,17 @@ impl<M: ManageObject> Pool<M> {
     /// terminate if the pool is dropped.
     ///
     /// ```rust,no_run
-    /// # use std::convert::Infallible;
-    /// # use std::sync::Arc;
-    /// # use std::time::Duration;
-    /// # use asyncband::pool::ManageObject;
-    /// # use asyncband::pool::ObjectStatus;
-    /// # use asyncband::pool::bounded::Pool;
-    /// # use asyncband::pool::bounded::PoolConfig;
+    /// use std::convert::Infallible;
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    ///
+    /// use asyncband::pool::ManageObject;
+    /// use asyncband::pool::ObjectStatus;
+    /// use asyncband::pool::bounded::Pool;
+    /// use asyncband::pool::bounded::PoolConfig;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() {
     /// let interval = Duration::from_secs(30);
     /// let max_age = Duration::from_secs(60);
     ///
@@ -369,6 +385,7 @@ impl<M: ManageObject> Pool<M> {
     ///         }
     ///     }
     /// });
+    /// # }
     /// ```
     pub fn retain(
         &self,
@@ -497,7 +514,9 @@ impl<M: ManageObject> AsMut<M::Object> for Object<M> {
 impl<M: ManageObject> Object<M> {
     /// Detaches the object from the [`Pool`].
     ///
-    /// This reduces the size of the pool by one.
+    /// `detach` consumes the [`Object`] and reduces the pool size by one. It releases the capacity
+    /// slot to waiting [`Pool::get`] calls when it returns or unwinds from
+    /// [`ManageObject::on_detached`]. Keeping the returned `M::Object` does not hold the slot.
     ///
     /// If the pool still exists, its manager may modify the detached object in
     /// [`ManageObject::on_detached`].
