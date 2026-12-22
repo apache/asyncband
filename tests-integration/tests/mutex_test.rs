@@ -26,16 +26,21 @@ use asyncband::mutex::*;
 use tests_integration::poll_once;
 
 #[test]
-fn test_try_lock_never_blocks() {
-    // Test that try_lock and try_lock_owned never block, even under contention
+fn try_lock_respects_a_handoff_until_the_waiter_is_cancelled() {
     let mutex = Arc::new(Mutex::new(9));
-    let _guard = mutex.try_lock().unwrap();
+    let guard = mutex.try_lock().unwrap();
+    assert!(mutex.try_lock().is_none());
+    assert!(mutex.try_lock_owned().is_none());
 
-    let result = mutex.try_lock();
-    assert!(result.is_none());
+    {
+        let mut waiting = pin!(mutex.lock());
+        assert!(poll_once(waiting.as_mut()).is_pending());
+        drop(guard);
 
-    let result = mutex.try_lock_owned();
-    assert!(result.is_none());
+        assert!(mutex.try_lock().is_none());
+        assert!(mutex.try_lock_owned().is_none());
+    }
+    assert!(mutex.try_lock_owned().is_some());
 }
 
 #[tokio::test]
