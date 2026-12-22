@@ -18,7 +18,6 @@
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::future::pending;
-use std::future::poll_fn;
 use std::hash::BuildHasherDefault;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -27,7 +26,6 @@ use std::panic::catch_unwind;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -36,6 +34,8 @@ use std::thread;
 
 use asyncband::once::OnceMap;
 use tests_integration::poll_once;
+use tests_integration::poll_with;
+use tests_integration::waker_on_drop;
 use tokio::sync::oneshot;
 
 #[tokio::test]
@@ -468,37 +468,33 @@ async fn remove_clones_only_while_another_caller_holds_the_entry() {
 
 #[test]
 fn cancelled_waiter_racing_with_completion_keeps_cached_entry() {
-    let rounds = if cfg!(miri) { 16 } else { 256 };
     let map = OnceMap::new();
 
-    for key in 0..rounds {
-        let ready = AtomicBool::new(false);
-        let mut leader = Box::pin(map.compute(key, async || {
-            poll_fn(|_| {
-                if ready.load(Ordering::Acquire) {
-                    Poll::Ready(key)
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await
-        }));
+    for key in 0..32 {
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut leader = pin!(map.compute(key, async || release_rx.await.unwrap()));
         assert!(poll_once(leader.as_mut()).is_pending());
 
-        let mut follower = Box::pin(map.compute(key, async || unreachable!()));
-        assert!(poll_once(follower.as_mut()).is_pending());
-
-        let start = Barrier::new(2);
+        let published = Arc::new(AtomicBool::new(false));
         thread::scope(|scope| {
-            let cancel = scope.spawn(|| {
-                start.wait();
-                drop(follower);
+            scope.spawn(|| {
+                let mut waiter = pin!(map.compute(key, async || unreachable!()));
+                let published = Arc::clone(&published);
+                // Pause cancellation after unregistering the waiter, before orphan cleanup.
+                let waker = waker_on_drop(move || {
+                    release_tx.send(key).unwrap();
+                    while !published.load(Ordering::Relaxed) {
+                        thread::yield_now();
+                    }
+                });
+                assert!(poll_with(waiter.as_mut(), &waker).is_pending());
             });
-            start.wait();
-            ready.store(true, Ordering::Release);
-            assert_eq!(poll_once(leader.as_mut()), Poll::Ready(key));
-            drop(leader);
-            cancel.join().unwrap();
+
+            while poll_once(leader.as_mut()).is_pending() {
+                thread::yield_now();
+            }
+            // An acquire/release handoff here would hide a missing synchronization in the map.
+            published.store(true, Ordering::Relaxed);
         });
 
         assert_eq!(map.get(&key), Some(key));
