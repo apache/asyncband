@@ -303,6 +303,19 @@ fn bounded_supports_full_usize_capacity_for_zero_sized_messages() {
 }
 
 #[test]
+fn bounded_zero_sized_messages_wake_a_pending_receive() {
+    let (tx, mut rx) = mpsc::bounded::<()>(1);
+    let (waker, wakes) = WakeCounter::new();
+    for received in 1..=2 {
+        let mut recv = pin!(rx.recv());
+        assert!(poll_with(recv.as_mut(), &waker).is_pending());
+        tx.try_send(()).unwrap();
+        assert_eq!(wakes.count(), received);
+        assert_eq!(poll_with(recv.as_mut(), &waker), Poll::Ready(Ok(())));
+    }
+}
+
+#[test]
 #[should_panic(expected = "polled after completion")]
 fn bounded_send_future_panics_if_polled_after_completion() {
     let (tx, _rx) = mpsc::bounded(2);

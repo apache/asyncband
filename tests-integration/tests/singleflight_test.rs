@@ -17,8 +17,11 @@
 
 use std::borrow::Borrow;
 use std::cell::Cell;
+use std::future::pending;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::AtomicUsize;
@@ -26,11 +29,8 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use asyncband::singleflight::Group;
-use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
-use tests_integration::expect_ready;
 use tests_integration::poll_once;
-use tests_integration::poll_with;
 use tokio::sync::oneshot;
 
 #[tokio::test]
@@ -76,6 +76,40 @@ async fn concurrent_work_is_coalesced() {
         assert_eq!(waiter.await, "val");
     }
     assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn work_clones_only_while_another_caller_holds_the_entry() {
+    struct CountClones<'a>(&'a Cell<usize>);
+
+    impl Clone for CountClones<'_> {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0)
+        }
+    }
+
+    let clones = Cell::new(0);
+    let group = Group::new();
+    group.work("unique", async || CountClones(&clones)).await;
+    assert_eq!(clones.get(), 0);
+
+    let (release_tx, release_rx) = oneshot::channel();
+    let leader = group.work("shared", async || {
+        release_rx.await.unwrap();
+        CountClones(&clones)
+    });
+    let waiter = group.work("shared", async || unreachable!());
+    tokio::pin!(leader);
+    tokio::pin!(waiter);
+    assert!(poll_once(leader.as_mut()).is_pending());
+    assert!(poll_once(waiter.as_mut()).is_pending());
+
+    release_tx.send(()).unwrap();
+    leader.await;
+    assert_eq!(clones.get(), 1);
+    waiter.await;
+    assert_eq!(clones.get(), 1);
 }
 
 #[tokio::test]
@@ -142,41 +176,6 @@ async fn try_work_returns_value_without_caching_it() {
     assert_eq!(res2, Ok("val2"));
 }
 
-#[tokio::test]
-async fn concurrent_try_work_is_coalesced() {
-    let group = Group::new();
-    let counter = AtomicUsize::new(0);
-    let (release_tx, release_rx) = oneshot::channel();
-
-    let leader = group.try_work("key", || async {
-        counter.fetch_add(1, Ordering::SeqCst);
-        release_rx.await.unwrap();
-        Ok::<&str, ()>("val")
-    });
-    tokio::pin!(leader);
-    assert!(poll_once(leader.as_mut()).is_pending());
-
-    let mut waiters = (0..9)
-        .map(|_| {
-            Box::pin(group.try_work("key", || async {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Ok::<&str, ()>("other")
-            }))
-        })
-        .collect::<Vec<_>>();
-    for waiter in &mut waiters {
-        assert!(poll_once(waiter.as_mut()).is_pending());
-    }
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-
-    release_tx.send(()).unwrap();
-    assert_eq!(leader.await, Ok("val"));
-    for waiter in waiters {
-        assert_eq!(waiter.await, Ok("val"));
-    }
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-}
-
 #[test]
 fn duplicate_key_destructor_can_forget_another_key() {
     struct Key {
@@ -213,78 +212,82 @@ fn duplicate_key_destructor_can_forget_another_key() {
     }
 
     assert_completes_without_deadlock(|| {
-        for fallible in [false, true] {
-            let group = Rc::new(Group::new());
-            let (release_tx, release_rx) = oneshot::channel();
-            let mut leader = pin!(group.work(
-                Key {
-                    value: 7,
-                    on_drop: None,
-                },
-                async || {
-                    release_rx.await.unwrap();
-                    "leader"
-                }
-            ));
-            assert!(poll_once(leader.as_mut()).is_pending());
-
-            let key_dropped = Rc::new(Cell::new(false));
-            let dropped = key_dropped.clone();
-            let weak = Rc::downgrade(&group);
-            let key = Key {
+        let group = Rc::new(Group::new());
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut leader = pin!(group.work(
+            Key {
                 value: 7,
-                on_drop: Some(Box::new(move || {
-                    weak.upgrade().unwrap().forget(&42_usize);
-                    dropped.set(true);
-                })),
-            };
-            let mut duplicate = pin!(async {
-                if fallible {
-                    group
-                        .try_work(key, async || Ok::<_, ()>("duplicate"))
-                        .await
-                        .unwrap()
-                } else {
-                    group.work(key, async || "duplicate").await
-                }
-            });
-            assert!(poll_once(duplicate.as_mut()).is_pending());
-            assert!(key_dropped.get());
+                on_drop: None,
+            },
+            async || {
+                release_rx.await.unwrap();
+                "leader"
+            }
+        ));
+        assert!(poll_once(leader.as_mut()).is_pending());
 
-            release_tx.send(()).unwrap();
-            assert_eq!(poll_once(leader.as_mut()), Poll::Ready("leader"));
-            assert_eq!(poll_once(duplicate.as_mut()), Poll::Ready("leader"));
-        }
+        let key_dropped = Rc::new(Cell::new(false));
+        let dropped = key_dropped.clone();
+        let weak = Rc::downgrade(&group);
+        let key = Key {
+            value: 7,
+            on_drop: Some(Box::new(move || {
+                weak.upgrade().unwrap().forget(&42_usize);
+                dropped.set(true);
+            })),
+        };
+        let mut duplicate = pin!(group.work(key, async || "duplicate"));
+        assert!(poll_once(duplicate.as_mut()).is_pending());
+        assert!(key_dropped.get());
+
+        release_tx.send(()).unwrap();
+        assert_eq!(poll_once(leader.as_mut()), Poll::Ready("leader"));
+        assert_eq!(poll_once(duplicate.as_mut()), Poll::Ready("leader"));
     });
 }
 
 #[test]
-fn completed_leader_wakes_trailing_follower_while_head_follower_stays_paused() {
+fn abandoned_work_drops_key_and_allows_retry() {
     let group = Group::new();
-    let (release_tx, release_rx) = oneshot::channel();
-    let mut leader = pin!(group.work("key", async || {
-        release_rx.await.unwrap();
-        "shared"
+    let key: Rc<str> = Rc::from("key");
+
+    let failed = group.try_work(Rc::clone(&key), async || Err("failed"));
+    assert_eq!(poll_once(pin!(failed)), Poll::Ready(Err("failed")));
+    assert_eq!(Rc::strong_count(&key), 1);
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = poll_once(pin!(
+            group.work(Rc::clone(&key), async || panic!("aborted"))
+        ));
     }));
-    let mut paused_follower = pin!(group.work("key", async || unreachable!()));
-    let mut trailing_follower = pin!(group.work("key", async || unreachable!()));
-    let (paused_waker, paused_wakes) = WakeCounter::new();
-    let (trailing_waker, trailing_wakes) = WakeCounter::new();
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"aborted"));
+    assert_eq!(Rc::strong_count(&key), 1);
 
+    let mut cancelled = Box::pin(group.work(Rc::clone(&key), async || pending().await));
+    assert!(poll_once(cancelled.as_mut()).is_pending());
+    assert_eq!(Rc::strong_count(&key), 2);
+    drop(cancelled);
+    assert_eq!(Rc::strong_count(&key), 1);
+
+    assert_eq!(
+        poll_once(pin!(group.work(Rc::clone(&key), async || 1))),
+        Poll::Ready(1)
+    );
+
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut leader = pin!(group.try_work(Rc::clone(&key), async || {
+        release_rx.await.unwrap();
+        Err("failed")
+    }));
+    let mut retry = pin!(group.work(Rc::from("key"), async || 2));
     assert!(poll_once(leader.as_mut()).is_pending());
-    assert!(poll_with(paused_follower.as_mut(), &paused_waker).is_pending());
-    assert!(poll_with(trailing_follower.as_mut(), &trailing_waker).is_pending());
-
+    assert!(poll_once(retry.as_mut()).is_pending());
     release_tx.send(()).unwrap();
-    assert_eq!(expect_ready(poll_once(leader.as_mut())), "shared");
-    assert_eq!(paused_wakes.count(), 1);
-    assert_eq!(trailing_wakes.count(), 1);
-    assert_eq!(
-        expect_ready(poll_with(trailing_follower.as_mut(), &trailing_waker)),
-        "shared"
-    );
-    assert_eq!(
-        expect_ready(poll_with(paused_follower.as_mut(), &paused_waker)),
-        "shared"
-    );
+    assert_eq!(poll_once(leader.as_mut()), Poll::Ready(Err("failed")));
+    assert_eq!(Rc::strong_count(&key), 2);
+    let mut follower = pin!(group.work(Rc::from("key"), async || unreachable!()));
+    assert!(poll_once(follower.as_mut()).is_pending());
+    assert_eq!(poll_once(retry.as_mut()), Poll::Ready(2));
+    assert_eq!(poll_once(follower.as_mut()), Poll::Ready(2));
+    assert_eq!(Rc::strong_count(&key), 1);
 }

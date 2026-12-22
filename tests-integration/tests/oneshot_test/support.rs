@@ -24,11 +24,8 @@
 
 use std::hint::spin_loop;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Wake;
-use std::task::Waker;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -58,38 +55,6 @@ impl<T> DropProbe<T> {
 impl<T> Drop for DropProbe<T> {
     fn drop(&mut self) {
         self.drop_count.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-#[derive(Default)]
-pub struct WakerProbe {
-    wake_count: AtomicU32,
-}
-
-impl WakerProbe {
-    pub fn new() -> (Waker, Arc<Self>) {
-        let probe = Arc::new(Self::default());
-        (Waker::from(probe.clone()), probe)
-    }
-
-    pub fn live_waker_count(this: &Arc<Self>) -> usize {
-        // The returned probe owns one strong reference; every other reference belongs to a live
-        // Waker created from it.
-        Arc::strong_count(this) - 1
-    }
-
-    pub fn wake_count(&self) -> u32 {
-        self.wake_count.load(Ordering::Relaxed)
-    }
-}
-
-impl Wake for WakerProbe {
-    fn wake(self: Arc<Self>) {
-        self.wake_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.wake_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 

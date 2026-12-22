@@ -15,24 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::fmt;
-use std::sync;
-use std::sync::PoisonError;
+use std::ops::Deref;
+use std::ops::DerefMut;
 
-pub struct RwLock<T: ?Sized>(sync::RwLock<T>);
+/// Keep independently updated fields apart even on machines with 128-byte cache lines.
+#[repr(align(128))]
+pub struct CachePadded<T>(pub T);
 
-impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLock<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 
-impl<T> RwLock<T> {
-    pub const fn new(t: T) -> Self {
-        Self(sync::RwLock::new(t))
-    }
-
-    pub fn write(&self) -> sync::RwLockWriteGuard<'_, T> {
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
+impl<T> DerefMut for CachePadded<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }

@@ -20,7 +20,7 @@
 
 //! Composable, runtime-agnostic concurrency building blocks for async Rust.
 //!
-//! Apache Asyncband™ (Incubating) provides synchronization, initialization, task coordination,
+//! Apache Asyncband™ provides synchronization, initialization, task coordination,
 //! channels, resource reuse, and workload control without choosing an executor for the
 //! application. Its async APIs use standard futures and wakers, so they can run on Tokio,
 //! async-std, smol, or a custom executor.
@@ -114,18 +114,6 @@
 //! Asyncband types implement `Send` and `Sync` only when their protected, transferred, or managed
 //! values satisfy the required bounds. Consult each API's documentation for its exact contract.
 //!
-//! # Disclaimer
-//!
-//! Apache Asyncband (Incubating) is an effort undergoing incubation at the Apache Software
-//! Foundation (ASF), sponsored by the Apache Incubator PMC.
-//!
-//! Incubation is required of all newly accepted projects until a further review indicates that the
-//! infrastructure, communications, and decision-making process have stabilized in a manner
-//! consistent with other successful ASF projects.
-//!
-//! While incubation status is not necessarily a reflection of the completeness or stability of the
-//! code, it does indicate that the project has yet to be fully endorsed by the ASF.
-//!
 //! # Branding and Trademarks
 //!
 //! Licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).
@@ -188,6 +176,18 @@ pub mod watch;
 mod internal;
 #[cfg(all(
     test,
-    any(feature = "once-map", feature = "phaser", feature = "singleflight")
+    any(
+        feature = "barrier",
+        feature = "broadcast",
+        feature = "lazy-cell",
+        feature = "mpsc",
+        feature = "once",
+        feature = "once-cell",
+        feature = "once-map",
+        feature = "phaser",
+        feature = "singleflight",
+        feature = "spmc"
+    )
 ))]
+#[allow(dead_code)] // Single-feature builds use a subset of shared test helpers.
 mod test_support;

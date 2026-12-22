@@ -17,8 +17,6 @@
 
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::Wake;
-use std::task::Waker;
 
 use asyncband::condvar::Condvar;
 use asyncband::mutex::Mutex;
@@ -27,21 +25,8 @@ use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
+use tests_integration::waker_on_drop;
 use tokio::task::JoinHandle;
-
-struct NotifyOnDrop(Arc<Condvar>);
-
-impl Wake for NotifyOnDrop {
-    fn wake(self: Arc<Self>) {
-        self.0.notify_one();
-    }
-}
-
-impl Drop for NotifyOnDrop {
-    fn drop(&mut self) {
-        self.0.notify_one();
-    }
-}
 
 #[test]
 fn predicate_preserves_state_when_notification_precedes_wait() {
@@ -164,7 +149,10 @@ fn cancelling_waiter_drops_its_waker_outside_the_waiter_lock() {
     assert_completes_without_deadlock(|| {
         let mutex = Mutex::new(());
         let condvar = Arc::new(Condvar::new());
-        let waker = Waker::from(Arc::new(NotifyOnDrop(condvar.clone())));
+        let waker = waker_on_drop({
+            let condvar = condvar.clone();
+            move || condvar.notify_one()
+        });
         let mut wait = Box::pin(condvar.wait(mutex.try_lock().unwrap()));
 
         assert!(poll_with(wait.as_mut(), &waker).is_pending());

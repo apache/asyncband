@@ -258,11 +258,6 @@ impl<T> Backlog<T> {
         reclaimed
     }
 
-    #[cfg(test)]
-    pub fn buffer_capacity(&self) -> usize {
-        self.buffer.capacity()
-    }
-
     /// Doctors the sequencer so a test can reach the overflow guard in `publish`.
     #[cfg(test)]
     pub fn set_tail(&mut self, tail: u64) {
@@ -274,9 +269,73 @@ impl<T> Backlog<T> {
     /// Asserts the cursor accounting invariants: every cursor is counted exactly once, either in
     /// one slot's `cursors` or in `at_tail`, and `buffer` covers exactly `[head, tail)`.
     #[cfg(test)]
-    pub fn assert_cursor_accounting(&self) {
+    fn assert_cursor_accounting(&self) {
         let in_slots: usize = self.buffer.iter().map(|slot| slot.cursors).sum();
         assert_eq!(in_slots + self.at_tail, self.receivers.len());
         assert_eq!(self.tail - self.head, self.buffer.len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn publish(log: &mut Backlog<u64>, value: u64) -> Option<u64> {
+        let mut payload = Some(value);
+        log.publish(&mut payload, Arc::new);
+        payload
+    }
+
+    #[test]
+    fn cursor_accounting_holds_across_subscribe_receive_and_drop() {
+        let mut log = Backlog::<u64>::new(16);
+
+        let a = log.subscribe();
+        let b = log.subscribe();
+        log.assert_cursor_accounting();
+
+        // The first publication picks up the caught-up cursors; a subscription registered
+        // mid-backlog starts at the tail and counts against the next publication.
+        assert!(publish(&mut log, 1).is_none());
+        let c = log.subscribe();
+        assert!(publish(&mut log, 2).is_none());
+        assert!(publish(&mut log, 3).is_none());
+        log.assert_cursor_accounting();
+
+        assert_eq!(*log.receive(a).unwrap().msg, 1);
+        log.assert_cursor_accounting();
+
+        // Dropping a subscription parked mid-backlog only decrements that slot and reclaims
+        // nothing.
+        assert!(log.remove_receiver(c).is_empty());
+        log.assert_cursor_accounting();
+
+        // `a` drains to the tail, leaving zero-count slots behind the lagging `b`.
+        assert_eq!(*log.receive(a).unwrap().msg, 2);
+        assert_eq!(*log.receive(a).unwrap().msg, 3);
+        log.assert_cursor_accounting();
+        assert!(log.receive(a).is_none());
+
+        // Dropping a caught-up subscription reclaims nothing either.
+        let d = log.subscribe();
+        assert!(log.remove_receiver(d).is_empty());
+        log.assert_cursor_accounting();
+
+        // Dropping the lagging subscription releases the whole prefix it held back in one step.
+        assert_eq!(log.remove_receiver(b).len(), 3);
+        log.assert_cursor_accounting();
+
+        // A call to `receive` that catches up to the tail releases the head slot and moves the
+        // cursor back to `at_tail`.
+        assert!(publish(&mut log, 4).is_none());
+        let received = log.receive(a).unwrap();
+        assert_eq!(*received.msg, 4);
+        assert!(received.reclaimed);
+        log.assert_cursor_accounting();
+
+        // With no subscription left, a publication is discarded and nothing is counted.
+        assert!(log.remove_receiver(a).is_empty());
+        assert_eq!(publish(&mut log, 5), Some(5));
+        log.assert_cursor_accounting();
     }
 }

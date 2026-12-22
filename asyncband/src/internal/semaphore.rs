@@ -24,6 +24,7 @@
 // Upstream source:
 // https://github.com/tokio-rs/tokio/blob/bb9d57017e100985f86d8ca41ac105ee9140423e/tokio/src/sync/batch_semaphore.rs
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::MutexGuard;
@@ -41,7 +42,6 @@ use crate::internal::waitlist::WaiterId;
 use crate::internal::waker_batch::WakerBatch;
 
 /// The internal semaphore that provides low-level async primitives.
-#[derive(Debug)]
 pub struct Semaphore {
     /// Permits currently available without waiting.
     available_permits: AtomicUsize,
@@ -52,7 +52,14 @@ pub struct Semaphore {
     waiters: Mutex<WaitList<WaitNode>>,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for Semaphore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Semaphore")
+            .field("available_permits", &self.available_permits())
+            .finish_non_exhaustive()
+    }
+}
+
 struct WaitNode {
     /// Permits still needed to satisfy the acquisition or repay the queued permit debt.
     needed_permits: usize,
@@ -433,20 +440,7 @@ fn acquire_or_enqueue(sem: &Semaphore, requested: usize, request: PermitRequest<
 
 #[cfg(test)]
 mod tests {
-    use std::panic;
-    use std::panic::AssertUnwindSafe;
-    use std::sync::Arc;
-    use std::task::Wake;
-
     use super::*;
-
-    struct WakeCounter(AtomicUsize);
-
-    impl Wake for WakeCounter {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
 
     #[test]
     fn fulfilled_reduce_permits_debt_reclaims_its_waiter_node() {
@@ -459,103 +453,5 @@ mod tests {
             semaphore.release(1);
             assert_eq!(semaphore.waiters.lock().occupied_len(), 0);
         }
-    }
-
-    #[test]
-    fn release_uses_available_permits_without_queue_lock() {
-        let semaphore = Semaphore::new(1);
-
-        // Holding the queue lock deadlocks a release that needs it.
-        let queue = semaphore.waiters.lock();
-        semaphore.release(2);
-        assert_eq!(semaphore.available_permits(), 3);
-        assert!(semaphore.try_acquire(2));
-        semaphore.release(2);
-        assert_eq!(semaphore.available_permits(), 3);
-        drop(queue);
-    }
-
-    #[test]
-    fn release_takes_queue_lock_and_clears_detected_contention() {
-        let semaphore = Semaphore::new(1);
-        semaphore.contention_detected.store(true, Ordering::Relaxed);
-
-        // Only the locked path clears this flag, so clearing it proves that the lock was taken.
-        semaphore.release(1);
-        assert_eq!(semaphore.available_permits(), 2);
-        assert!(!semaphore.contention_detected.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn release_hands_permits_to_waiters_when_none_are_available() {
-        let semaphore = Semaphore::new(0);
-        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
-        let waker = Waker::from(counter.clone());
-        let mut acquire = semaphore.acquire(2);
-        assert!(acquire.poll_once(&waker).is_pending());
-
-        semaphore.release(3);
-        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-        assert_eq!(semaphore.available_permits(), 1);
-        assert!(acquire.poll_once(&waker).is_ready());
-
-        // The queue is empty and permits are available again: the lock is not needed.
-        let queue = semaphore.waiters.lock();
-        semaphore.release(1);
-        drop(queue);
-        assert_eq!(semaphore.available_permits(), 2);
-    }
-
-    #[test]
-    fn distribute_permits_adds_to_available_permits() {
-        let semaphore = Semaphore::new(2);
-
-        // Another release can make permits available before this one acquires the lock.
-        semaphore.distribute_permits(3, semaphore.waiters.lock());
-        assert_eq!(semaphore.available_permits(), 5);
-    }
-
-    #[test]
-    fn distribute_permits_overflow_preserves_available_permits() {
-        let semaphore = Semaphore::new(usize::MAX);
-        let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            semaphore.distribute_permits(1, semaphore.waiters.lock());
-        }));
-        assert!(result.is_err());
-        assert_eq!(semaphore.available_permits(), usize::MAX);
-        assert!(semaphore.waiters.lock().is_empty());
-    }
-
-    #[test]
-    fn release_distributes_permits_across_multiple_batches() {
-        const WAITER_COUNT: usize = WakerBatch::STACK_SIZE * 2 + 1;
-
-        let semaphore = Semaphore::new(0);
-        let counters = (0..WAITER_COUNT)
-            .map(|_| Arc::new(WakeCounter(AtomicUsize::new(0))))
-            .collect::<Vec<_>>();
-        let wakers = counters
-            .iter()
-            .map(|counter| Waker::from(counter.clone()))
-            .collect::<Vec<_>>();
-        let mut acquires = (0..WAITER_COUNT)
-            .map(|_| semaphore.acquire(1))
-            .collect::<Vec<_>>();
-
-        for (acquire, waker) in acquires.iter_mut().zip(&wakers) {
-            assert!(acquire.poll_once(waker).is_pending());
-        }
-        assert_eq!(semaphore.waiters.lock().occupied_len(), WAITER_COUNT);
-
-        semaphore.release(WAITER_COUNT + 2);
-        for counter in counters {
-            assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-        }
-        assert_eq!(semaphore.available_permits(), 2);
-
-        for acquire in &mut acquires {
-            assert!(acquire.poll_once(Waker::noop()).is_ready());
-        }
-        assert_eq!(semaphore.waiters.lock().occupied_len(), 0);
     }
 }

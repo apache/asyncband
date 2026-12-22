@@ -24,7 +24,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
 use std::task::Wake;
 use std::task::Waker;
 use std::thread;
@@ -34,6 +33,7 @@ use asyncband::event::ManualResetEvent;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
 use tests_integration::poll_once;
+use tests_integration::poll_with;
 use tests_integration::waker_on_clone;
 use tests_integration::waker_on_drop;
 use tests_integration::waker_on_wake;
@@ -71,25 +71,15 @@ fn an_unpolled_wait_is_not_a_waiter_of_a_preceding_set() {
 #[test]
 fn polling_with_a_new_waker_replaces_the_registration() {
     let event = ManualResetEvent::new();
-    let first = Arc::new(WakeCounter::default());
-    let second = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first.clone());
-    let second_waker = Waker::from(second.clone());
+    let (first_waker, first) = WakeCounter::new();
+    let (second_waker, second) = WakeCounter::new();
     let baseline = Arc::strong_count(&first);
     let mut wait = pin!(event.wait());
 
-    assert!(
-        wait.as_mut()
-            .poll(&mut Context::from_waker(&first_waker))
-            .is_pending()
-    );
+    assert!(poll_with(wait.as_mut(), &first_waker).is_pending());
     assert_eq!(Arc::strong_count(&first), baseline + 1);
 
-    assert!(
-        wait.as_mut()
-            .poll(&mut Context::from_waker(&second_waker))
-            .is_pending()
-    );
+    assert!(poll_with(wait.as_mut(), &second_waker).is_pending());
     assert_eq!(Arc::strong_count(&first), baseline);
 
     event.set();
@@ -100,14 +90,12 @@ fn polling_with_a_new_waker_replaces_the_registration() {
 #[test]
 fn cancelling_a_committed_waiter_leaves_the_others_committed() {
     let event = ManualResetEvent::new();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, tracker) = WakeCounter::new();
     let mut cancelled = Box::pin(event.wait());
     let mut survivor = pin!(event.wait());
 
-    assert!(cancelled.as_mut().poll(&mut context).is_pending());
-    assert!(survivor.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(cancelled.as_mut(), &waker).is_pending());
+    assert!(poll_with(survivor.as_mut(), &waker).is_pending());
 
     event.set();
     event.reset();
@@ -115,7 +103,7 @@ fn cancelling_a_committed_waiter_leaves_the_others_committed() {
 
     // A committed waiter holds no consumable permit, so dropping it hands nothing on.
     drop(cancelled);
-    assert!(survivor.as_mut().poll(&mut context).is_ready());
+    assert!(poll_with(survivor.as_mut(), &waker).is_ready());
     assert!(!event.is_set());
 }
 
@@ -130,21 +118,11 @@ fn wakers_are_woken_and_dropped_outside_the_internal_lock() {
         {
             let wake_event = event.clone();
             let waker = waker_on_wake(move || wake_event.reset());
-            assert!(
-                woken
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
+            assert!(poll_with(woken.as_mut(), &waker).is_pending());
         }
         event.set();
         assert!(!event.is_set(), "the waker's reset did not land");
-        assert!(
-            woken
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_ready()
-        );
+        assert!(poll_once(woken.as_mut()).is_ready());
 
         // Polling again with a different waker drops the one it replaces, and cancelling drops the
         // remaining registration; both drops re-enter `reset` outside the lock.
@@ -157,12 +135,7 @@ fn wakers_are_woken_and_dropped_outside_the_internal_lock() {
                 drop_event.reset();
                 drops.fetch_add(1, Ordering::Relaxed);
             });
-            assert!(
-                replaced
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&first))
-                    .is_pending()
-            );
+            assert!(poll_with(replaced.as_mut(), &first).is_pending());
         }
         {
             let drop_event = event.clone();
@@ -171,12 +144,7 @@ fn wakers_are_woken_and_dropped_outside_the_internal_lock() {
                 drop_event.reset();
                 drops.fetch_add(1, Ordering::Relaxed);
             });
-            assert!(
-                replaced
-                    .as_mut()
-                    .poll(&mut Context::from_waker(&second))
-                    .is_pending()
-            );
+            assert!(poll_with(replaced.as_mut(), &second).is_pending());
         }
         assert_eq!(drops.load(Ordering::Relaxed), 1);
 
@@ -196,10 +164,7 @@ impl Wake for ResetAndRegister {
     fn wake(self: Arc<Self>) {
         self.event.reset();
         let mut wait = Box::pin(self.event.clone().wait_owned());
-        let pending = wait
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending();
+        let pending = poll_once(wait.as_mut()).is_pending();
         self.fresh_was_pending.store(pending, Ordering::Relaxed);
         *self.fresh.lock().unwrap() = Some(wait);
     }
@@ -220,12 +185,7 @@ fn a_wait_registered_from_a_wake_callback_belongs_to_the_next_period() {
     let waker = Waker::from(hook.clone());
     let mut released = pin!(event.clone().wait_owned());
 
-    assert!(
-        released
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    assert!(poll_with(released.as_mut(), &waker).is_pending());
 
     event.set();
 
@@ -235,10 +195,7 @@ fn a_wait_registered_from_a_wake_callback_belongs_to_the_next_period() {
         "a wait registered after the callback's reset was committed by the outer set"
     );
     assert!(
-        released
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_ready(),
+        poll_once(released.as_mut()).is_ready(),
         "the cohort registered before the set stays committed"
     );
 
@@ -248,69 +205,53 @@ fn a_wait_registered_from_a_wake_callback_belongs_to_the_next_period() {
         .unwrap()
         .take()
         .expect("the callback registered a waiter");
-    assert!(
-        fresh
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
+    assert!(poll_once(fresh.as_mut()).is_pending());
 
     event.set();
-    assert!(
-        fresh
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_ready()
-    );
+    assert!(poll_once(fresh.as_mut()).is_ready());
 }
 
 #[test]
 fn set_then_reset_commits_registered_waiters() {
     let event = ManualResetEvent::new();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, tracker) = WakeCounter::new();
     let mut wait = pin!(event.wait());
 
-    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
     event.set();
     event.reset();
 
     assert!(!event.is_set());
     assert!(!event.try_wait());
     assert_eq!(tracker.count(), 1);
-    assert!(wait.as_mut().poll(&mut context).is_ready());
+    assert!(poll_with(wait.as_mut(), &waker).is_ready());
 
     let mut next_generation = pin!(event.wait());
-    assert!(next_generation.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(next_generation.as_mut(), &waker).is_pending());
 }
 
 #[test]
 fn repeated_set_is_coalesced() {
     let event = ManualResetEvent::new();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, tracker) = WakeCounter::new();
     let mut wait = pin!(event.wait());
 
-    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
     event.set();
     event.set();
 
     assert_eq!(tracker.count(), 1);
-    assert!(wait.as_mut().poll(&mut context).is_ready());
+    assert!(poll_with(wait.as_mut(), &waker).is_ready());
 }
 
 #[test]
 fn cancelling_a_waiter_releases_its_waker() {
     let event = ManualResetEvent::new();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&tracker);
-    let mut context = Context::from_waker(&waker);
     let mut wait = Box::pin(event.wait());
 
-    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
     assert_eq!(Arc::strong_count(&tracker), baseline + 1);
 
     drop(wait);
@@ -322,13 +263,11 @@ fn cancelling_a_waiter_releases_its_waker() {
 #[test]
 fn cancelling_an_owned_waiter_releases_its_waker_and_event_handle() {
     let event = Arc::new(ManualResetEvent::new());
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&tracker);
-    let mut context = Context::from_waker(&waker);
     let mut wait = Box::pin(event.clone().wait_owned());
 
-    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
     assert_eq!(Arc::strong_count(&tracker), baseline + 1);
 
     drop(wait);
@@ -346,31 +285,29 @@ fn waits_clone_wakers_only_for_new_or_changed_registrations() {
     let waker = waker_on_clone(move || {
         on_clone.fetch_add(1, Ordering::Relaxed);
     });
-    let mut context = Context::from_waker(&waker);
     let event = ManualResetEvent::with_state(true);
-    assert!(pin!(event.wait()).as_mut().poll(&mut context).is_ready());
+    assert!(poll_with(pin!(event.wait()).as_mut(), &waker).is_ready());
     assert_eq!(clones.load(Ordering::Relaxed), 0);
 
     event.reset();
     let mut wait = pin!(event.wait());
-    assert!(wait.as_mut().poll(&mut context).is_pending());
-    assert!(wait.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
     assert_eq!(clones.load(Ordering::Relaxed), 1);
 
     let on_clone = clones.clone();
     let replacement = waker_on_clone(move || {
         on_clone.fetch_add(1, Ordering::Relaxed);
     });
-    let mut replacement_context = Context::from_waker(&replacement);
-    assert!(wait.as_mut().poll(&mut replacement_context).is_pending());
+    assert!(poll_with(wait.as_mut(), &replacement).is_pending());
     assert_eq!(clones.load(Ordering::Relaxed), 2);
-    assert!(wait.as_mut().poll(&mut replacement_context).is_pending());
+    assert!(poll_with(wait.as_mut(), &replacement).is_pending());
     assert_eq!(clones.load(Ordering::Relaxed), 2);
 
     event.set();
     event.reset();
     // A released waiter remains ready with a different waker, without cloning it.
-    assert!(wait.as_mut().poll(&mut context).is_ready());
+    assert!(poll_with(wait.as_mut(), &waker).is_ready());
     assert_eq!(clones.load(Ordering::Relaxed), 2);
 }
 

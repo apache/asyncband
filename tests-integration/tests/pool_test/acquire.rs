@@ -18,35 +18,34 @@
 use std::future::Future;
 use std::mem;
 use std::pin::pin;
-use std::sync::Arc;
-use std::task::Context;
 use std::task::Poll;
-use std::task::Wake;
 use std::task::Waker;
 
 use asyncband::pool::bounded::Pool;
 use asyncband::pool::bounded::PoolConfig;
 use tests_integration::WakeCounter;
+use tests_integration::poll_once;
+use tests_integration::poll_with;
 
 use crate::support::Manager;
 use crate::support::ManagerError;
 
 fn ready<T>(future: impl Future<Output = Result<T, ManagerError>>) -> T {
-    let wakes = Arc::new(WakeCounter::default());
-    wakes.wake_by_ref();
-    ready_after_wake(future, &wakes)
+    let (waker, wakes) = WakeCounter::new();
+    waker.wake_by_ref();
+    ready_after_wake(future, &waker, &wakes)
 }
 
 fn ready_after_wake<T>(
     future: impl Future<Output = Result<T, ManagerError>>,
-    wakes: &Arc<WakeCounter>,
+    waker: &Waker,
+    wakes: &WakeCounter,
 ) -> T {
     let mut future = pin!(future);
-    let waker = Waker::from(wakes.clone());
     // Allow cooperative yields, but never poll away a missing notification or spin forever.
     for _ in 0..32 {
         assert!(wakes.take() > 0, "missing wake");
-        match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+        match poll_with(future.as_mut(), waker) {
             Poll::Ready(Ok(value)) => return value,
             Poll::Ready(Err(ManagerError)) => panic!("operation should succeed"),
             Poll::Pending => {}
@@ -59,23 +58,12 @@ fn cancel_waiter(return_before_cancel: bool) {
     let manager = Manager::default();
     let pool = Pool::new(PoolConfig::new(1), manager.clone());
     let held = ready(pool.get());
-    let mut first_wakes = Arc::new(WakeCounter::default());
-    let mut next_wakes = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_wakes.clone());
-    let next_waker = Waker::from(next_wakes.clone());
+    let (mut first_waker, mut first_wakes) = WakeCounter::new();
+    let (mut next_waker, mut next_wakes) = WakeCounter::new();
     let mut first = Box::pin(pool.get());
     let mut next = Box::pin(pool.get());
-    assert!(
-        first
-            .as_mut()
-            .poll(&mut Context::from_waker(&first_waker))
-            .is_pending()
-    );
-    assert!(
-        next.as_mut()
-            .poll(&mut Context::from_waker(&next_waker))
-            .is_pending()
-    );
+    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+    assert!(poll_with(next.as_mut(), &next_waker).is_pending());
     assert_eq!(manager.created(), 1);
 
     if return_before_cancel {
@@ -83,6 +71,7 @@ fn cancel_waiter(return_before_cancel: bool) {
         // Cancel a notified waiter without requiring FIFO notification order.
         if first_wakes.count() == 0 {
             mem::swap(&mut first, &mut next);
+            mem::swap(&mut first_waker, &mut next_waker);
             mem::swap(&mut first_wakes, &mut next_wakes);
         }
         assert!(first_wakes.count() > 0);
@@ -94,14 +83,14 @@ fn cancel_waiter(return_before_cancel: bool) {
     }
 
     // A notification from returning the object is just as valid as one from cancellation.
-    let object = ready_after_wake(next.as_mut(), &next_wakes);
+    let object = ready_after_wake(next.as_mut(), &next_waker, &next_wakes);
     assert_eq!(*object, 0);
     assert_eq!(manager.created(), 1);
     assert_eq!(pool.status().current_size, 1);
     assert_eq!(pool.status().idle_count, 0);
 
     let mut extra = Box::pin(pool.get());
-    assert!(tests_integration::poll_once(extra.as_mut()).is_pending());
+    assert!(poll_once(extra.as_mut()).is_pending());
     assert_eq!(manager.created(), 1);
     drop(extra);
     drop(object);
@@ -125,18 +114,13 @@ fn cancelling_create_restores_capacity_for_waiting_get() {
     let creation = manager.pause_create();
     let pool = Pool::new(PoolConfig::new(1), manager.clone());
     let mut creating = Box::pin(pool.get());
-    assert!(tests_integration::poll_once(creating.as_mut()).is_pending());
+    assert!(poll_once(creating.as_mut()).is_pending());
     assert_eq!(manager.created(), 1);
     assert_eq!(pool.status().current_size, 0);
 
-    let wakes = Arc::new(WakeCounter::default());
-    let waker = Waker::from(wakes.clone());
+    let (waker, wakes) = WakeCounter::new();
     let mut next = pin!(pool.get());
-    assert!(
-        next.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    assert!(poll_with(next.as_mut(), &waker).is_pending());
     assert_eq!(manager.created(), 1);
     drop(creating);
     assert!(wakes.count() > 0);
@@ -144,13 +128,13 @@ fn cancelling_create_restores_capacity_for_waiting_get() {
     assert_eq!(pool.status().idle_count, 0);
 
     assert!(creation.is_closed());
-    let object = ready_after_wake(next.as_mut(), &wakes);
+    let object = ready_after_wake(next.as_mut(), &waker, &wakes);
     assert_eq!(*object, 1);
     assert_eq!(manager.created(), 2);
     assert_eq!(pool.status().current_size, 1);
     assert_eq!(pool.status().idle_count, 0);
     let mut extra = Box::pin(pool.get());
-    assert!(tests_integration::poll_once(extra.as_mut()).is_pending());
+    assert!(poll_once(extra.as_mut()).is_pending());
     assert_eq!(manager.created(), 2);
     drop(extra);
     drop(object);

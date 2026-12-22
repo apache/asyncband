@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cell::UnsafeCell;
 use std::hint;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -66,6 +67,28 @@ fn released_permit_wakes_a_pending_acquire() {
     assert_eq!(sem.available_permits(), 0);
     drop(permit);
     assert_eq!(sem.available_permits(), 1);
+}
+
+#[test]
+fn release_distributes_permits_across_multiple_batches() {
+    const WAITER_COUNT: usize = 65;
+
+    let semaphore = Semaphore::new(0);
+    let mut waiters = Vec::new();
+    for _ in 0..WAITER_COUNT {
+        let (waker, wakes) = WakeCounter::new();
+        let mut acquire = Box::pin(semaphore.acquire(1));
+        assert!(poll_with(acquire.as_mut(), &waker).is_pending());
+        waiters.push((acquire, wakes));
+    }
+
+    semaphore.release(WAITER_COUNT + 2);
+    assert_eq!(semaphore.available_permits(), 2);
+    for (mut acquire, wakes) in waiters {
+        assert_eq!(wakes.count(), 1);
+        expect_ready(poll_with(acquire.as_mut(), Waker::noop())).forget();
+    }
+    assert_eq!(semaphore.available_permits(), 2);
 }
 
 #[test]
@@ -337,4 +360,91 @@ fn concurrent_releases_at_the_limit_panic_exactly_once() {
         .count();
     assert_eq!(succeeded, 1);
     assert_eq!(semaphore.available_permits(), usize::MAX);
+}
+
+#[test]
+fn acquire_synchronizes_with_every_earlier_release() {
+    struct Data(UnsafeCell<u64>);
+
+    // SAFETY: accesses are ordered only through the semaphore, which is the property under test.
+    unsafe impl Sync for Data {}
+
+    /// Sequences the steps in time without adding a happens-before edge.
+    fn wait_for(step: &AtomicUsize, value: usize) {
+        while step.load(Ordering::Relaxed) < value {
+            thread::yield_now();
+        }
+    }
+
+    fn run_once() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let data = Arc::new(Data(UnsafeCell::new(0)));
+        let step = Arc::new(AtomicUsize::new(0));
+
+        // Writes, then releases while a permit is still available.
+        let writer = {
+            let (semaphore, data, step) = (semaphore.clone(), data.clone(), step.clone());
+            thread::spawn(move || {
+                // SAFETY: the reader is ordered after this write by the semaphore.
+                unsafe { *data.0.get() = 42 };
+                semaphore.release(1);
+                step.store(1, Ordering::Relaxed);
+            })
+        };
+
+        // Takes every available permit.
+        let drainer = {
+            let (semaphore, step) = (semaphore.clone(), step.clone());
+            thread::spawn(move || {
+                wait_for(&step, 1);
+                loop {
+                    if let Some(permit) = semaphore.try_acquire(2) {
+                        permit.forget();
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                step.store(2, Ordering::Relaxed);
+            })
+        };
+
+        // Releases when no permits are available, without any synchronization with the writer.
+        let releaser = {
+            let (semaphore, step) = (semaphore.clone(), step.clone());
+            thread::spawn(move || {
+                wait_for(&step, 2);
+                semaphore.release(1);
+                step.store(3, Ordering::Relaxed);
+            })
+        };
+
+        // Acquires the releaser's permit and reads the data.
+        let reader = {
+            let (semaphore, data, step) = (semaphore.clone(), data.clone(), step.clone());
+            thread::spawn(move || {
+                wait_for(&step, 3);
+                let permit = loop {
+                    if let Some(permit) = semaphore.try_acquire(1) {
+                        break permit;
+                    }
+                    thread::yield_now();
+                };
+                // SAFETY: every release before this acquire happens-before it.
+                let value = unsafe { *data.0.get() };
+                drop(permit);
+                value
+            })
+        };
+
+        writer.join().unwrap();
+        drainer.join().unwrap();
+        releaser.join().unwrap();
+        assert_eq!(reader.join().unwrap(), 42);
+    }
+
+    // A plain store would break the release sequence. Repeat so Miri can explore schedules
+    // where the final acquire observes the latest permit count and exposes the race.
+    for _ in 0..16 {
+        run_once();
+    }
 }

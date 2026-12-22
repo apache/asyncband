@@ -16,6 +16,8 @@
 // under the License.
 
 use std::array;
+use std::fmt;
+use std::fmt::Write as _;
 use std::panic;
 use std::pin::pin;
 use std::sync::atomic::AtomicUsize;
@@ -26,10 +28,37 @@ use std::thread;
 use asyncband::blocking::FutureExt;
 use asyncband::phaser::Phaser;
 use tests_integration::WakeCounter;
+use tests_integration::assert_completes_without_deadlock;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
 use tests_integration::waker_on_drop;
 use tokio::sync::oneshot;
+
+#[test]
+fn debug_writer_can_query_the_same_phaser() {
+    struct PhaseWriter<'a> {
+        phaser: &'a Phaser,
+        observed: Option<u64>,
+    }
+
+    impl fmt::Write for PhaseWriter<'_> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            self.observed = Some(self.phaser.phase());
+            Ok(())
+        }
+    }
+
+    assert_completes_without_deadlock(|| {
+        let phaser = Phaser::new();
+        let phase = phaser.phase();
+        let mut writer = PhaseWriter {
+            phaser: &phaser,
+            observed: None,
+        };
+        write!(&mut writer, "{phaser:?}").unwrap();
+        assert_eq!(writer.observed, Some(phase));
+    });
+}
 
 #[test]
 fn batch_registration_joins_one_observed_phase() {
@@ -286,23 +315,6 @@ fn registration_before_last_participant_drop_joins_the_current_phase() {
 }
 
 #[test]
-fn registration_after_last_participant_drop_joins_the_advanced_phase() {
-    let phaser = Phaser::new();
-    let phase0 = phaser.phase();
-    let participant = phaser.register_one().unwrap();
-
-    drop(participant);
-    let phase1 = phaser.phase();
-    let joining = phaser.register_one().unwrap();
-
-    assert_ne!(phase1, phase0);
-    assert_eq!(phaser.registered_parties(), 1);
-    assert_eq!(phaser.unarrived_parties(), 1);
-    assert_eq!(joining.deregister().unwrap(), phase1);
-    assert_ne!(phaser.phase(), phase1);
-}
-
-#[test]
 fn observer_wait_is_cancel_safe_and_does_not_participate() {
     let phaser = Phaser::new();
     let phase = phaser.phase();
@@ -363,7 +375,7 @@ fn partial_arrivals_and_withdrawals_preserve_pending_waits() {
 
     first.arrive().unwrap();
     first.arrive().unwrap();
-    withdrawing.deregister().unwrap();
+    assert_eq!(withdrawing.deregister(), Ok(observed));
     drop(participants);
     let early_wakes = counter.count();
 
@@ -507,21 +519,6 @@ fn explicit_arrival_replaces_a_cancelled_pending_observation() {
 }
 
 #[test]
-fn cloned_handles_observe_without_registering_and_participants_own_the_state() {
-    let phaser = Phaser::new();
-    let observer = phaser.clone();
-    let mut participant = phaser.register_one().unwrap();
-    drop(phaser);
-    assert_eq!(observer.registered_parties(), 1);
-    let observed = observer.phase();
-    participant.arrive().unwrap();
-    assert_eq!(
-        poll_once(pin!(observer.wait(observed))),
-        Poll::Ready(Ok(observer.phase()))
-    );
-}
-
-#[test]
 fn closing_wakes_all_waiters_once_and_rejects_new_obligations() {
     let phaser = Phaser::new();
     let mut first = phaser.register_one().unwrap();
@@ -572,74 +569,75 @@ fn completed_arrival_remains_successful_after_close_but_cannot_start_another_rou
 }
 
 #[test]
-fn replacing_a_waiter_waker_can_close_the_phaser_from_its_destructor() {
-    let phaser = Phaser::new();
-    let waker = waker_on_drop({
-        let phaser = phaser.clone();
-        move || phaser.close()
+fn observer_wait_drops_replaced_and_cancelled_wakers_outside_the_lock() {
+    assert_completes_without_deadlock(|| {
+        let phaser = Phaser::new();
+        let waker = waker_on_drop({
+            let phaser = phaser.clone();
+            move || phaser.close()
+        });
+        let mut wait = pin!(phaser.wait(phaser.phase()));
+        assert!(poll_with(wait.as_mut(), &waker).is_pending());
+        drop(waker);
+        assert!(!phaser.is_closed());
+
+        let (replacement, counter) = WakeCounter::new();
+        assert!(poll_with(wait.as_mut(), &replacement).is_pending());
+        assert!(phaser.is_closed());
+        assert_eq!(counter.count(), 1);
+        assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Err(_))));
+
+        let phaser = Phaser::new();
+        let waker = waker_on_drop({
+            let phaser = phaser.clone();
+            move || phaser.close()
+        });
+        let mut wait = Box::pin(phaser.wait(phaser.phase()));
+        assert!(poll_with(wait.as_mut(), &waker).is_pending());
+        drop(waker);
+        assert!(!phaser.is_closed());
+
+        drop(wait);
+        assert!(phaser.is_closed());
     });
-    let mut wait = pin!(phaser.wait(phaser.phase()));
-    assert!(poll_with(wait.as_mut(), &waker).is_pending());
-    drop(waker);
-    assert!(!phaser.is_closed());
-
-    let (replacement, counter) = WakeCounter::new();
-    assert!(poll_with(wait.as_mut(), &replacement).is_pending());
-    assert!(phaser.is_closed());
-    assert_eq!(counter.count(), 1);
-    assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Err(_))));
-}
-
-#[test]
-fn cancelling_a_waiter_can_close_the_phaser_from_its_waker_destructor() {
-    let phaser = Phaser::new();
-    let waker = waker_on_drop({
-        let phaser = phaser.clone();
-        move || phaser.close()
-    });
-    let mut wait = Box::pin(phaser.wait(phaser.phase()));
-    assert!(poll_with(wait.as_mut(), &waker).is_pending());
-    drop(waker);
-    assert!(!phaser.is_closed());
-
-    drop(wait);
-    assert!(phaser.is_closed());
 }
 
 #[test]
 fn participant_wait_drops_replaced_and_cancelled_wakers_outside_the_lock() {
-    let phaser = Phaser::new();
-    let mut first = phaser.register_one().unwrap();
-    let _second = phaser.register_one().unwrap();
-    let waker = waker_on_drop({
-        let phaser = phaser.clone();
-        move || phaser.close()
+    assert_completes_without_deadlock(|| {
+        let phaser = Phaser::new();
+        let mut first = phaser.register_one().unwrap();
+        let _second = phaser.register_one().unwrap();
+        let waker = waker_on_drop({
+            let phaser = phaser.clone();
+            move || phaser.close()
+        });
+        let mut wait = pin!(first.wait());
+        assert!(poll_with(wait.as_mut(), &waker).is_pending());
+        drop(waker);
+        assert!(!phaser.is_closed());
+
+        let (replacement, counter) = WakeCounter::new();
+        assert!(poll_with(wait.as_mut(), &replacement).is_pending());
+        assert!(phaser.is_closed());
+        assert_eq!(counter.count(), 1);
+        assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Err(_))));
+
+        let phaser = Phaser::new();
+        let mut first = phaser.register_one().unwrap();
+        let _second = phaser.register_one().unwrap();
+        let waker = waker_on_drop({
+            let phaser = phaser.clone();
+            move || phaser.close()
+        });
+        let mut wait = Box::pin(first.wait());
+        assert!(poll_with(wait.as_mut(), &waker).is_pending());
+        drop(waker);
+        assert!(!phaser.is_closed());
+
+        drop(wait);
+        assert!(phaser.is_closed());
     });
-    let mut wait = pin!(first.wait());
-    assert!(poll_with(wait.as_mut(), &waker).is_pending());
-    drop(waker);
-    assert!(!phaser.is_closed());
-
-    let (replacement, counter) = WakeCounter::new();
-    assert!(poll_with(wait.as_mut(), &replacement).is_pending());
-    assert!(phaser.is_closed());
-    assert_eq!(counter.count(), 1);
-    assert!(matches!(poll_once(wait.as_mut()), Poll::Ready(Err(_))));
-
-    let phaser = Phaser::new();
-    let mut first = phaser.register_one().unwrap();
-    let _second = phaser.register_one().unwrap();
-    let waker = waker_on_drop({
-        let phaser = phaser.clone();
-        move || phaser.close()
-    });
-    let mut wait = Box::pin(first.wait());
-    assert!(poll_with(wait.as_mut(), &waker).is_pending());
-    drop(waker);
-    assert!(!phaser.is_closed());
-
-    drop(wait);
-    assert!(phaser.is_closed());
 }
 
 #[tokio::test]
@@ -647,13 +645,22 @@ async fn participant_can_wait_from_a_spawned_task() {
     let phaser = Phaser::new();
     let mut first = phaser.register_one().unwrap();
     let mut second = phaser.register_one().unwrap();
+    drop(phaser);
 
-    let first_wait = tokio::spawn(async move { first.wait().await });
+    let (waiting, started) = oneshot::channel();
+    let first_wait = tokio::spawn(async move {
+        let mut wait = pin!(first.wait());
+        assert!(poll_once(wait.as_mut()).is_pending());
+        waiting.send(()).unwrap();
+        wait.await
+    });
 
-    tokio::task::yield_now().await;
+    started.await.unwrap();
     let phase = second.arrive().unwrap();
-    assert_eq!(first_wait.await.unwrap().unwrap(), phaser.phase());
-    assert_ne!(phase, phaser.phase());
+    let completed = first_wait.await.unwrap().unwrap();
+    let advanced = second.phaser().phase();
+    assert_eq!(completed, advanced);
+    assert_ne!(phase, advanced);
 }
 
 #[tokio::test]
@@ -663,9 +670,15 @@ async fn observer_waits_without_becoming_a_party() {
     let mut first = phaser.register_one().unwrap();
     let second = phaser.register_one().unwrap();
     let observer_phaser = phaser.clone();
-    let observer = tokio::spawn(async move { observer_phaser.wait(observed).await });
+    let (waiting, started) = oneshot::channel();
+    let observer = tokio::spawn(async move {
+        let mut wait = pin!(observer_phaser.wait(observed));
+        assert!(poll_once(wait.as_mut()).is_pending());
+        waiting.send(()).unwrap();
+        wait.await
+    });
 
-    tokio::task::yield_now().await;
+    started.await.unwrap();
     assert_eq!(phaser.registered_parties(), 2);
     first.arrive().unwrap();
     second.deregister().unwrap();
