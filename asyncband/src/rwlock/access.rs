@@ -197,8 +197,11 @@ impl<O: Owner> ReadAccess<O> {
     }
 
     #[inline]
-    pub fn try_acquire(owner: O) -> Option<Self> {
-        AccessRequest::try_acquire(owner)
+    pub fn try_acquire(owner: O) -> Option<Self>
+    where
+        O: Copy,
+    {
+        AccessRequest::try_acquire(&owner)
     }
 
     /// Returns the owner that the slot was acquired from.
@@ -228,9 +231,12 @@ impl<A: AccessToken> AccessRequest<A> {
     }
 
     #[inline]
-    fn try_acquire(owner: A::Owner) -> Option<A> {
-        if owner.semaphore().try_acquire(A::permits(&owner)) {
-            Some(A::from_acquired(owner))
+    fn try_acquire(owner: &A::Owner) -> Option<A>
+    where
+        A::Owner: Clone,
+    {
+        if owner.semaphore().try_acquire(A::permits(owner)) {
+            Some(A::from_acquired(owner.clone()))
         } else {
             None
         }
@@ -272,14 +278,12 @@ impl<'a, T: ?Sized> ReadAccess<&'a RwLock<T>> {
         mem::forget(self);
         ReadAccess { owner: &lock.state }
     }
+}
 
-    /// Transfers the acquired slot to an owned `Arc` without releasing it.
+impl<T: ?Sized> ReadAccess<Arc<RwLock<T>>> {
     #[inline]
-    pub fn into_owned(self, owner: Arc<RwLock<T>>) -> ReadAccess<Arc<RwLock<T>>> {
-        // The new token takes over releasing the slot; forgetting this one avoids releasing it
-        // during the transfer.
-        mem::forget(self);
-        ReadAccess { owner }
+    pub fn try_acquire_owned(owner: &Arc<RwLock<T>>) -> Option<Self> {
+        AccessRequest::try_acquire(owner)
     }
 }
 
@@ -304,8 +308,11 @@ impl<O: ExclusiveOwner> WriteAccess<O> {
 
     /// Attempts to acquire exclusive permits immediately from `owner`.
     #[inline]
-    pub fn try_acquire(owner: O) -> Option<Self> {
-        AccessRequest::try_acquire(owner)
+    pub fn try_acquire(owner: O) -> Option<Self>
+    where
+        O: Copy,
+    {
+        AccessRequest::try_acquire(&owner)
     }
 
     /// Takes over exclusive permits already acquired from `owner`.
@@ -345,12 +352,12 @@ impl<'a, T: ?Sized> WriteAccess<&'a RwLock<T>> {
             .expect("write access token must own a lock");
         WriteAccess::new(&lock.state)
     }
+}
 
-    /// Transfers the acquired permits to an owned `Arc` without releasing them.
+impl<T: ?Sized> WriteAccess<Arc<RwLock<T>>> {
     #[inline]
-    pub fn into_owned(mut self, owner: Arc<RwLock<T>>) -> WriteAccess<Arc<RwLock<T>>> {
-        self.owner.take();
-        WriteAccess::new(owner)
+    pub fn try_acquire_owned(owner: &Arc<RwLock<T>>) -> Option<Self> {
+        AccessRequest::try_acquire(owner)
     }
 }
 

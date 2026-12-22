@@ -188,8 +188,7 @@ impl<T: ?Sized> Mutex<T> {
     /// ```
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         if self.s.try_acquire(PERMITS_PER_LOCK) {
-            let guard = MutexGuard { lock: self };
-            Some(guard)
+            Some(MutexGuard { lock: self })
         } else {
             None
         }
@@ -254,10 +253,9 @@ impl<T: ?Sized> Mutex<T> {
     /// ```
     pub fn try_lock_owned(self: &Arc<Self>) -> Option<OwnedMutexGuard<T>> {
         if self.s.try_acquire(PERMITS_PER_LOCK) {
-            let guard = OwnedMutexGuard {
+            Some(OwnedMutexGuard {
                 lock: Arc::clone(self),
-            };
-            Some(guard)
+            })
         } else {
             None
         }

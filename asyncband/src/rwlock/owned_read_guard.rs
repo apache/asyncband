@@ -52,9 +52,8 @@ impl<T: ?Sized> RwLock<T> {
     /// Only a successful acquisition clones the `Arc`; a `None` result leaves its reference count
     /// unchanged.
     pub fn try_read_owned(self: &Arc<Self>) -> Option<OwnedRwLockReadGuard<T>> {
-        let access = ReadAccess::try_acquire(&**self)?;
         Some(OwnedRwLockReadGuard {
-            access: access.into_owned(Arc::clone(self)),
+            access: ReadAccess::try_acquire_owned(self)?,
         })
     }
 }

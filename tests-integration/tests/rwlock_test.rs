@@ -32,13 +32,14 @@ fn try_methods_respect_held_guards() {
     let rwlock = Arc::new(RwLock::new(42));
 
     let first_reader = rwlock.try_read().unwrap();
-    let second_reader = rwlock.try_read().unwrap();
+    let second_reader = rwlock.try_read_owned().unwrap();
     assert_eq!(*first_reader, 42);
     assert_eq!(*second_reader, 42);
 
     assert!(rwlock.try_write().is_none());
 
     drop(first_reader);
+    assert!(rwlock.try_write_owned().is_none());
     drop(second_reader);
 
     let writer = rwlock.try_write().unwrap();
