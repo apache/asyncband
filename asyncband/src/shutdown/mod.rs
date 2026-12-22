@@ -189,8 +189,8 @@ impl ShutdownGuard {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes only this wait. It does not request shutdown, clear an
-    /// existing request, or drop the handle borrowed by this call.
+    /// Dropping a pending future removes only this wait. It does not request shutdown or clear an
+    /// existing request.
     pub async fn shutdown_requested(&self) {
         self.watch.shutdown_requested().await;
     }
@@ -226,8 +226,8 @@ impl ShutdownWatch {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes only this wait. It does not request shutdown, clear an
-    /// existing request, or drop the handle borrowed by this call.
+    /// Dropping a pending future removes only this wait. It does not request shutdown or clear an
+    /// existing request.
     pub async fn shutdown_requested(&self) {
         self.latch.wait().await;
     }

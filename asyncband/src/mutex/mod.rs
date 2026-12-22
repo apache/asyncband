@@ -113,14 +113,6 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
 
 impl<T> Mutex<T> {
     /// Wraps `t` in an unlocked mutex.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::mutex::Mutex;
-    ///
-    /// let mutex = Mutex::new(5);
-    /// ```
     pub const fn new(t: T) -> Self {
         // One spare permit lets an uncontended release bypass the semaphore's wait queue
         // while leaving too few permits for another acquisition.
@@ -130,16 +122,6 @@ impl<T> Mutex<T> {
     }
 
     /// Unwraps the protected value.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::mutex::Mutex;
-    ///
-    /// let protected = Mutex::new(String::from("ready"));
-    /// let value = protected.into_inner();
-    /// assert_eq!(value, "ready");
-    /// ```
     pub fn into_inner(self) -> T {
         self.c.into_inner()
     }
@@ -150,8 +132,8 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes this request and releases any assigned permit. A later
-    /// attempt joins the back of the queue. No guard is returned on cancellation.
+    /// Dropping an unpolled future has no effect. Dropping a pending future removes this request
+    /// and releases any lock grant already assigned to it. Retrying joins the back of the queue.
     ///
     /// # Deadlocks
     ///
@@ -209,9 +191,9 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes this request and releases any assigned permit. A later
-    /// attempt joins the back of the queue. No guard is returned, and the future releases its owned
-    /// `Arc`.
+    /// Dropping an unpolled future leaves the mutex unchanged. Dropping a pending future removes
+    /// this request and releases any lock grant already assigned to it. In either case, the future
+    /// releases its owned [`Arc`]. Retrying joins the back of the queue.
     ///
     /// # Deadlocks
     ///
@@ -277,16 +259,6 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// The exclusive borrow of the mutex already prevents any guard from existing at the same
     /// time.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::mutex::Mutex;
-    ///
-    /// let mut protected = Mutex::new(String::from("draft"));
-    /// protected.get_mut().push_str("-final");
-    /// assert_eq!(protected.into_inner(), "draft-final");
-    /// ```
     pub fn get_mut(&mut self) -> &mut T {
         self.c.get_mut()
     }
@@ -421,6 +393,8 @@ impl<'a, T: ?Sized> MutexGuard<'a, T> {
     /// Call this as `MutexGuard::filter_map(...)` so a method with the same name on `T` remains
     /// accessible.
     ///
+    /// See [`MutexGuard::map`] for a projection example.
+    ///
     /// # Errors
     ///
     /// Returns `Err(orig)` if `f` returns `None`. The original guard still holds its lock access;
@@ -430,26 +404,6 @@ impl<'a, T: ?Sized> MutexGuard<'a, T> {
     ///
     /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
     /// already made through the guard are not rolled back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() {
-    /// use std::collections::BTreeMap;
-    ///
-    /// use asyncband::mutex::Mutex;
-    /// use asyncband::mutex::MutexGuard;
-    ///
-    /// let routes = Mutex::new(BTreeMap::from([("v1", 8080_u16)]));
-    /// let guard = routes.lock().await;
-    /// let mut port = MutexGuard::filter_map(guard, |map| map.get_mut("v1")).unwrap();
-    /// *port = 8443;
-    /// drop(port);
-    ///
-    /// assert_eq!(routes.lock().await.get("v1"), Some(&8443));
-    /// # }
-    /// ```
     pub fn filter_map<U, F>(mut orig: Self, f: F) -> Result<MappedMutexGuard<'a, U>, Self>
     where
         F: FnOnce(&mut T) -> Option<&mut U>,
@@ -472,9 +426,8 @@ impl<'a, T: ?Sized> MutexGuard<'a, T> {
 
 /// A proof of exclusive access that owns an [`Arc`] containing its [`Mutex`].
 ///
-/// [`Mutex::lock_owned`] and [`Mutex::try_lock_owned`] create this guard. Owning the `Arc` lets the
-/// guard outlive the reference used to acquire it; dropping the guard releases the lock and its
-/// share of the `Arc`.
+/// [`Mutex::lock_owned`] and [`Mutex::try_lock_owned`] create this guard. The guard keeps the mutex
+/// alive through its [`Arc`]. Dropping the guard releases the lock and its share of the [`Arc`].
 #[must_use = "dropping the guard releases the mutex immediately"]
 pub struct OwnedMutexGuard<T: ?Sized> {
     lock: Arc<Mutex<T>>,
@@ -516,7 +469,7 @@ impl<T: ?Sized> DerefMut for OwnedMutexGuard<T> {
 impl<T: ?Sized> OwnedMutexGuard<T> {
     /// Returns the [`Arc`] containing the [`Mutex`] that this guard locks.
     ///
-    /// Cloning the returned `Arc` before moving the guard into a cancellable operation lets the
+    /// Cloning the returned [`Arc`] before moving the guard into a cancellable operation lets the
     /// caller retain a handle to the mutex. Call this as `OwnedMutexGuard::mutex(&guard)` so a
     /// method named `mutex` on `T` remains accessible through deref.
     ///
@@ -545,43 +498,15 @@ impl<T: ?Sized> OwnedMutexGuard<T> {
 
     /// Projects this guard to a mutable component of the protected value.
     ///
-    /// The returned guard retains the same `Arc` and keeps the mutex locked. Call this as
+    /// The returned guard retains the same [`Arc`] and keeps the mutex locked. Call this as
     /// `OwnedMutexGuard::map(...)` so a method named `map` on `T` remains accessible through deref.
+    ///
+    /// See [`MutexGuard::map`] for a projection example.
     ///
     /// # Panics
     ///
     /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
     /// already made through the guard are not rolled back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() {
-    /// use std::sync::Arc;
-    ///
-    /// use asyncband::mutex::Mutex;
-    /// use asyncband::mutex::OwnedMutexGuard;
-    ///
-    /// struct Limits {
-    ///     label: &'static str,
-    ///     max_in_flight: usize,
-    /// }
-    ///
-    /// let limits = Arc::new(Mutex::new(Limits {
-    ///     label: "ingress",
-    ///     max_in_flight: 32,
-    /// }));
-    ///
-    /// {
-    ///     let guard = limits.clone().lock_owned().await;
-    ///     let mut max_in_flight = OwnedMutexGuard::map(guard, |cfg| &mut cfg.max_in_flight);
-    ///     *max_in_flight = 64;
-    /// }
-    ///
-    /// assert_eq!(limits.lock().await.max_in_flight, 64);
-    /// # }
-    /// ```
     pub fn map<U, F>(mut orig: Self, f: F) -> OwnedMappedMutexGuard<T, U>
     where
         F: FnOnce(&mut T) -> &mut U,
@@ -601,6 +526,9 @@ impl<T: ?Sized> OwnedMutexGuard<T> {
     /// Call this as `OwnedMutexGuard::filter_map(...)` so a method with the same name on `T`
     /// remains accessible.
     ///
+    /// See [`MutexGuard::filter_map`] for the corresponding operation on an unmapped borrowed
+    /// guard.
+    ///
     /// # Errors
     ///
     /// Returns `Err(orig)` if `f` returns `None`. The original guard still holds its lock access;
@@ -610,26 +538,6 @@ impl<T: ?Sized> OwnedMutexGuard<T> {
     ///
     /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
     /// already made through the guard are not rolled back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() {
-    /// use std::sync::Arc;
-    ///
-    /// use asyncband::mutex::Mutex;
-    /// use asyncband::mutex::OwnedMutexGuard;
-    ///
-    /// let queue = Arc::new(Mutex::new(vec![10, 20, 30]));
-    /// let guard = queue.clone().lock_owned().await;
-    /// let mut head = OwnedMutexGuard::filter_map(guard, |items| items.first_mut()).unwrap();
-    /// *head += 5;
-    /// drop(head);
-    ///
-    /// assert_eq!(*queue.lock().await, [15, 20, 30]);
-    /// # }
-    /// ```
     pub fn filter_map<U, F>(mut orig: Self, f: F) -> Result<OwnedMappedMutexGuard<T, U>, Self>
     where
         F: FnOnce(&mut T) -> Option<&mut U>,
@@ -737,42 +645,12 @@ impl<'a, T: ?Sized> MappedMutexGuard<'a, T> {
     /// `MappedMutexGuard::map(...)` so a method named `map` on `T` remains accessible through
     /// deref.
     ///
+    /// See [`MutexGuard::map`] for a projection example.
+    ///
     /// # Panics
     ///
     /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
     /// already made through the guard are not rolled back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() {
-    /// use asyncband::mutex::MappedMutexGuard;
-    /// use asyncband::mutex::Mutex;
-    /// use asyncband::mutex::MutexGuard;
-    ///
-    /// struct Counters {
-    ///     inner: InnerCounters,
-    /// }
-    ///
-    /// struct InnerCounters {
-    ///     accepted: u64,
-    /// }
-    ///
-    /// let counters = Mutex::new(Counters {
-    ///     inner: InnerCounters { accepted: 0 },
-    /// });
-    ///
-    /// {
-    ///     let guard = counters.lock().await;
-    ///     let inner = MutexGuard::map(guard, |c| &mut c.inner);
-    ///     let mut accepted = MappedMutexGuard::map(inner, |i| &mut i.accepted);
-    ///     *accepted += 1;
-    /// }
-    ///
-    /// assert_eq!(counters.lock().await.inner.accepted, 1);
-    /// # }
-    /// ```
     pub fn map<U, F>(mut orig: Self, f: F) -> MappedMutexGuard<'a, U>
     where
         F: FnOnce(&mut T) -> &mut U,
@@ -792,6 +670,9 @@ impl<'a, T: ?Sized> MappedMutexGuard<'a, T> {
     /// Call this as `MappedMutexGuard::filter_map(...)` so a method with the same name on `T`
     /// remains accessible.
     ///
+    /// See [`MutexGuard::filter_map`] for the corresponding operation on an unmapped borrowed
+    /// guard.
+    ///
     /// # Errors
     ///
     /// Returns `Err(orig)` if `f` returns `None`. The original guard still holds its lock access;
@@ -801,30 +682,6 @@ impl<'a, T: ?Sized> MappedMutexGuard<'a, T> {
     ///
     /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
     /// already made through the guard are not rolled back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() {
-    /// use asyncband::mutex::MappedMutexGuard;
-    /// use asyncband::mutex::Mutex;
-    /// use asyncband::mutex::MutexGuard;
-    ///
-    /// struct Slot {
-    ///     pending: Option<u32>,
-    /// }
-    ///
-    /// let slot = Mutex::new(Slot { pending: Some(4) });
-    /// let guard = slot.lock().await;
-    /// let pending = MutexGuard::map(guard, |s| &mut s.pending);
-    /// let mut value = MappedMutexGuard::filter_map(pending, |opt| opt.as_mut()).unwrap();
-    /// *value *= 2;
-    /// drop(value);
-    ///
-    /// assert_eq!(slot.lock().await.pending, Some(8));
-    /// # }
-    /// ```
     pub fn filter_map<U, F>(mut orig: Self, f: F) -> Result<MappedMutexGuard<'a, U>, Self>
     where
         F: FnOnce(&mut T) -> Option<&mut U>,
@@ -927,50 +784,16 @@ impl<T: ?Sized, U: ?Sized> DerefMut for OwnedMappedMutexGuard<T, U> {
 impl<T: ?Sized, U: ?Sized> OwnedMappedMutexGuard<T, U> {
     /// Projects an owned mapped guard to a deeper mutable component.
     ///
-    /// The returned guard retains the same `Arc` and keeps the mutex locked. Call this as
+    /// The returned guard retains the same [`Arc`] and keeps the mutex locked. Call this as
     /// `OwnedMappedMutexGuard::map(...)` so a method named `map` on `U` remains accessible through
     /// deref.
+    ///
+    /// See [`MutexGuard::map`] for a projection example.
     ///
     /// # Panics
     ///
     /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
     /// already made through the guard are not rolled back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() {
-    /// use std::sync::Arc;
-    ///
-    /// use asyncband::mutex::Mutex;
-    /// use asyncband::mutex::OwnedMappedMutexGuard;
-    /// use asyncband::mutex::OwnedMutexGuard;
-    ///
-    /// struct Config {
-    ///     endpoint: Endpoint,
-    /// }
-    ///
-    /// struct Endpoint {
-    ///     host: String,
-    /// }
-    ///
-    /// let config = Arc::new(Mutex::new(Config {
-    ///     endpoint: Endpoint {
-    ///         host: "127.0.0.1".to_owned(),
-    ///     },
-    /// }));
-    ///
-    /// {
-    ///     let guard = config.clone().lock_owned().await;
-    ///     let endpoint = OwnedMutexGuard::map(guard, |c| &mut c.endpoint);
-    ///     let mut host = OwnedMappedMutexGuard::map(endpoint, |e| &mut e.host);
-    ///     *host = "localhost".to_owned();
-    /// }
-    ///
-    /// assert_eq!(config.lock().await.endpoint.host, "localhost");
-    /// # }
-    /// ```
     pub fn map<V, F>(mut orig: Self, f: F) -> OwnedMappedMutexGuard<T, V>
     where
         F: FnOnce(&mut U) -> &mut V,
@@ -989,6 +812,9 @@ impl<T: ?Sized, U: ?Sized> OwnedMappedMutexGuard<T, U> {
     /// Call this as `OwnedMappedMutexGuard::filter_map(...)` so a method with the same name on
     /// `U` remains accessible through deref.
     ///
+    /// See [`MutexGuard::filter_map`] for the corresponding operation on an unmapped borrowed
+    /// guard.
+    ///
     /// # Errors
     ///
     /// Returns `Err(orig)` if `f` returns `None`. The original guard still holds its lock access;
@@ -998,36 +824,6 @@ impl<T: ?Sized, U: ?Sized> OwnedMappedMutexGuard<T, U> {
     ///
     /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
     /// already made through the guard are not rolled back.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # #[tokio::main]
-    /// # async fn main() {
-    /// use std::sync::Arc;
-    ///
-    /// use asyncband::mutex::Mutex;
-    /// use asyncband::mutex::OwnedMappedMutexGuard;
-    /// use asyncband::mutex::OwnedMutexGuard;
-    ///
-    /// struct Entry {
-    ///     next: Option<Box<u64>>,
-    /// }
-    ///
-    /// let head = Arc::new(Mutex::new(Entry {
-    ///     next: Some(Box::new(5)),
-    /// }));
-    ///
-    /// {
-    ///     let guard = head.clone().lock_owned().await;
-    ///     let next = OwnedMutexGuard::map(guard, |e| &mut e.next);
-    ///     let mut tail = OwnedMappedMutexGuard::filter_map(next, |opt| opt.as_deref_mut()).unwrap();
-    ///     *tail += 7;
-    /// }
-    ///
-    /// assert_eq!(head.lock().await.next.as_deref(), Some(&12));
-    /// # }
-    /// ```
     pub fn filter_map<V, F>(mut orig: Self, f: F) -> Result<OwnedMappedMutexGuard<T, V>, Self>
     where
         F: FnOnce(&mut U) -> Option<&mut V>,

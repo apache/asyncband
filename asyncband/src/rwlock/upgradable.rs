@@ -64,7 +64,7 @@ use crate::rwlock::write_guard;
 ///
 /// # Cancellation
 ///
-/// Dropping a pending acquisition releases its reservation and any assigned permits, losing its
+/// Dropping a pending acquisition releases any reservation and assigned reader slots, losing its
 /// queue position. [`upgrade`](RwLockUpgradableReadGuard::upgrade) consumes its guard; cancelling
 /// that future releases the guard as well, including before its first poll.
 ///
@@ -126,11 +126,18 @@ impl<T: ?Sized> UpgradableRwLock<T> {
 
     /// Waits for a reader slot, bypassing the reservation queue.
     ///
-    /// Writers and upgrades already queued for data permits must finish first.
+    /// Writers and upgrades already queued for reader slots must finish first.
     ///
     /// # Cancellation
     ///
-    /// Cancellation releases any assigned permit and loses the request's queue position.
+    /// Dropping an unpolled future has no effect. Dropping a pending future removes the request and
+    /// releases any reader slot already assigned to it. Retrying joins the back of the queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding a read guard for the same lock can deadlock if a writer
+    /// or upgrade is queued ahead or the reader limit is one. Holding a write guard for the same
+    /// lock while awaiting this method deadlocks.
     pub async fn read(&self) -> RwLockReadGuard<'_, T> {
         self.inner.read().await
     }
@@ -146,8 +153,13 @@ impl<T: ?Sized> UpgradableRwLock<T> {
     ///
     /// # Cancellation
     ///
-    /// Cancellation releases the reservation and any assigned permits and loses both queue
-    /// positions.
+    /// Dropping an unpolled future has no effect. Dropping a pending future removes the request and
+    /// releases any reservation and any reader slots or exclusive access already granted to it.
+    /// Retrying rejoins the back of the reservation queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding any read or write guard for the same lock deadlocks.
     pub async fn write(&self) -> RwLockWriteGuard<'_, T> {
         let reservation = ReadAccess::acquire(&self.reservation).await;
         let write = self.inner.write().await;
@@ -156,7 +168,7 @@ impl<T: ?Sized> UpgradableRwLock<T> {
     }
 
     /// Returns a write guard immediately, or `None` when the reservation or exclusive access is
-    /// unavailable. Failure releases any reservation acquired by this call.
+    /// unavailable. Failure retains neither a reservation nor a queue position.
     pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
         let reservation = ReadAccess::try_acquire(&self.reservation)?;
         let write = self.inner.try_write();
@@ -171,8 +183,15 @@ impl<T: ?Sized> UpgradableRwLock<T> {
     ///
     /// # Cancellation
     ///
-    /// Cancellation releases the reservation and any assigned permit and loses both queue
-    /// positions.
+    /// Dropping an unpolled future has no effect. Dropping a pending future removes the request and
+    /// releases any reservation and reader slot already assigned to it. Retrying rejoins the back
+    /// of the reservation queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding an upgradable read or write guard for the same lock
+    /// deadlocks. Holding an ordinary read guard can also deadlock if a writer or upgrade is ahead
+    /// or the reader limit is one.
     pub async fn upgradable_read(&self) -> RwLockUpgradableReadGuard<'_, T> {
         let reservation = ReadAccess::acquire(&self.reservation).await;
         RwLockUpgradableReadGuard {
@@ -182,7 +201,7 @@ impl<T: ?Sized> UpgradableRwLock<T> {
     }
 
     /// Returns an upgradable guard immediately, or `None` when the reservation or a reader slot
-    /// is unavailable. Failure releases any reservation acquired by this call.
+    /// is unavailable. Failure retains neither a reservation nor a queue position.
     pub fn try_upgradable_read(&self) -> Option<RwLockUpgradableReadGuard<'_, T>> {
         let reservation = ReadAccess::try_acquire(&self.reservation)?;
         Some(RwLockUpgradableReadGuard {
@@ -217,8 +236,9 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for UpgradableRwLock<T> {
 
 /// Shared access with the unique reservation to upgrade to exclusive access.
 ///
-/// Created by [`UpgradableRwLock::upgradable_read`]. Dropping it releases its reader slot and
-/// reservation. This guard cannot be mapped: promotion always protects the original value.
+/// Created by [`UpgradableRwLock::upgradable_read`] and [`UpgradableRwLock::try_upgradable_read`].
+/// Dropping the guard releases its reader slot and reservation. This guard cannot be mapped:
+/// promotion always protects the original value.
 #[must_use = "dropping the guard releases its read access and upgrade reservation immediately"]
 pub struct RwLockUpgradableReadGuard<'a, T: ?Sized> {
     // Unlike an ordinary read guard, this token must retain T: Send + Sync for Send: moving the
@@ -250,16 +270,21 @@ impl<T: ?Sized + fmt::Display> fmt::Display for RwLockUpgradableReadGuard<'_, T>
 }
 
 impl<'a, T: ?Sized> RwLockUpgradableReadGuard<'a, T> {
-    /// Waits for exclusive access without releasing the held read permit.
+    /// Waits for exclusive access without releasing the reader slot.
     ///
     /// The reservation prevents writers from queuing ahead of this upgrade. Ordinary readers
-    /// already ahead in the data-permit queue may finish first; later readers cannot pass it.
+    /// already ahead in the reader-slot queue may finish first; later readers cannot pass it.
     ///
     /// # Cancellation
     ///
-    /// This consumes the guard. Dropping the future releases the original reader slot, any
-    /// partially or fully assigned upgrade permits, and the reservation. This also holds if the
-    /// future has never been polled. The original guard is not returned on cancellation.
+    /// This method consumes the guard. Dropping even an unpolled future releases the original
+    /// reader slot and reservation. Dropping a pending future also removes the upgrade request and
+    /// releases any additional reader slots already assigned to it. Retrying requires a new
+    /// upgradable guard.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting an upgrade while holding another read guard for the same lock deadlocks.
     pub async fn upgrade(this: Self) -> RwLockWriteGuard<'a, T> {
         let lock = *this.access.owner();
         // Keep both RAII tokens alive across the await. The semaphore's acquisition future owns
@@ -273,13 +298,12 @@ impl<'a, T: ?Sized> RwLockUpgradableReadGuard<'a, T> {
 
     /// Converts immediately to exclusive access, or returns the unchanged guard on failure.
     ///
-    /// Failure neither consumes additional permits nor reserves a queue position. With a reader
-    /// limit of one, this always succeeds.
+    /// With a reader limit of one, this always succeeds.
     ///
     /// # Errors
     ///
     /// Returns the original upgradable guard if exclusive access is unavailable. It retains its
-    /// reader slot and reservation; no additional permits are consumed.
+    /// reader slot and reservation without taking additional reader slots or joining the queue.
     ///
     /// # Examples
     ///
