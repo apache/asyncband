@@ -1095,6 +1095,9 @@ impl<T> Permit<'_, T> {
         } else {
             None
         };
+        // A forgotten receive can leave a registration after the last subscriber drops.
+        // Build and wake the batch in place only when needed. Moving it across branches
+        // can copy the entire inline array even for a single waiter.
         if !inner.waiters.is_empty() {
             let mut wakers = WakerBatch::new();
             inner.waiters.drain_into(&mut wakers);
