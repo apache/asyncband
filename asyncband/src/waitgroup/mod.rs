@@ -278,7 +278,15 @@ impl Shared {
 
 /// A handle representing one participant in a dynamically sized wait group.
 ///
-/// See the [module level documentation](self) for more.
+/// A new group starts with one participant. Cloning the handle registers another participant.
+/// Dropping the handle marks its participant complete. Awaiting it also marks the participant
+/// complete, then waits for the rest of the group.
+///
+/// # Cancellation
+///
+/// Converting the handle into a [`Wait`] marks the participant complete even before the first
+/// poll. Dropping that future stops only that observer. Cloning it adds an observer without
+/// registering a participant.
 pub struct WaitGroup {
     // All live participants share one collective reference in `State::refs`.
     state: Shared,
