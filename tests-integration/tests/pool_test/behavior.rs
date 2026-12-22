@@ -17,10 +17,13 @@
 
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::fmt;
+use std::fmt::Write;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::Instant;
 use std::vec;
 
@@ -29,6 +32,7 @@ use asyncband::pool::ObjectStatus;
 use asyncband::pool::QueueStrategy;
 use asyncband::pool::bounded;
 use asyncband::pool::unbounded;
+use tests_integration::assert_completes_without_deadlock;
 
 use crate::support::Manager;
 use crate::support::ready;
@@ -249,4 +253,71 @@ fn panicking_detach_hook_still_releases_bounded_pool_capacity() {
     assert_eq!(pool.status().current_size, 0);
     assert_eq!(pool.status().idle_count, 0);
     assert_eq!(*ready(pool.get()).unwrap(), 7);
+}
+
+#[test]
+fn debug_writer_can_query_the_same_pool() {
+    struct StatusWriter<F>(F);
+
+    impl<S, F: Fn() -> S> Write for StatusWriter<F> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            (self.0)();
+            Ok(())
+        }
+    }
+
+    assert_completes_without_deadlock(|| {
+        let pool = bounded::Pool::new(bounded::PoolConfig::new(1), Manager::default());
+        drop(ready(pool.get()).unwrap());
+        write!(StatusWriter(|| pool.status()), "{pool:?}").unwrap();
+
+        let pool = unbounded::Pool::never_manage(unbounded::PoolConfig::new());
+        pool.extend_one(1);
+        write!(StatusWriter(|| pool.status()), "{pool:?}").unwrap();
+    });
+}
+
+#[test]
+fn debug_is_independent_of_pool_lock_contention() {
+    struct Connection;
+    struct Factory;
+
+    impl ManageObject for Factory {
+        type Object = Connection;
+        type Error = Infallible;
+
+        async fn create(&self) -> Result<Connection, Infallible> {
+            Ok(Connection)
+        }
+
+        async fn is_recyclable(
+            &self,
+            _: &mut Connection,
+            _: &ObjectStatus,
+        ) -> Result<(), Infallible> {
+            Ok(())
+        }
+    }
+
+    fn format_on_another_thread(pool: &(impl fmt::Debug + Sync)) -> String {
+        thread::scope(|scope| scope.spawn(|| format!("{pool:?}")).join().unwrap())
+    }
+
+    assert_completes_without_deadlock(|| {
+        let pool = bounded::Pool::new(bounded::PoolConfig::new(1), Factory);
+        drop(ready(pool.get()).unwrap());
+        let before = format!("{pool:?}");
+        pool.retain(|_, _| {
+            assert_eq!(format_on_another_thread(&pool), before);
+            true
+        });
+
+        let pool = unbounded::Pool::never_manage(unbounded::PoolConfig::new());
+        pool.extend_one(Connection);
+        let before = format!("{pool:?}");
+        pool.retain(|_, _| {
+            assert_eq!(format_on_another_thread(&pool), before);
+            true
+        });
+    });
 }
