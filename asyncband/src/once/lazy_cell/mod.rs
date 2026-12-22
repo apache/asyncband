@@ -409,7 +409,7 @@ where
             poll_pinned_attempt(state, &this.poisoned, cx)
         })
         .await;
-        let stored = this.value.write_mut(value);
+        let stored = this.value.init_mut(value);
         this.once.complete_mut();
         stored
     }

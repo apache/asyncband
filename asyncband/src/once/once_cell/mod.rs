@@ -471,7 +471,7 @@ impl<T> OnceCell<T> {
     }
 
     fn set_value_mut(&mut self, value: T) -> &mut T {
-        let stored = self.value.write_mut(value);
+        let stored = self.value.init_mut(value);
         self.state.complete_mut();
         stored
     }
