@@ -93,6 +93,12 @@ impl Drop for PanicOnDrop {
 // Fanout and subscription
 // ---------------------------------------------------------------------------------------------
 
+#[test]
+#[should_panic(expected = "broadcast bounded channel requires capacity > 0")]
+fn bounded_panics_on_zero_capacity() {
+    let _ = bounded::<()>(0);
+}
+
 #[tokio::test]
 async fn bounded_delivers_every_message_to_every_receiver() {
     let (tx, mut rx1) = bounded(4);

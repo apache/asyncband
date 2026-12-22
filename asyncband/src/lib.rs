@@ -176,6 +176,18 @@ pub mod watch;
 mod internal;
 #[cfg(all(
     test,
-    any(feature = "once-map", feature = "phaser", feature = "singleflight")
+    any(
+        feature = "barrier",
+        feature = "broadcast",
+        feature = "lazy-cell",
+        feature = "mpsc",
+        feature = "once",
+        feature = "once-cell",
+        feature = "once-map",
+        feature = "phaser",
+        feature = "singleflight",
+        feature = "spmc"
+    )
 ))]
+#[allow(dead_code)] // Single-feature builds use a subset of shared test helpers.
 mod test_support;

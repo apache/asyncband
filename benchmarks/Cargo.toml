@@ -60,7 +60,9 @@ asyncband = { workspace = true, features = [
   "waitgroup",
   "watch",
 ] }
+crossfire = { workspace = true }
 flume = { workspace = true, features = ["async"] }
+kanal = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 
 [lib]

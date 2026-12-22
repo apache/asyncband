@@ -28,6 +28,9 @@ use crate::spmc::queue::Shared;
 ///
 /// Sends are synchronous and values may be buffered until available memory is exhausted.
 ///
+/// Storage is reclaimed incrementally as values are received. A bounded amount of empty storage may
+/// be retained for reuse, independently of the queue's previous peak occupancy.
+///
 /// Operations briefly acquire an internal mutex. No lock is held across an await point, while
 /// waking tasks, or while dropping messages. Sending and trying to receive may wait to acquire
 /// a mutex, but never wait for capacity or new messages.

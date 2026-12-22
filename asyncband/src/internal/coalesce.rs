@@ -22,6 +22,8 @@ use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::MutexGuard;
+use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 
 use hashbrown::HashTable;
 
@@ -217,17 +219,23 @@ where
         };
 
         // With table ownership confirmed and new callers excluded, two owners means the table and
-        // this guard are the only remaining references.
-        if Arc::strong_count(&entry) == 2 && !entry.cell.initialized() {
-            let (stored, _) = occupied.remove();
-            drop(entries);
-            drop(entry);
-            drop(stored);
-        } else {
-            // A concurrent cleanup must observe this reference being released while no new caller
-            // can clone the table's reference.
-            drop(entry);
+        // this guard are the only remaining references. `Arc::strong_count` uses `Relaxed`, while
+        // callers that observe publication drop their `EntryGuard` outside this mutex (releasing
+        // their `Arc` with `Release`), so fence `Acquire` before re-checking `initialized()`.
+        if Arc::strong_count(&entry) == 2 {
+            fence(Ordering::Acquire);
+            if !entry.cell.initialized() {
+                let (stored, _) = occupied.remove();
+                drop(entries);
+                drop(entry);
+                drop(stored);
+                return;
+            }
         }
+
+        // A concurrent cleanup must observe this reference being released while no new caller
+        // can clone the table's reference.
+        drop(entry);
     }
 }
 
@@ -249,6 +257,10 @@ where
     pub fn entry(&self) -> &Arc<Entry<K, V>> {
         self.entry.as_ref().expect("entry guard must hold an entry")
     }
+
+    pub fn into_entry(mut self) -> Arc<Entry<K, V>> {
+        self.entry.take().expect("entry guard must hold an entry")
+    }
 }
 
 impl<K, V, S> Drop for EntryGuard<'_, K, V, S>
@@ -264,5 +276,172 @@ where
         if !entry.cell.initialized() {
             self.table.cleanup_abandoned_entry(entry);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+    use std::hash::BuildHasherDefault;
+    use std::hash::Hasher;
+    use std::hash::RandomState;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::test_support::poll_once;
+
+    struct KeyWithDrop {
+        key: &'static str,
+        on_drop: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl PartialEq for KeyWithDrop {
+        fn eq(&self, other: &Self) -> bool {
+            self.key == other.key
+        }
+    }
+
+    impl Eq for KeyWithDrop {}
+
+    impl Hash for KeyWithDrop {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.key.hash(state);
+        }
+    }
+
+    impl Borrow<str> for KeyWithDrop {
+        fn borrow(&self) -> &str {
+            self.key
+        }
+    }
+
+    impl Drop for KeyWithDrop {
+        fn drop(&mut self) {
+            if let Some(on_drop) = self.on_drop.take() {
+                on_drop();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct ConstantHasher;
+
+    impl Hasher for ConstantHasher {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, _bytes: &[u8]) {}
+    }
+
+    #[test]
+    fn abandoned_entry_is_reclaimed_when_last_guard_drops() {
+        let table = EntryTable::<_, (), _>::with_hasher(RandomState::new());
+        drop(table.get_or_insert(1));
+        assert_eq!(table.len(), 0);
+
+        let first = table.get_or_insert(1);
+        let second = table.get_or_insert(1);
+        drop(first);
+        assert_eq!(table.len(), 1);
+        drop(second);
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn find_ready_ignores_pending_entry_so_abandonment_reclaims_it() {
+        let table = EntryTable::<_, (), _>::with_hasher(RandomState::new());
+        let guard = table.get_or_insert(1);
+        let lookup = table.find_ready(&1);
+        assert!(lookup.is_none());
+        drop(guard);
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn colliding_pending_entries_are_tracked_independently() {
+        let table =
+            EntryTable::<_, (), _>::with_hasher(BuildHasherDefault::<ConstantHasher>::default());
+        let first = table.get_or_insert(1);
+        let waiter = table.get_or_insert(1);
+        let second = table.get_or_insert(2);
+
+        assert!(Arc::ptr_eq(first.entry(), waiter.entry()));
+        assert!(!Arc::ptr_eq(first.entry(), second.entry()));
+        drop(waiter);
+        drop(first);
+        drop(second);
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn duplicate_key_drop_panic_cleans_up_pending_entry() {
+        let key = || KeyWithDrop {
+            key: "key",
+            on_drop: None,
+        };
+        for cached in [false, true] {
+            for cancel_during_drop in [false, true] {
+                let table = Rc::new(EntryTable::<_, (), _>::with_hasher(RandomState::new()));
+                let first_table = Rc::clone(&table);
+                let mut first = Box::pin(async move {
+                    let _guard = first_table.get_or_insert(key());
+                    pending::<()>().await;
+                });
+                assert!(poll_once(first.as_mut()).is_pending());
+                let mut first = Some(first);
+                let cancel = if cancel_during_drop {
+                    first.take()
+                } else {
+                    None
+                };
+                let dropping_table = Rc::clone(&table);
+                let duplicate = KeyWithDrop {
+                    key: "key",
+                    on_drop: Some(Box::new(move || {
+                        assert_eq!(dropping_table.len(), 1);
+                        drop(cancel);
+                        panic!("duplicate key destructor");
+                    })),
+                };
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    if cached {
+                        drop(table.get_or_insert_cached(duplicate));
+                    } else {
+                        drop(table.get_or_insert(duplicate));
+                    }
+                }));
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"duplicate key destructor")
+                );
+                drop(first);
+                assert_eq!(table.len(), 0);
+            }
+        }
+
+        let value = Arc::new(());
+        let table = Rc::new(EntryTable::<_, _, RandomState>::from_populated_iter([(
+            key(),
+            Arc::clone(&value),
+        )]));
+        let dropping_table = Rc::clone(&table);
+        let duplicate = KeyWithDrop {
+            key: "key",
+            on_drop: Some(Box::new(move || {
+                drop(dropping_table.remove("key"));
+                panic!("duplicate key destructor");
+            })),
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(table.get_or_insert_cached(duplicate));
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"duplicate key destructor")
+        );
+        assert_eq!(Arc::strong_count(&value), 1);
     }
 }

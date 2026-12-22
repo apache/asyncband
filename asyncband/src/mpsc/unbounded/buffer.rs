@@ -18,9 +18,9 @@
 use std::collections::VecDeque;
 use std::mem;
 
-// Bound the inline storage retained by a partial batch. Boxed payloads belong to individual
-// messages, not these backing allocations. Empty buffers are reused without retaining peak size.
-pub const SEGMENT_BYTES: usize = 32 * 1024;
+use crate::internal::segmented_queue::SEGMENT_BYTES;
+use crate::internal::segmented_queue::segment_capacity;
+
 const RETAINED_DIRECTORY_BYTES: usize = 1024;
 
 pub struct Buffer<T> {
@@ -29,15 +29,7 @@ pub struct Buffer<T> {
 }
 
 impl<T> Buffer<T> {
-    const SEGMENT_CAPACITY: usize = if size_of::<T>() == 0 {
-        usize::MAX
-    } else if size_of::<T>() > SEGMENT_BYTES {
-        1
-    } else {
-        let limit = SEGMENT_BYTES / size_of::<T>();
-        // Power-of-two limits keep ordinary VecDeque growth within the segment byte budget.
-        1 << (usize::BITS - 1 - limit.leading_zeros())
-    };
+    const SEGMENT_CAPACITY: usize = segment_capacity::<T>();
 
     // The empty directory retains segment headers, not message storage.
     const RETAINED_DIRECTORY_SLOTS: usize = RETAINED_DIRECTORY_BYTES / size_of::<VecDeque<T>>();

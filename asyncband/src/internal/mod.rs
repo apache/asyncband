@@ -43,11 +43,17 @@ use std::task::Waker;
 #[allow(dead_code)]
 pub mod arena;
 
+#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+pub mod cache_padded;
+
 #[cfg(any(feature = "once-map", feature = "singleflight"))]
 // `OnceMap` caches completed entries while `singleflight` detaches them on completion, so single-
 // feature builds leave the other primitive's table helpers unused.
 #[allow(dead_code)]
 pub mod coalesce;
+
+#[cfg(any(feature = "mpmc", feature = "mpsc"))]
+pub mod grant_waiter;
 
 #[cfg(any(
     feature = "barrier",
@@ -70,7 +76,7 @@ pub mod coalesce;
     feature = "waitgroup",
     feature = "watch",
 ))]
-// Some primitives use only shared access, leaving `Mutex::get_mut` unused.
+// Not every primitive uses `Mutex::try_lock` or `Mutex::get_mut`.
 #[allow(dead_code)]
 pub mod mutex;
 
@@ -80,10 +86,25 @@ pub mod mutex;
 #[allow(dead_code)]
 pub mod once_state;
 
-#[cfg(any(feature = "broadcast", feature = "mpmc", feature = "spmc"))]
-// Channel families use different subsets of single- and batch-wakeup helpers.
+#[cfg(any(
+    feature = "broadcast",
+    feature = "event",
+    feature = "mpmc",
+    feature = "spmc",
+))]
+// Channel families and AutoResetEvent use different subsets of single- and batch-wakeup helpers.
 #[allow(dead_code)]
 pub mod retry_waiter;
+
+#[cfg(any(feature = "mpmc", feature = "spmc"))]
+// Only SPMC tests for a full ring using the cursor opposite the producer.
+#[allow(dead_code)]
+pub mod ring;
+
+#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+// MPSC shares only the segment sizing, and only SPMC counts queued values.
+#[allow(dead_code)]
+pub mod segmented_queue;
 
 #[cfg(any(
     feature = "mutex",

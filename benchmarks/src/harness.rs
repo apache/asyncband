@@ -256,6 +256,11 @@ pub struct Bencher<'a> {
 }
 
 impl Bencher<'_> {
+    /// Returns the round budget for workloads that assign different roles to workers.
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+
     /// Times `self.rounds` sequential invocations of `operation` on the current thread.
     pub fn bench_local<O>(self, mut operation: impl FnMut() -> O) {
         assert_eq!(self.threads, 1);
@@ -272,29 +277,45 @@ impl Bencher<'_> {
             self.bench_local(operation);
             return;
         }
-        let start_gate = Barrier::new(self.threads);
+        let threads = self.threads;
+        let total = self.rounds;
+        // Keep total work constant across thread counts, including uneven divisions.
+        let budgets =
+            (0..threads).map(|worker| total / threads + usize::from(worker < total % threads));
+        self.bench_workers(budgets, |rounds| {
+            for _ in 0..rounds {
+                black_box(operation());
+            }
+        });
+    }
+
+    /// Starts one thread per worker behind a shared gate and times the window from the
+    /// first start to the last finish. Joining and validating results happen outside it.
+    pub fn bench_workers<W: Send, O: Send>(
+        self,
+        workers: impl ExactSizeIterator<Item = W>,
+        operation: impl Fn(W) -> O + Sync,
+    ) -> Vec<O> {
+        let start_gate = Barrier::new(workers.len());
+        let mut results = Vec::with_capacity(workers.len());
         let (earliest_start, latest_end) = thread::scope(|scope| {
-            let handles: Vec<_> = (0..self.threads)
+            let handles: Vec<_> = workers
                 .map(|worker| {
                     let operation = &operation;
                     let start_gate = &start_gate;
-                    // Keep total work constant across thread counts, including uneven divisions.
-                    let rounds = self.rounds / self.threads
-                        + usize::from(worker < self.rounds % self.threads);
                     scope.spawn(move || {
                         start_gate.wait();
                         let worker_start = Instant::now();
-                        for _ in 0..rounds {
-                            black_box(operation());
-                        }
-                        (worker_start, Instant::now())
+                        let result = operation(worker);
+                        (worker_start, Instant::now(), result)
                     })
                 })
                 .collect();
             let mut earliest_start: Option<Instant> = None;
             let mut latest_end: Option<Instant> = None;
             for handle in handles {
-                let (start, end) = handle.join().expect("benchmark worker panicked");
+                let (start, end, result) = handle.join().expect("benchmark worker panicked");
+                results.push(result);
                 earliest_start = Some(earliest_start.map_or(start, |prev| prev.min(start)));
                 latest_end = Some(latest_end.map_or(end, |prev| prev.max(end)));
             }
@@ -305,6 +326,7 @@ impl Bencher<'_> {
         });
         self.elapsed
             .set(Some(latest_end.saturating_duration_since(earliest_start)));
+        results
     }
 }
 
