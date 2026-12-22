@@ -670,13 +670,10 @@ impl<T> Shared<T> {
             return Poll::Ready(Err(SendError::new(())));
         }
 
-        if let Some(id) = *waiter_slot {
-            if matches!(control.send_waiters.waiter_mut(id), GrantWaiter::Granted) {
-                control.send_waiters.remove_unlinked_waiter(id);
-                *waiter_slot = None;
-                return Poll::Ready(Ok(()));
-            }
-        } else if control.send_waiters.is_empty() {
+        if control.send_waiters.claim_grant(waiter_slot) {
+            return Poll::Ready(Ok(()));
+        }
+        if waiter_slot.is_none() && control.send_waiters.is_empty() {
             self.rx_state.fetch_or(RX_WAITERS_BIT, Ordering::SeqCst);
             self.producer
                 .acquired

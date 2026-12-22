@@ -263,16 +263,10 @@ impl<T> Reserve<'_, T> {
             self.waiter = None;
             return Poll::Ready(Err(SendError::new(())));
         }
-        // A previous poll queued this reservation; a released slot may now belong to it.
-        if let Some(id) = self.waiter {
-            if matches!(state.send_waiters.waiter_mut(id), GrantWaiter::Granted) {
-                let retired = state.send_waiters.remove_unlinked_waiter(id);
-                self.waiter = None;
-                drop(state);
-                drop(retired);
-                return Poll::Ready(Ok(()));
-            }
-        } else if state.has_capacity() {
+        if state.send_waiters.claim_grant(&mut self.waiter) {
+            return Poll::Ready(Ok(()));
+        }
+        if self.waiter.is_none() && state.has_capacity() {
             // This reservation has not queued yet and can claim unassigned capacity immediately.
             if let Some(available) = &mut state.available {
                 *available -= 1;

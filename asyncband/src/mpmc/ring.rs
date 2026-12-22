@@ -340,15 +340,13 @@ struct Reserve<'a, T> {
 
 impl<T> Reserve<'_, T> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SendError<()>>> {
-        let mut consumer = if let Some(id) = self.waiter {
+        let mut consumer = if self.waiter.is_some() {
             let mut consumer = self.shared.consumer.lock();
             if !self.shared.has_receivers() {
                 self.waiter = None;
                 return Poll::Ready(Err(SendError::new(())));
             }
-            if matches!(consumer.send_waiters.waiter_mut(id), GrantWaiter::Granted) {
-                consumer.send_waiters.remove_unlinked_waiter(id);
-                self.waiter = None;
+            if consumer.send_waiters.claim_grant(&mut self.waiter) {
                 return Poll::Ready(Ok(()));
             }
             consumer
