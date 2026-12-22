@@ -34,7 +34,6 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::RandomState;
-use std::sync::Arc;
 
 use crate::internal::coalesce::EntryTable;
 
@@ -275,18 +274,10 @@ where
             })
             .await?;
 
-        let mut entry = guard.into_entry();
-        Ok(match Arc::get_mut(&mut entry) {
-            Some(unique) => unique
-                .cell
-                .take()
-                .expect("completed singleflight entry must contain a value"),
-            None => entry
-                .cell
-                .get()
-                .expect("completed singleflight entry must contain a value")
-                .clone(),
-        })
+        Ok(guard
+            .into_entry()
+            .into_value()
+            .expect("completed singleflight entry must contain a value"))
     }
 
     /// Detaches any in-flight entry for `key` from the group.

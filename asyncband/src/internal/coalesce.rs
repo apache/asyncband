@@ -36,6 +36,16 @@ pub struct Entry<K, V> {
     pub cell: OnceCell<V>,
 }
 
+impl<K, V: Clone> Entry<K, V> {
+    /// Moves the value out of a detached entry unless another caller still shares it.
+    pub fn into_value(mut self: Arc<Self>) -> Option<V> {
+        match Arc::get_mut(&mut self) {
+            Some(unique) => unique.cell.take(),
+            None => self.cell.get().cloned(),
+        }
+    }
+}
+
 /// Keyed table of coalesced `OnceCell` entries.
 ///
 /// The mutex protects only table lookup, insertion, and detachment; caller computations and user
