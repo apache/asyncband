@@ -25,9 +25,8 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use crate::internal::grant_waiter::GrantWaiter;
 use crate::internal::mutex::Mutex;
-use crate::internal::retry_waiter::RetryWaiter;
-use crate::internal::update_waker;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 
@@ -215,27 +214,16 @@ impl AutoResetEvent {
     fn poll_wait(&self, waiter_id: &mut Option<WaiterId>, cx: &mut Context<'_>) -> Poll<()> {
         let (poll, retired_waker) = {
             let mut state = self.state.lock();
-            match *waiter_id {
-                Some(id) => match state.waiters.waiter_mut(id) {
-                    RetryWaiter::Notified => {
-                        state.waiters.remove_unlinked_waiter(id);
-                        *waiter_id = None;
-                        (Poll::Ready(()), None)
-                    }
-                    RetryWaiter::Waiting(waker) => (Poll::Pending, update_waker(waker, cx.waker())),
-                },
-                None if state.is_set => {
-                    state.is_set = false;
-                    (Poll::Ready(()), None)
-                }
-                None => {
-                    *waiter_id = Some(
-                        state
-                            .waiters
-                            .push_back(RetryWaiter::Waiting(cx.waker().clone())),
-                    );
-                    (Poll::Pending, None)
-                }
+            if state.waiters.claim_grant(waiter_id) {
+                (Poll::Ready(()), None)
+            } else if waiter_id.is_none() && state.is_set {
+                state.is_set = false;
+                (Poll::Ready(()), None)
+            } else {
+                (
+                    Poll::Pending,
+                    state.waiters.register_waiter(waiter_id, cx.waker()),
+                )
             }
         };
         drop(retired_waker);
@@ -248,8 +236,8 @@ impl AutoResetEvent {
             // A selected waiter is already detached, but still owns its signal until removal.
             let waiter = state.waiters.remove(id);
             let waker = match &waiter {
-                RetryWaiter::Notified => state.signal(),
-                RetryWaiter::Waiting(_) => None,
+                GrantWaiter::Granted => state.signal(),
+                GrantWaiter::Waiting(_) => None,
             };
             (waiter, waker)
         };
@@ -279,12 +267,12 @@ struct State {
     // A stored signal and queued (unselected) waits never coexist. Detached, selected waits can
     // coexist with either: their signals are reserved until consumption or cancellation.
     is_set: bool,
-    waiters: WaitList<RetryWaiter>,
+    waiters: WaitList<GrantWaiter>,
 }
 
 impl State {
     fn signal(&mut self) -> Option<Waker> {
-        if let Some(waker) = self.waiters.notify_one() {
+        if let Some(waker) = self.waiters.grant_one() {
             return Some(waker);
         }
         self.is_set = true;
