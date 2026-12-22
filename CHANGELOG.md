@@ -38,6 +38,8 @@ All significant changes to this project will be documented in this file.
 * Speed up `mpmc::bounded` when multiple producers and consumers compete, and `spmc::bounded` when multiple receivers compete. Some single-producer MPMC workloads, full-queue handoffs, and capacity-one operations can be slower. Both queues may allocate message storage at creation and retain it until the last handle drops, increasing costs for short-lived or sparsely used channels. The smallest and very large queues allocate message storage lazily.
 * Avoid cloning the stored value in `OnceMap::remove` when no other caller still holds a reference to the evicted entry; shared entries continue to clone on removal.
 * Avoid cloning the completed value in `singleflight::Group::{work, try_work}` when no other caller still holds a reference to the completed entry; coalesced callers sharing an entry continue to clone.
+* Shrink the futures returned by `Condvar::{wait, wait_owned, wait_while, wait_while_owned}`.
+* Speed up `broadcast::mpmc::Permit::send` when one or a few receivers are waiting for the next message.
 
 ### Bug fixes
 
