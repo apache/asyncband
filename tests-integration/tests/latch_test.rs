@@ -17,11 +17,17 @@
 
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::Context;
-use std::task::Waker;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use asyncband::blocking::FutureExt;
 use asyncband::latch::Latch;
 use tests_integration::WakeCounter;
+use tests_integration::assert_completes_without_deadlock;
+use tests_integration::poll_once;
+use tests_integration::poll_with;
+use tests_integration::waker_on_drop;
+use tests_integration::waker_on_wake;
 use tokio::sync::Barrier;
 
 #[test]
@@ -55,35 +61,15 @@ fn countdown_operations_saturate_at_zero() {
 }
 
 #[test]
-fn cancelled_wait_releases_its_waker() {
-    let latch = Latch::new(1);
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let baseline = Arc::strong_count(&tracker);
-    let mut context = Context::from_waker(&waker);
-    let mut wait = Box::pin(latch.wait());
-
-    assert!(wait.as_mut().poll(&mut context).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
-
-    drop(wait);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
-}
-
-#[test]
 fn final_arrival_wakes_every_waiter() {
     let latch = Latch::new(2);
-    let first_tracker = Arc::new(WakeCounter::default());
-    let second_tracker = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_tracker.clone());
-    let second_waker = Waker::from(second_tracker.clone());
-    let mut first_context = Context::from_waker(&first_waker);
-    let mut second_context = Context::from_waker(&second_waker);
+    let (first_waker, first_tracker) = WakeCounter::new();
+    let (second_waker, second_tracker) = WakeCounter::new();
     let mut first = pin!(latch.wait());
     let mut second = pin!(latch.wait());
 
-    assert!(first.as_mut().poll(&mut first_context).is_pending());
-    assert!(second.as_mut().poll(&mut second_context).is_pending());
+    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+    assert!(poll_with(second.as_mut(), &second_waker).is_pending());
 
     latch.count_down();
     assert_eq!(first_tracker.count(), 0);
@@ -92,8 +78,8 @@ fn final_arrival_wakes_every_waiter() {
     latch.count_down();
     assert_eq!(first_tracker.count(), 1);
     assert_eq!(second_tracker.count(), 1);
-    assert!(first.as_mut().poll(&mut first_context).is_ready());
-    assert!(second.as_mut().poll(&mut second_context).is_ready());
+    assert!(poll_with(first.as_mut(), &first_waker).is_ready());
+    assert!(poll_with(second.as_mut(), &second_waker).is_ready());
 }
 
 #[tokio::test]
@@ -103,6 +89,25 @@ async fn owned_wait_can_move_to_another_task() {
 
     latch.count_down();
     waiter.await.unwrap();
+}
+
+#[test]
+fn cancelling_an_owned_wait_releases_its_waker_and_latch_handle() {
+    let latch = Arc::new(Latch::new(1));
+    let (waker, tracker) = WakeCounter::new();
+    let baseline = Arc::strong_count(&tracker);
+    let mut wait = Box::pin(latch.clone().wait_owned());
+
+    assert!(poll_with(wait.as_mut(), &waker).is_pending());
+    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    assert_eq!(Arc::strong_count(&latch), 2);
+
+    drop(wait);
+    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(Arc::strong_count(&latch), 1);
+
+    latch.count_down();
+    assert_eq!(tracker.count(), 0);
 }
 
 #[cfg_attr(miri, ignore = "requires an OS-backed Tokio runtime")]
@@ -130,4 +135,66 @@ async fn concurrent_arrivals_complete_the_latch() {
         task.await.unwrap();
     }
     assert_eq!(latch.count(), 0);
+}
+
+#[test]
+fn polling_with_a_new_waker_replaces_the_registration() {
+    let latch = Latch::new(1);
+    let (first_waker, first_wakes) = WakeCounter::new();
+    let (second_waker, second_wakes) = WakeCounter::new();
+    let baseline = Arc::strong_count(&first_wakes);
+    let mut wait = pin!(latch.wait());
+
+    assert!(poll_with(wait.as_mut(), &first_waker).is_pending());
+    assert_eq!(Arc::strong_count(&first_wakes), baseline + 1);
+
+    assert!(poll_with(wait.as_mut(), &second_waker).is_pending());
+    assert_eq!(Arc::strong_count(&first_wakes), baseline);
+
+    latch.count_down();
+    assert_eq!(first_wakes.count(), 0);
+    assert_eq!(second_wakes.count(), 1);
+    assert!(poll_with(wait.as_mut(), &second_waker).is_ready());
+}
+
+#[test]
+fn waker_callbacks_can_reenter_the_latch() {
+    assert_completes_without_deadlock(|| {
+        let latch = Arc::new(Latch::new(2));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut cancelled = Box::pin(latch.wait());
+
+        for expected_drops in 0..2 {
+            let waker = waker_on_drop({
+                let latch = latch.clone();
+                let drops = drops.clone();
+                move || {
+                    assert!(poll_once(pin!(latch.wait())).is_pending());
+                    drops.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(poll_with(cancelled.as_mut(), &waker).is_pending());
+            drop(waker);
+            assert_eq!(drops.load(Ordering::Relaxed), expected_drops);
+        }
+
+        drop(cancelled);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_waker = waker_on_wake({
+            let latch = latch.clone();
+            let wakes = wakes.clone();
+            move || {
+                FutureExt::block_on(latch.wait());
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut waiter = pin!(latch.wait());
+        assert!(poll_with(waiter.as_mut(), &wake_waker).is_pending());
+
+        latch.arrive(2);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(poll_once(waiter.as_mut()).is_ready());
+    });
 }

@@ -24,8 +24,6 @@ use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Waker;
 use std::thread;
 
 use asyncband::blocking::FutureExt;
@@ -346,18 +344,16 @@ fn message_destructors_run_outside_the_channel_lock() {
 #[test]
 fn send_wakes_a_parked_receiver_exactly_once() {
     let (tx, mut rx) = unbounded();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, tracker) = WakeCounter::new();
     let mut recv = pin!(rx.recv());
 
-    assert!(recv.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv.as_mut(), &waker).is_pending());
 
     tx.send(42);
 
     assert_eq!(tracker.count(), 1);
     assert_eq!(
-        expect_ready(recv.as_mut().poll(&mut context)).as_deref(),
+        expect_ready(poll_with(recv.as_mut(), &waker)).as_deref(),
         Ok(&42)
     );
 }
@@ -365,13 +361,11 @@ fn send_wakes_a_parked_receiver_exactly_once() {
 #[test]
 fn cancelled_recv_releases_its_waker() {
     let (tx, mut rx) = unbounded::<()>();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&tracker);
-    let mut context = Context::from_waker(&waker);
     let mut recv = Box::pin(rx.recv());
 
-    assert!(recv.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv.as_mut(), &waker).is_pending());
     assert_eq!(Arc::strong_count(&tracker), baseline + 1);
 
     drop(recv);
@@ -402,22 +396,18 @@ fn cancelled_recv_cloned_leaves_the_cursor_unchanged() {
 fn dropping_a_woken_recv_keeps_another_receivers_waiter() {
     let (tx, mut rx1) = unbounded::<i32>();
     let mut rx2 = tx.subscribe();
-    let first = Arc::new(WakeCounter::default());
-    let waker = Waker::from(first.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, first) = WakeCounter::new();
     let mut recv1 = Box::pin(rx1.recv());
 
-    assert!(recv1.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv1.as_mut(), &waker).is_pending());
 
     tx.send(1);
     assert_eq!(first.count(), 1);
     assert_eq!(rx2.try_recv().as_deref(), Ok(&1));
 
-    let second = Arc::new(WakeCounter::default());
-    let waker = Waker::from(second.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, second) = WakeCounter::new();
     let mut recv2 = pin!(rx2.recv());
-    assert!(recv2.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv2.as_mut(), &waker).is_pending());
 
     // `recv1` was already woken, so dropping it must not release the slot `recv2` now owns.
     drop(recv1);
@@ -430,12 +420,10 @@ fn dropping_a_woken_recv_keeps_another_receivers_waiter() {
 fn parked_recv_wakes_when_the_last_sender_drops() {
     let (tx, mut rx) = unbounded::<()>();
     let extra = tx.clone();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, tracker) = WakeCounter::new();
     let mut recv = Box::pin(rx.recv());
 
-    assert!(recv.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv.as_mut(), &waker).is_pending());
 
     drop(tx);
     assert_eq!(tracker.count(), 0);
@@ -443,7 +431,7 @@ fn parked_recv_wakes_when_the_last_sender_drops() {
     drop(extra);
     assert_eq!(tracker.count(), 1);
     assert_eq!(
-        expect_ready(recv.as_mut().poll(&mut context)),
+        expect_ready(poll_with(recv.as_mut(), &waker)),
         Err(RecvError::Disconnected)
     );
     drop(recv);
@@ -454,18 +442,16 @@ fn parked_recv_wakes_when_the_last_sender_drops() {
 #[test]
 fn parked_recv_prefers_buffered_messages_over_disconnection() {
     let (tx, mut rx) = unbounded();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker);
-    let mut context = Context::from_waker(&waker);
+    let (waker, _) = WakeCounter::new();
     let mut recv = Box::pin(rx.recv());
 
-    assert!(recv.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv.as_mut(), &waker).is_pending());
 
     tx.send(7);
     drop(tx);
 
     assert_eq!(
-        expect_ready(recv.as_mut().poll(&mut context)).as_deref(),
+        expect_ready(poll_with(recv.as_mut(), &waker)).as_deref(),
         Ok(&7)
     );
     drop(recv);

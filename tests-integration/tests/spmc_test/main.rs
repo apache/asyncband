@@ -27,6 +27,7 @@ use asyncband::spmc::TryRecvError;
 use tests_integration::poll_once;
 
 // Public queue contracts. The other suites cover notifications, cancellation, and concurrency.
+mod bounded;
 mod concurrency;
 mod notification;
 
@@ -141,6 +142,25 @@ fn unbounded_receivers_compete_in_fifo_order_and_drain_after_sender_drop() {
         poll_once(pin!(competing.recv())),
         Poll::Ready(Err(RecvError::Disconnected))
     );
+}
+
+#[test]
+fn unbounded_backlog_keeps_order_across_partial_drains() {
+    // Large inline values make this backlog outgrow several storage segments.
+    let (mut sender, receiver) = spmc::unbounded();
+    let competing = receiver.clone();
+    (0..200u64).for_each(|value| sender.send([value; 128]).unwrap());
+    for value in (0..150).step_by(2) {
+        assert_eq!(receiver.try_recv(), Ok([value; 128]));
+        assert_eq!(competing.try_recv(), Ok([value + 1; 128]));
+    }
+    (200..400).for_each(|value| sender.send([value; 128]).unwrap());
+    drop(sender);
+    for value in 150..400 {
+        assert!(!competing.is_empty());
+        assert_eq!(receiver.try_recv(), Ok([value; 128]));
+    }
+    assert_eq!(competing.try_recv(), Err(TryRecvError::Disconnected));
 }
 
 #[test]

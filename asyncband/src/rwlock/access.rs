@@ -88,15 +88,6 @@ pub trait Owner {
     fn reader_permits(&self) -> usize;
 }
 
-/// Keeps a lock's semaphore alive while a token holds exclusive permits from it.
-pub trait ExclusiveOwner: Owner {
-    /// Returns the permit count corresponding to exclusive access.
-    fn writer_permits(&self) -> usize;
-
-    /// Returns the permit count released when downgrading exclusive access to one reader slot.
-    fn upgrade_permits(&self) -> usize;
-}
-
 /// Single-holder reservation queue with one spare permit for lock-free uncontended release.
 pub struct Reservation(Semaphore);
 
@@ -120,75 +111,41 @@ impl Owner for &Reservation {
     }
 }
 
-impl Owner for &LockState {
+/// Keeps the lock state alive for both shared and exclusive access.
+pub trait ExclusiveOwner {
+    fn lock_state(&self) -> &LockState;
+}
+
+impl<O: ExclusiveOwner> Owner for O {
     #[inline]
     fn semaphore(&self) -> &Semaphore {
-        LockState::semaphore(self)
+        self.lock_state().semaphore()
     }
 
     #[inline]
     fn reader_permits(&self) -> usize {
-        LockState::reader_permits(self)
+        self.lock_state().reader_permits()
     }
 }
 
 impl ExclusiveOwner for &LockState {
     #[inline]
-    fn writer_permits(&self) -> usize {
-        LockState::writer_permits(self)
-    }
-
-    #[inline]
-    fn upgrade_permits(&self) -> usize {
-        LockState::upgrade_permits(self)
-    }
-}
-
-impl<T: ?Sized> Owner for &RwLock<T> {
-    #[inline]
-    fn semaphore(&self) -> &Semaphore {
-        self.state.semaphore()
-    }
-
-    #[inline]
-    fn reader_permits(&self) -> usize {
-        self.state.reader_permits()
+    fn lock_state(&self) -> &LockState {
+        self
     }
 }
 
 impl<T: ?Sized> ExclusiveOwner for &RwLock<T> {
     #[inline]
-    fn writer_permits(&self) -> usize {
-        self.state.writer_permits()
-    }
-
-    #[inline]
-    fn upgrade_permits(&self) -> usize {
-        self.state.upgrade_permits()
-    }
-}
-
-impl<T: ?Sized> Owner for Arc<RwLock<T>> {
-    #[inline]
-    fn semaphore(&self) -> &Semaphore {
-        self.state.semaphore()
-    }
-
-    #[inline]
-    fn reader_permits(&self) -> usize {
-        self.state.reader_permits()
+    fn lock_state(&self) -> &LockState {
+        &self.state
     }
 }
 
 impl<T: ?Sized> ExclusiveOwner for Arc<RwLock<T>> {
     #[inline]
-    fn writer_permits(&self) -> usize {
-        self.state.writer_permits()
-    }
-
-    #[inline]
-    fn upgrade_permits(&self) -> usize {
-        self.state.upgrade_permits()
+    fn lock_state(&self) -> &LockState {
+        &self.state
     }
 }
 
@@ -219,7 +176,7 @@ impl<O: ExclusiveOwner> AccessToken for WriteAccess<O> {
 
     #[inline]
     fn permits(owner: &Self::Owner) -> usize {
-        owner.writer_permits()
+        owner.lock_state().writer_permits()
     }
 
     #[inline]
@@ -372,7 +329,8 @@ impl<O: ExclusiveOwner> WriteAccess<O> {
             .owner
             .take()
             .expect("write access token must own a lock");
-        owner.semaphore().release(owner.upgrade_permits());
+        let state = owner.lock_state();
+        state.semaphore().release(state.upgrade_permits());
         ReadAccess { owner }
     }
 }
@@ -400,7 +358,8 @@ impl<O: ExclusiveOwner> Drop for WriteAccess<O> {
     #[inline]
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
-            owner.semaphore().release(owner.writer_permits());
+            let state = owner.lock_state();
+            state.semaphore().release(state.writer_permits());
         }
     }
 }

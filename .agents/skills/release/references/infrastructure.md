@@ -23,11 +23,11 @@ Start with the failed workflow step or ATR operation, then check the correspondi
 
 ## Source composition
 
-For a blocked or failed compose run, check the `release` environment approval and the settings required by `.github/workflows/release-compose.yml`. For ATR authentication or key-recognition failures, compare the project's Trusted Publishing settings with `.asf.yaml` and confirm that the signing key is available in the project's [KEYS](https://downloads.apache.org/incubator/asyncband/KEYS). See [ATR Trusted Publishing](https://releases.apache.org/docs/trusted-publishing).
+For a blocked or failed compose run, check the `release` environment approval and the settings required by `.github/workflows/release-compose.yml`. For ATR authentication or key-recognition failures, compare the project's Trusted Publishing settings with `.asf.yaml` and confirm that the signing key is available in the project's [KEYS](https://downloads.apache.org/asyncband/KEYS). See [ATR Trusted Publishing](https://releases.apache.org/docs/trusted-publishing).
 
 ## ATR voting and publication
 
-Check Asyncband's podling status and voting settings in ATR, and compare its synchronized settings with `.asf.yaml`. For publication failures, inspect Finish's result and the destination `https://dist.apache.org/repos/dist/release/incubator/asyncband/${VERSION}/`. Published files propagate to `https://downloads.apache.org/incubator/asyncband/${VERSION}/`. See [ATR publication](https://releases.apache.org/docs/promoting-to-release).
+Check Asyncband's committee status and voting settings in ATR, and compare its synchronized settings with `.asf.yaml`. For publication failures, inspect Finish's result and the destination `https://dist.apache.org/repos/dist/release/asyncband/${VERSION}/`. Published files propagate to `https://downloads.apache.org/asyncband/${VERSION}/`. See [ATR publication](https://releases.apache.org/docs/promoting-to-release).
 
 ## crates.io publication
 

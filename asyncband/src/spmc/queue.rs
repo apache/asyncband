@@ -25,6 +25,7 @@ use std::task::Waker;
 use crate::internal::mutex::Mutex;
 use crate::internal::register_waker;
 use crate::internal::retry_waiter::RetryWaiter;
+use crate::internal::segmented_queue::SegmentedQueue;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 use crate::spmc::RecvError;
@@ -40,7 +41,7 @@ pub struct Shared<T> {
 /// transition and the task it wakes are decided together. Wake callbacks and waker or value
 /// destructors run outside the lock, because they may reenter the queue.
 struct State<T> {
-    values: VecDeque<T>,
+    values: SegmentedQueue<T>,
     capacity: Option<usize>,
     sender_alive: bool,
     receivers: usize,
@@ -56,13 +57,18 @@ impl<T> State<T> {
 
     /// Queues a value and selects a waiting receiver's waker.
     fn push(&mut self, value: T) -> Option<Waker> {
-        self.values.push_back(value);
+        self.values.push(value);
         self.recv_waiters.notify_one()
     }
 
     /// Takes the next value and wakes the blocked sender, if any.
-    fn pop(&mut self) -> Result<(T, Option<Waker>), TryRecvError> {
-        if let Some(value) = self.values.pop_front() {
+    ///
+    /// Drop `retired` storage after unlocking.
+    fn pop(
+        &mut self,
+        retired: &mut Option<VecDeque<T>>,
+    ) -> Result<(T, Option<Waker>), TryRecvError> {
+        if let Some(value) = self.values.pop(retired) {
             // Unbounded queues never block the sender, so `send_waker` is always `None`.
             Ok((value, self.send_waker.take()))
         } else if !self.sender_alive {
@@ -85,7 +91,7 @@ impl<T> Shared<T> {
     fn new(capacity: Option<usize>) -> Self {
         Self {
             state: Mutex::new(State {
-                values: VecDeque::new(),
+                values: SegmentedQueue::new(),
                 capacity,
                 sender_alive: true,
                 receivers: 1,
@@ -131,7 +137,10 @@ impl<T> Shared<T> {
             if state.receivers != 0 {
                 return;
             }
-            (mem::take(&mut state.values), state.send_waker.take())
+            (
+                mem::replace(&mut state.values, SegmentedQueue::new()),
+                state.send_waker.take(),
+            )
         };
         // Notify a blocked sender before destroying buffered values, whose destructors may panic.
         if let Some(waker) = waker {
@@ -155,18 +164,6 @@ impl<T> Shared<T> {
             waker.wake();
         }
         Ok(())
-    }
-
-    pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
-        let value = match self.try_send(value) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
-            Err(TrySendError::Full(value)) => value,
-        };
-        match self.reserve().await {
-            Ok(()) => self.send_reserved(value),
-            Err(_) => Err(SendError::new(value)),
-        }
     }
 
     pub fn try_reserve(&self) -> Result<(), TrySendError<()>> {
@@ -207,7 +204,8 @@ impl<T> Shared<T> {
     }
 
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        let (value, waker) = self.state.lock().pop()?;
+        let mut storage = None;
+        let (value, waker) = self.state.lock().pop(&mut storage)?;
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -279,12 +277,13 @@ struct Recv<'a, T> {
 
 impl<T> Recv<'_, T> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        let mut storage = None;
         let mut state = self.shared.state.lock();
         if !state.sender_alive {
             // Buffered values remain readable after the waiter storage has been detached.
             self.waiter = None;
         }
-        let outcome = match state.pop() {
+        let outcome = match state.pop(&mut storage) {
             Ok(popped) => Ok(popped),
             Err(TryRecvError::Disconnected) => Err(RecvError::Disconnected),
             Err(TryRecvError::Empty) => {

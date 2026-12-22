@@ -48,9 +48,9 @@ pub struct MappedRwLockWriteGuard<'a, T: ?Sized> {
     variance: PhantomData<&'a mut T>,
 }
 
-// SAFETY: A `&MappedRwLockWriteGuard` can be safely shared between threads because it provides
-// exclusive access to the data, and the `T: Send + Sync` bound prevents data races.
-unsafe impl<T: ?Sized + Send + Sync> Sync for MappedRwLockWriteGuard<'_, T> {}
+// SAFETY: `&MappedRwLockWriteGuard<'_, T>` yields only `&T`, so sharing it across threads is safe
+// when `T: Sync`.
+unsafe impl<T: ?Sized + Sync> Sync for MappedRwLockWriteGuard<'_, T> {}
 
 // SAFETY: `MappedRwLockWriteGuard` owns the lock and can be safely sent to another thread.
 // The `T: Send` bound ensures that the data can be safely accessed by the new thread,

@@ -16,16 +16,16 @@
 // under the License.
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::future::poll_fn;
 use std::mem;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
+use crate::internal::grant_waiter::GrantWaiter;
 use crate::internal::mutex::Mutex;
 use crate::internal::retry_waiter::RetryWaiter;
-use crate::internal::update_waker;
+use crate::internal::segmented_queue::SegmentedQueue;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 use crate::mpmc::RecvError;
@@ -41,14 +41,14 @@ pub struct Shared<T> {
 /// waiter it selects are decided together. Wake callbacks and waker or value destructors run
 /// outside the lock, because they may reenter the queue.
 struct State<T> {
-    values: VecDeque<T>,
+    values: SegmentedQueue<T>,
     // None is an unbounded queue. In a bounded queue, each slot belongs to available,
     // a queued value, a Permit, or a detached waiter with a grant.
     available: Option<usize>,
     senders: usize,
     receivers: usize,
     recv_waiters: WaitList<RetryWaiter>,
-    send_waiters: WaitList<SendWaiter>,
+    send_waiters: WaitList<GrantWaiter>,
 }
 
 impl<T> State<T> {
@@ -85,56 +85,24 @@ impl<T> State<T> {
 
     /// Queues a value and selects a waiting receiver's waker.
     fn push(&mut self, value: T) -> Option<Waker> {
-        self.values.push_back(value);
+        self.values.push(value);
         self.recv_waiters.notify_one()
     }
 
     /// Takes the next value and grants its capacity to the first waiting operation.
-    fn pop(&mut self) -> Result<(T, Option<Waker>), TryRecvError> {
-        if let Some(value) = self.values.pop_front() {
+    ///
+    /// Drop `retired` storage after unlocking.
+    fn pop(
+        &mut self,
+        retired: &mut Option<VecDeque<T>>,
+    ) -> Result<(T, Option<Waker>), TryRecvError> {
+        if let Some(value) = self.values.pop(retired) {
             Ok((value, self.release()))
         } else if self.senders == 0 {
             Err(TryRecvError::Disconnected)
         } else {
             Err(TryRecvError::Empty)
         }
-    }
-}
-
-/// A grant assigns capacity to a detached waiter node until its future claims or releases it.
-enum SendWaiter {
-    Waiting(Waker),
-    Granted,
-}
-
-impl WaitList<SendWaiter> {
-    /// Registers an operation waiting for capacity or refreshes its waker without losing its place.
-    #[must_use = "drop the replaced waker after releasing the queue lock"]
-    fn register_waiter(&mut self, id: &mut Option<WaiterId>, current: &Waker) -> Option<Waker> {
-        if let Some(queued) = *id {
-            let SendWaiter::Waiting(waker) = self.waiter_mut(queued) else {
-                unreachable!("a granted waiter must be claimed before registration");
-            };
-            return update_waker(waker, current);
-        }
-        *id = Some(self.push_back(SendWaiter::Waiting(current.clone())));
-        None
-    }
-
-    fn grant_one(&mut self) -> Option<Waker> {
-        let (_, waiter) = self.unlink_first_waiter()?;
-        let SendWaiter::Waiting(waker) = mem::replace(waiter, SendWaiter::Granted) else {
-            unreachable!("only waiting operations remain linked");
-        };
-        Some(waker)
-    }
-
-    fn take_waiting_waker(&mut self) -> Option<Waker> {
-        let (id, _) = self.unlink_first_waiter()?;
-        let SendWaiter::Waiting(waker) = self.remove_unlinked_waiter(id) else {
-            unreachable!("only waiting operations remain linked");
-        };
-        Some(waker)
     }
 }
 
@@ -150,7 +118,7 @@ impl<T> Shared<T> {
     fn new(capacity: Option<usize>) -> Self {
         Self {
             state: Mutex::new(State {
-                values: VecDeque::new(),
+                values: SegmentedQueue::new(),
                 available: capacity,
                 senders: 1,
                 receivers: 1,
@@ -192,7 +160,7 @@ impl<T> Shared<T> {
                 return;
             }
             (
-                mem::take(&mut state.values),
+                mem::replace(&mut state.values, SegmentedQueue::new()),
                 mem::replace(&mut state.send_waiters, WaitList::new()),
             )
         };
@@ -233,24 +201,11 @@ impl<T> Shared<T> {
         Ok(())
     }
 
-    pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
-        let value = match self.try_send(value) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
-            Err(TrySendError::Full(value)) => value,
-        };
-        match self.reserve().await {
-            Ok(permit) => permit.send(value),
-            Err(_) => Err(SendError::new(value)),
-        }
+    pub fn try_reserve(&self) -> Result<(), TrySendError<()>> {
+        self.state.lock().acquire()
     }
 
-    pub fn try_reserve(&self) -> Result<Permit<'_, T>, TrySendError<()>> {
-        self.state.lock().acquire()?;
-        Ok(Permit { shared: self })
-    }
-
-    pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>> {
+    pub async fn reserve(&self) -> Result<(), SendError<()>> {
         let mut reserve = Reserve {
             shared: self,
             waiter: None,
@@ -258,8 +213,30 @@ impl<T> Shared<T> {
         poll_fn(|cx| reserve.poll(cx)).await
     }
 
+    pub fn send_reserved(&self, value: T) -> Result<(), SendError<T>> {
+        let waker = {
+            let mut state = self.state.lock();
+            if state.receivers == 0 {
+                return Err(SendError::new(value));
+            }
+            state.push(value)
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    pub fn release_reserved(&self) {
+        let waker = self.state.lock().release();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        let (value, waker) = self.state.lock().pop()?;
+        let mut storage = None;
+        let (value, waker) = self.state.lock().pop(&mut storage)?;
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -280,89 +257,28 @@ impl<T> Shared<T> {
     }
 }
 
-/// Capacity reserved for one value on a bounded MPMC queue.
-///
-/// A permit does not keep any receiver alive or claim message order. Dropping it without sending
-/// passes its capacity to the next waiting sender or makes it available again.
-#[must_use = "dropping the permit releases its reserved capacity"]
-pub struct Permit<'a, T> {
-    shared: &'a Shared<T>,
-}
-
-impl<T> fmt::Debug for Permit<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Permit").finish_non_exhaustive()
-    }
-}
-
-impl<T> Permit<'_, T> {
-    /// Publishes a value using this reserved capacity without waiting for space.
-    ///
-    /// This consumes the permit, including when sending fails.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] containing the unsent value if all receivers have been dropped.
-    pub fn send(self, value: T) -> Result<(), SendError<T>> {
-        let waker = {
-            let mut state = self.shared.state.lock();
-            if state.receivers == 0 {
-                return Err(SendError::new(value));
-            }
-            let waker = state.push(value);
-            // The queued value now owns this capacity.
-            mem::forget(self);
-            waker
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        Ok(())
-    }
-}
-
-impl<T> Drop for Permit<'_, T> {
-    fn drop(&mut self) {
-        let waker = self.shared.state.lock().release();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
 struct Reserve<'a, T> {
     shared: &'a Shared<T>,
     waiter: Option<WaiterId>,
 }
 
-impl<'a, T> Reserve<'a, T> {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Permit<'a, T>, SendError<()>>> {
+impl<T> Reserve<'_, T> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SendError<()>>> {
         let mut state = self.shared.state.lock();
         // The last receiver may have dropped while this reservation was waiting or granted.
         if state.receivers == 0 {
             self.waiter = None;
             return Poll::Ready(Err(SendError::new(())));
         }
-        // A previous poll queued this reservation; a released slot may now belong to it.
-        if let Some(id) = self.waiter {
-            if matches!(state.send_waiters.waiter_mut(id), SendWaiter::Granted) {
-                let retired = state.send_waiters.remove_unlinked_waiter(id);
-                self.waiter = None;
-                drop(state);
-                drop(retired);
-                return Poll::Ready(Ok(Permit {
-                    shared: self.shared,
-                }));
-            }
-        } else if state.has_capacity() {
+        if state.send_waiters.claim_grant(&mut self.waiter) {
+            return Poll::Ready(Ok(()));
+        }
+        if self.waiter.is_none() && state.has_capacity() {
             // This reservation has not queued yet and can claim unassigned capacity immediately.
             if let Some(available) = &mut state.available {
                 *available -= 1;
             }
-            drop(state);
-            return Poll::Ready(Ok(Permit {
-                shared: self.shared,
-            }));
+            return Poll::Ready(Ok(()));
         }
         // Otherwise, wait for a slot or refresh the waker of the queued reservation.
         let retired = state
@@ -386,7 +302,7 @@ impl<T> Drop for Reserve<'_, T> {
             }
             let retired = state.send_waiters.remove(id);
             // A grant already owns a slot, so returning it does not require a capacity check.
-            let waker = if matches!(retired, SendWaiter::Granted) {
+            let waker = if matches!(retired, GrantWaiter::Granted) {
                 state.release()
             } else {
                 None
@@ -407,12 +323,13 @@ struct Recv<'a, T> {
 
 impl<T> Recv<'_, T> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        let mut storage = None;
         let mut state = self.shared.state.lock();
         if state.senders == 0 {
             // Buffered values remain readable after the waiter storage has been detached.
             self.waiter = None;
         }
-        let outcome = match state.pop() {
+        let outcome = match state.pop(&mut storage) {
             Ok(popped) => Ok(popped),
             Err(TryRecvError::Disconnected) => Err(RecvError::Disconnected),
             Err(TryRecvError::Empty) => {

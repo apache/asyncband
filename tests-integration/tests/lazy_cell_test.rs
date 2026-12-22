@@ -20,19 +20,26 @@ use std::future::Ready;
 use std::future::pending;
 use std::future::poll_fn;
 use std::future::ready;
+use std::marker::PhantomPinned;
+use std::mem;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::pin::Pin;
 use std::pin::pin;
+use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Context;
 use std::task::Poll;
+use std::thread;
 
 use asyncband::once::LazyCell;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
+use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
 use tokio::sync::Notify;
@@ -175,68 +182,40 @@ async fn from_future_cancellation_preserves_the_same_future() {
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn unrelated_unwind_does_not_poison_pending_attempt() {
-    let started = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    let lazy = Arc::new(LazyCell::new({
-        let started = started.clone();
-        let resume = resume.clone();
-        move || {
-            Box::pin(async move {
-                started.notify_one();
-                resume.notified().await;
-                42
-            })
-        }
-    }));
-
-    let task = {
-        let lazy = lazy.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = LazyCell::force(&lazy) => {}
-                _ = async {
-                    started.notified().await;
-                    panic!("unrelated panic");
-                } => {}
-            }
-        })
-    };
-    assert!(task.await.unwrap_err().is_panic());
-
-    resume.notify_one();
-    assert_eq!(LazyCell::force(&lazy).await, &42);
+fn ready_on_second_poll() -> impl Future<Output = u32> {
+    let mut next = Poll::Pending;
+    poll_fn(move |_| mem::replace(&mut next, Poll::Ready(42)))
 }
 
-#[tokio::test]
-async fn dropping_cell_drops_suspended_attempt() {
-    let held = Arc::new(());
-    let weak = Arc::downgrade(&held);
-    let started = Arc::new(Notify::new());
-    let lazy = Arc::new(LazyCell::new({
-        let started = started.clone();
-        move || {
-            Box::pin(async move {
-                started.notify_one();
-                pending::<()>().await;
-                drop(held);
-                42
-            })
-        }
+#[test]
+fn unrelated_unwind_does_not_poison_pending_attempt() {
+    let lazy = LazyCell::new(ready_on_second_poll);
+    let mut force = Box::pin(LazyCell::force(&lazy));
+    assert!(poll_once(force.as_mut()).is_pending());
+
+    let result = catch_unwind(AssertUnwindSafe(move || {
+        let _pending = force;
+        panic!("unrelated panic");
     }));
+    assert!(result.is_err());
 
-    let task = {
-        let lazy = lazy.clone();
-        tokio::spawn(async move { *LazyCell::force(&lazy).await })
-    };
-    started.notified().await;
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(poll_once(pin!(LazyCell::force(&lazy))), Poll::Ready(&42));
+}
 
-    drop(Arc::try_unwrap(lazy).ok().unwrap());
-    assert!(weak.upgrade().is_none());
+#[test]
+fn dropping_cell_drops_suspended_attempt() {
+    let resource = Rc::new(());
+    let lazy = LazyCell::new(|| {
+        Box::pin(async {
+            let _held = Rc::clone(&resource);
+            pending::<()>().await;
+        })
+    });
+
+    assert!(poll_once(pin!(LazyCell::force(&lazy))).is_pending());
+    assert_eq!(Rc::strong_count(&resource), 2);
+    drop(lazy);
+    assert_eq!(Rc::strong_count(&resource), 1);
 }
 
 #[tokio::test]
@@ -257,123 +236,74 @@ async fn result_is_cached_as_the_value() {
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
-async fn initializer_poll_panic_permanently_poisons_cell() {
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let lazy = Arc::new(LazyCell::new({
-        let attempts = attempts.clone();
-        move || {
-            Box::pin(async move {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                panic!("initializer panic");
-            })
-        }
-    }));
-
-    let first = {
-        let lazy = lazy.clone();
-        tokio::spawn(async move {
-            let _ = LazyCell::force(&lazy).await;
-        })
-    };
-    assert!(first.await.unwrap_err().is_panic());
-    assert_eq!(LazyCell::get(&lazy), None);
-
-    let second = {
-        let lazy = lazy.clone();
-        tokio::spawn(async move {
-            let _ = LazyCell::force(&lazy).await;
-        })
-    };
-    assert!(second.await.unwrap_err().is_panic());
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
-
-    let mut lazy = Arc::try_unwrap(lazy).ok().unwrap();
-    let third = tokio::spawn(async move {
-        let _ = LazyCell::force_mut(&mut lazy).await;
-    });
-    assert!(third.await.unwrap_err().is_panic());
+#[track_caller]
+fn assert_panics_on_poll(future: impl Future) {
+    let mut future = pin!(future);
+    assert!(catch_unwind(AssertUnwindSafe(|| poll_once(future.as_mut()))).is_err());
 }
 
-#[tokio::test]
-async fn completed_future_drop_panic_permanently_poisons_cell() {
-    let lazy = Arc::new(LazyCell::new(|| {
+#[test]
+fn initializer_poll_panic_permanently_poisons_cell() {
+    let attempts = Cell::new(0);
+    let mut lazy = LazyCell::new(|| {
+        poll_fn(|_| -> Poll<u32> {
+            attempts.set(attempts.get() + 1);
+            panic!("initializer panic");
+        })
+    });
+
+    assert_panics_on_poll(LazyCell::force(&lazy));
+    assert_eq!(LazyCell::get(&lazy), None);
+    assert_panics_on_poll(LazyCell::force(&lazy));
+    assert_panics_on_poll(LazyCell::force_mut(&mut lazy));
+    assert_eq!(attempts.get(), 1);
+}
+
+#[test]
+fn completed_future_drop_panic_permanently_poisons_cell() {
+    let lazy = LazyCell::new(|| {
         let guard = DropPanic;
         poll_fn(move |_| {
             let _ = &guard;
             Poll::Ready(42)
         })
-    }));
+    });
 
-    let first = {
-        let lazy = lazy.clone();
-        tokio::spawn(async move {
-            let _ = LazyCell::force(&lazy).await;
-        })
-    };
-    assert!(first.await.unwrap_err().is_panic());
+    assert_panics_on_poll(LazyCell::force(&lazy));
     assert_eq!(LazyCell::get(&lazy), None);
-
-    let second = tokio::spawn(async move {
-        let _ = LazyCell::force(&lazy).await;
-    });
-    assert!(second.await.unwrap_err().is_panic());
+    assert_panics_on_poll(LazyCell::force(&lazy));
 }
 
-#[tokio::test]
-async fn initializer_creation_panic_permanently_poisons_cell() {
-    let lazy = Arc::new(LazyCell::new(|| -> Ready<u32> {
-        panic!("initializer creation panic")
-    }));
+#[test]
+fn initializer_creation_panic_permanently_poisons_cell() {
+    let lazy = LazyCell::new(|| -> Ready<u32> { panic!("initializer creation panic") });
 
-    let first = {
-        let lazy = lazy.clone();
-        tokio::spawn(async move {
-            let _ = LazyCell::force(&lazy).await;
-        })
-    };
-    assert!(first.await.unwrap_err().is_panic());
-
-    let second = tokio::spawn(async move {
-        let _ = LazyCell::force(&lazy).await;
-    });
-    assert!(second.await.unwrap_err().is_panic());
+    assert_panics_on_poll(LazyCell::force(&lazy));
+    assert_eq!(LazyCell::get(&lazy), None);
+    assert_panics_on_poll(LazyCell::force(&lazy));
 }
 
-#[tokio::test]
-async fn force_mut_resumes_a_started_attempt() {
-    let started = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    let lazy = Arc::new(LazyCell::new({
-        let started = started.clone();
-        let resume = resume.clone();
-        move || {
-            Box::pin(async move {
-                started.notify_one();
-                resume.notified().await;
-                42
-            })
-        }
-    }));
+#[test]
+fn force_mut_resumes_a_started_attempt() {
+    let mut lazy = LazyCell::new(ready_on_second_poll);
+    assert!(poll_once(pin!(LazyCell::force(&lazy))).is_pending());
 
-    let task = {
-        let lazy = lazy.clone();
-        tokio::spawn(async move {
-            let _ = LazyCell::force(&lazy).await;
-        })
-    };
-    started.notified().await;
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-
-    let mut lazy = Arc::try_unwrap(lazy).ok().unwrap();
-    resume.notify_one();
-    *LazyCell::force_mut(&mut lazy).await += 1;
+    *expect_ready(poll_once(pin!(LazyCell::force_mut(&mut lazy)))) += 1;
     assert_eq!(LazyCell::get(&lazy), Some(&43));
 }
 
 #[tokio::test]
 async fn value_constructors_support_local_and_const_values() {
+    struct ConstReady(u32);
+
+    impl Future for ConstReady {
+        type Output = u32;
+
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> {
+            Poll::Ready(self.0)
+        }
+    }
+
     let lazy = LazyCell::<u32, Ready<u32>>::default();
     assert_eq!(LazyCell::force(&lazy).await, &0);
 
@@ -382,6 +312,9 @@ async fn value_constructors_support_local_and_const_values() {
 
     let lazy = const { LazyCell::from_value(42) };
     assert_eq!(LazyCell::get(&lazy), Some(&42));
+
+    let lazy = const { LazyCell::from_future(ConstReady(42)) };
+    assert_eq!(LazyCell::force(&lazy).await, &42);
 }
 
 #[tokio::test]
@@ -522,4 +455,61 @@ fn paused_head_waiter_does_not_block_completion_or_poisoning() {
             .is_err()
         );
     });
+}
+
+struct AddressSensitiveFuture {
+    address: Cell<usize>,
+    #[expect(
+        dead_code,
+        reason = "opts out of Unpin so the future cannot be moved after pinning"
+    )]
+    pin: PhantomPinned,
+}
+
+impl AddressSensitiveFuture {
+    fn new() -> Self {
+        Self {
+            address: Cell::new(0),
+            pin: PhantomPinned,
+        }
+    }
+}
+
+impl Future for AddressSensitiveFuture {
+    type Output = i32;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_ref().get_ref();
+        let current = ptr::from_ref(this).addr();
+        let first = this.address.get();
+        if first == 0 {
+            this.address.set(current);
+            Poll::Pending
+        } else {
+            assert_eq!(first, current);
+            Poll::Ready(42)
+        }
+    }
+}
+
+#[test]
+fn lazy_cell_resumes_a_pinned_attempt_in_place() {
+    let lazy = Arc::pin(LazyCell::from_future(AddressSensitiveFuture::new()));
+
+    let mut first = Box::pin(LazyCell::force_pin(lazy.as_ref()));
+    assert!(poll_once(first.as_mut()).is_pending());
+
+    let mut queued = Box::pin(LazyCell::force_pin(lazy.as_ref()));
+    assert!(poll_once(queued.as_mut()).is_pending());
+    drop(first);
+
+    thread::scope(|scope| {
+        let published = scope
+            .spawn(move || {
+                assert_eq!(poll_once(queued.as_mut()), Poll::Ready(&42));
+            })
+            .join();
+        published.unwrap();
+    });
+    assert_eq!(LazyCell::get(&lazy), Some(&42));
 }

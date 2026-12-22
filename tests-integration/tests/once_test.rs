@@ -22,6 +22,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use asyncband::once::Once;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::expect_ready;
 use tests_integration::poll_once;
@@ -206,4 +207,28 @@ fn cancelled_leader_hands_off_fifo_without_waking_observers() {
     expect_ready(poll_with(fourth.as_mut(), &fourth_waker));
     assert_eq!(observer_wakes.count(), 1);
     expect_ready(poll_with(observer.as_mut(), &observer_waker));
+}
+
+#[test]
+fn cancelling_an_observer_preserves_an_unclaimed_initializer_grant() {
+    let once = Once::new();
+    let mut observer = TestTask::new(once.wait());
+    let mut leader = TestTask::new(once.call_once(async || pending::<()>().await));
+    let mut granted = TestTask::new(once.call_once(async || unreachable!()));
+    assert!(observer.poll().is_pending());
+    assert!(leader.poll().is_pending());
+    assert!(granted.poll().is_pending());
+    drop(leader);
+    assert!(granted.is_woken());
+
+    // The grant still occupies an overflow slot even though the queue is now empty.
+    drop(observer);
+    let mut next = TestTask::new(once.call_once(async || {}));
+    assert!(next.poll().is_pending());
+    assert!(!next.is_woken());
+
+    drop(granted);
+    assert!(next.is_woken());
+    expect_ready(next.poll());
+    assert!(once.is_completed());
 }

@@ -17,9 +17,12 @@
 
 //! Coalesce concurrent work that uses the same key.
 //!
-//! While work for a key is in flight, later callers wait and clone its successful value. A
-//! completed value is not cached: the entry is removed when the work succeeds, so a non-overlapping
-//! later call executes its own function.
+//! While work for a key is in flight, later callers wait for its successful value. Each caller
+//! moves the value out without cloning when no other caller still holds a reference to the
+//! completed entry. Otherwise, it returns a clone of the completed value.
+//!
+//! The entry is removed when the work succeeds, so a non-overlapping later call executes its
+//! own function.
 //!
 //! If the active call is cancelled or panics, a waiting caller may run its own function. `try_work`
 //! also lets a waiter retry after the active function returns an error. Use `OnceMap` instead when
@@ -33,9 +36,6 @@ use std::hash::Hash;
 use std::hash::RandomState;
 
 use crate::internal::coalesce::EntryTable;
-
-#[cfg(test)]
-mod tests;
 
 /// A namespace that coalesces concurrent work by key.
 ///
@@ -88,7 +88,10 @@ where
         }
     }
 
-    /// Returns a clone of the shared computation's value for `key`.
+    /// Returns the shared computation's value for `key`.
+    ///
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// completed entry. Otherwise, returns a clone of the completed value.
     ///
     /// Callers that join the same in-flight entry share its successful result. Once `func`
     /// completes successfully, the entry is removed so later calls can start new work.
@@ -114,58 +117,25 @@ where
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    /// use std::sync::atomic::AtomicUsize;
-    /// use std::sync::atomic::Ordering;
-    ///
     /// use asyncband::singleflight::Group;
     /// use tokio::sync::oneshot;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// let group = Arc::new(Group::new());
-    /// let runs = Arc::new(AtomicUsize::new(0));
-    /// let (started_tx, started_rx) = oneshot::channel();
-    /// let (release_tx, release_rx) = oneshot::channel();
+    /// let group = Group::new();
+    /// let (publish, value) = oneshot::channel();
     ///
-    /// let leader = {
-    ///     let group = group.clone();
-    ///     let runs = runs.clone();
-    ///     tokio::spawn(async move {
-    ///         group
-    ///             .work("manifest", || async move {
-    ///                 runs.fetch_add(1, Ordering::SeqCst);
-    ///                 started_tx.send(()).unwrap();
-    ///                 release_rx.await.unwrap();
-    ///                 "v1"
-    ///             })
-    ///             .await
-    ///     })
-    /// };
+    /// // Poll both calls before publishing so the second joins the first.
+    /// let (first, second, ()) = tokio::join!(
+    ///     biased;
+    ///     group.work("manifest", async || value.await.unwrap()),
+    ///     group.work("manifest", async || "unused"),
+    ///     async { publish.send("v1").unwrap() },
+    /// );
+    /// assert_eq!(first, "v1");
+    /// assert_eq!(second, "v1");
     ///
-    /// started_rx.await.unwrap();
-    ///
-    /// let follower = {
-    ///     let group = group.clone();
-    ///     let runs = runs.clone();
-    ///     tokio::spawn(async move {
-    ///         group
-    ///             .work("manifest", || async move {
-    ///                 runs.fetch_add(1, Ordering::SeqCst);
-    ///                 "unused"
-    ///             })
-    ///             .await
-    ///     })
-    /// };
-    ///
-    /// tokio::task::yield_now().await;
-    /// release_tx.send(()).unwrap();
-    ///
-    /// assert_eq!(leader.await.unwrap(), "v1");
-    /// assert_eq!(follower.await.unwrap(), "v1");
-    /// assert_eq!(runs.load(Ordering::SeqCst), 1);
-    ///
-    /// assert_eq!(group.work("manifest", || async { "v2" }).await, "v2");
+    /// assert_eq!(group.work("manifest", async || "v2").await, "v2");
     /// # }
     /// ```
     pub async fn work<F>(&self, key: K, func: F) -> V
@@ -180,7 +150,10 @@ where
         }
     }
 
-    /// Returns a clone of the shared computation's value for `key`.
+    /// Returns the shared computation's value for `key`.
+    ///
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// completed entry. Otherwise, returns a clone of the completed value.
     ///
     /// Callers that join the same in-flight entry share its successful result. Once `func`
     /// completes successfully, the entry is removed so later calls can start new work.
@@ -211,46 +184,23 @@ where
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    ///
     /// use asyncband::singleflight::Group;
     /// use tokio::sync::oneshot;
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// let group = Arc::new(Group::new());
-    /// let (started_tx, started_rx) = oneshot::channel();
-    /// let (release_tx, release_rx) = oneshot::channel();
+    /// let group = Group::new();
+    /// let (finish, result) = oneshot::channel();
     ///
-    /// let leader = {
-    ///     let group = group.clone();
-    ///     tokio::spawn(async move {
-    ///         group
-    ///             .try_work("manifest", || async move {
-    ///                 started_tx.send(()).unwrap();
-    ///                 release_rx.await.unwrap();
-    ///                 Err::<&str, &str>("transient")
-    ///             })
-    ///             .await
-    ///     })
-    /// };
-    ///
-    /// started_rx.await.unwrap();
-    ///
-    /// let follower = {
-    ///     let group = group.clone();
-    ///     tokio::spawn(async move {
-    ///         group
-    ///             .try_work("manifest", || async { Ok::<&str, &str>("recovered") })
-    ///             .await
-    ///     })
-    /// };
-    ///
-    /// tokio::task::yield_now().await;
-    /// release_tx.send(()).unwrap();
-    ///
-    /// assert_eq!(leader.await.unwrap(), Err("transient"));
-    /// assert_eq!(follower.await.unwrap(), Ok("recovered"));
+    /// // Let the second call join before the first returns an error.
+    /// let (first, second, ()) = tokio::join!(
+    ///     biased;
+    ///     group.try_work("manifest", async || result.await.unwrap()),
+    ///     group.try_work("manifest", async || Ok::<_, &str>("recovered")),
+    ///     async { finish.send(Err("transient")).unwrap() },
+    /// );
+    /// assert_eq!(first, Err("transient"));
+    /// assert_eq!(second, Ok("recovered"));
     /// # }
     /// ```
     pub async fn try_work<E, F>(&self, key: K, func: F) -> Result<V, E>
@@ -258,16 +208,20 @@ where
         F: AsyncFnOnce() -> Result<V, E>,
     {
         let guard = self.table.get_or_insert(key);
-        let entry = guard.entry();
-        Ok(entry
+        guard
+            .entry()
             .cell
             .get_or_try_init(async || {
                 let result = func().await?;
-                self.table.remove_if_current(entry);
+                self.table.remove_if_current(guard.entry());
                 Ok(result)
             })
-            .await?
-            .clone())
+            .await?;
+
+        Ok(guard
+            .into_entry()
+            .into_value()
+            .expect("completed singleflight entry must contain a value"))
     }
 
     /// Detaches any in-flight entry for `key` from the group.

@@ -22,6 +22,7 @@ use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -416,5 +417,65 @@ fn bounded_completed_receives_free_exact_capacity_under_concurrent_try_sends() {
                 });
             }
         });
+    }
+}
+
+#[test]
+fn bounded_dropped_granted_permit_synchronizes_slot_reuse() {
+    let target_reuses = if cfg!(miri) { 2 } else { 64 };
+    let mut reuses = 0;
+    while reuses < target_reuses {
+        let (tx, mut rx) = mpsc::bounded::<u64>(1);
+        tx.try_send(10).unwrap();
+
+        let waiter_registered = &AtomicBool::new(false);
+        let recv_done = &AtomicBool::new(false);
+        let permit_dropped = &AtomicBool::new(false);
+
+        let sent = thread::scope(|scope| {
+            let tx_waiter = tx.clone();
+            let waiter = scope.spawn(move || {
+                let mut reserve = pin!(tx_waiter.reserve());
+                assert!(poll_once(reserve.as_mut()).is_pending());
+                waiter_registered.store(true, Ordering::Release);
+                while !recv_done.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                let Poll::Ready(Ok(permit)) = poll_once(reserve.as_mut()) else {
+                    panic!("receiver must grant capacity directly to the queued waiter");
+                };
+                drop(permit);
+                // Use `Relaxed` so the test introduces no happens-before edge to the reusing
+                // sender.
+                permit_dropped.store(true, Ordering::Relaxed);
+            });
+
+            let receiver = scope.spawn(|| {
+                while !waiter_registered.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                assert_eq!(rx.try_recv(), Ok(10));
+                recv_done.store(true, Ordering::Release);
+            });
+
+            let tx_reuser = tx.clone();
+            let reuser = scope.spawn(move || {
+                while !permit_dropped.load(Ordering::Relaxed) {
+                    thread::yield_now();
+                }
+                // One attempt keeps the fast path from syncing via a prior `try_acquire_slow`
+                // retry.
+                tx_reuser.try_send(20).is_ok()
+            });
+
+            waiter.join().unwrap();
+            receiver.join().unwrap();
+            reuser.join().unwrap()
+        });
+
+        if sent {
+            assert_eq!(rx.try_recv(), Ok(20));
+            reuses += 1;
+        }
     }
 }

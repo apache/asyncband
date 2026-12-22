@@ -17,31 +17,17 @@
 
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::Wake;
-use std::task::Waker;
 
 use asyncband::condvar::Condvar;
 use asyncband::mutex::Mutex;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
+use tests_integration::waker_on_drop;
 use tokio::task::JoinHandle;
-
-struct NotifyOnDrop(Arc<Condvar>);
-
-impl Wake for NotifyOnDrop {
-    fn wake(self: Arc<Self>) {
-        self.0.notify_one();
-    }
-}
-
-impl Drop for NotifyOnDrop {
-    fn drop(&mut self) {
-        self.0.notify_one();
-    }
-}
 
 #[test]
 fn predicate_preserves_state_when_notification_precedes_wait() {
@@ -164,7 +150,10 @@ fn cancelling_waiter_drops_its_waker_outside_the_waiter_lock() {
     assert_completes_without_deadlock(|| {
         let mutex = Mutex::new(());
         let condvar = Arc::new(Condvar::new());
-        let waker = Waker::from(Arc::new(NotifyOnDrop(condvar.clone())));
+        let waker = waker_on_drop({
+            let condvar = condvar.clone();
+            move || condvar.notify_one()
+        });
         let mut wait = Box::pin(condvar.wait(mutex.try_lock().unwrap()));
 
         assert!(poll_with(wait.as_mut(), &waker).is_pending());
@@ -259,6 +248,29 @@ fn wait_owned_reacquires_the_mutex() {
     *guard = 1;
     drop(guard);
     assert_eq!(*mutex.try_lock().unwrap(), 1);
+}
+
+#[test]
+fn cancelling_notified_wait_owned_after_mutex_grant_passes_notify_one() {
+    let mutex = Arc::new(Mutex::new(()));
+    let condvar = Condvar::new();
+    let mut first = TestTask::new(condvar.wait_owned(mutex.try_lock_owned().unwrap()));
+    assert!(first.poll().is_pending());
+    let mut second = TestTask::new(condvar.wait_owned(mutex.try_lock_owned().unwrap()));
+    assert!(second.poll().is_pending());
+
+    let held = mutex.try_lock_owned().unwrap();
+    condvar.notify_one();
+    assert!(first.is_woken());
+    assert!(first.poll().is_pending());
+    drop(held);
+    assert!(first.is_woken());
+    assert!(!second.is_woken());
+
+    // Cancel after the mutex grant but before the first task can claim the guard.
+    drop(first);
+    assert!(second.is_woken());
+    drop(expect_ready(second.poll()));
 }
 
 #[test]

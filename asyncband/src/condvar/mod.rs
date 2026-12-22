@@ -185,9 +185,7 @@ impl Condvar {
         }
         .await;
         let guard = mutex.lock().await;
-        if let Some(baton) = notify_one_baton {
-            baton.complete();
-        }
+        notify_one_baton.complete();
         guard
     }
 
@@ -209,9 +207,7 @@ impl Condvar {
         }
         .await;
         let guard = mutex.lock_owned().await;
-        if let Some(baton) = notify_one_baton {
-            baton.complete();
-        }
+        notify_one_baton.complete();
         guard
     }
 
@@ -350,7 +346,7 @@ impl<'a, G> Future for Wait<'a, G>
 where
     G: Unpin,
 {
-    type Output = Option<NotifyOneBaton<'a>>;
+    type Output = NotifyOneBaton<'a>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -371,14 +367,14 @@ where
             WaitPhase::Done => panic!("wait future polled after completion"),
         };
         let mut waiters = this.condvar.waiters.lock();
-        let notify_one_baton = match waiters.waiter_mut(index) {
+        let condvar = match waiters.waiter_mut(index) {
             WaitState::Waiting(waker) => {
                 let old_waker = update_waker(waker, cx.waker());
                 drop(waiters);
                 drop(old_waker);
                 return Poll::Pending;
             }
-            WaitState::NotifiedOne => Some(NotifyOneBaton::new(this.condvar)),
+            WaitState::NotifiedOne => Some(this.condvar),
             WaitState::NotifiedAll => None,
         };
 
@@ -386,7 +382,7 @@ where
         this.phase = WaitPhase::Done;
         drop(waiters);
         drop(waiter);
-        Poll::Ready(notify_one_baton)
+        Poll::Ready(NotifyOneBaton { condvar })
     }
 }
 
@@ -419,13 +415,7 @@ struct NotifyOneBaton<'a> {
     condvar: Option<&'a Condvar>,
 }
 
-impl<'a> NotifyOneBaton<'a> {
-    fn new(condvar: &'a Condvar) -> Self {
-        Self {
-            condvar: Some(condvar),
-        }
-    }
-
+impl NotifyOneBaton<'_> {
     fn complete(mut self) {
         self.condvar = None;
     }

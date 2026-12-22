@@ -157,6 +157,9 @@ pub struct PoolStatus {
 
 /// Generic runtime-agnostic object pool with a maximum size.
 ///
+/// `Debug` shows the configuration and available permits. Use [`Pool::status`] for a
+/// consistent snapshot of the total and idle object counts.
+///
 /// See the [module level documentation](self) for more.
 pub struct Pool<M: ManageObject> {
     max_size: usize,
@@ -165,11 +168,7 @@ pub struct Pool<M: ManageObject> {
     core: PoolCore<M::Object, M>,
 }
 
-impl<M> fmt::Debug for Pool<M>
-where
-    M: ManageObject,
-    M::Object: fmt::Debug,
-{
+impl<M: ManageObject> fmt::Debug for Pool<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let config = PoolConfig {
             max_size: self.max_size,
@@ -177,10 +176,9 @@ where
             recycle_cancelled_strategy: self.core.recycle_cancelled_strategy,
         };
         f.debug_struct("Pool")
-            .field("slots", &self.core.slots)
             .field("config", &config)
-            .field("permits", &self.permits)
-            .finish()
+            .field("available_permits", &self.permits.available_permits())
+            .finish_non_exhaustive()
     }
 }
 
@@ -313,8 +311,8 @@ impl<M: ManageObject> Pool<M> {
 
     /// Retains idle objects for which `f` returns `true`.
     ///
-    /// Checked-out objects are skipped and may return to the pool later. Detachment hooks run
-    /// after the lock is released.
+    /// Checked-out objects are skipped and may return to the pool later. The pool releases its
+    /// lock before dropping `f`, even if `f` panics. Detachment hooks run after `f` is dropped.
     ///
     /// # Returns
     ///

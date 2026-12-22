@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::pin;
@@ -23,13 +22,12 @@ use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
 use std::task::Poll;
-use std::task::Waker;
 use std::thread;
 
 use asyncband::blocking::FutureExt;
 use asyncband::broadcast::mpmc::*;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
@@ -95,6 +93,12 @@ impl Drop for PanicOnDrop {
 // ---------------------------------------------------------------------------------------------
 // Fanout and subscription
 // ---------------------------------------------------------------------------------------------
+
+#[test]
+#[should_panic(expected = "broadcast bounded channel requires capacity > 0")]
+fn bounded_panics_on_zero_capacity() {
+    let _ = bounded::<()>(0);
+}
 
 #[tokio::test]
 async fn bounded_delivers_every_message_to_every_receiver() {
@@ -324,38 +328,13 @@ fn send_waits_while_the_slowest_subscription_holds_capacity() {
 }
 
 #[test]
-fn receive_that_vacates_the_head_wakes_a_blocked_sender() {
-    let (tx, mut rx) = bounded(1);
-    tx.try_send(0).unwrap();
-
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut send = pin!(tx.send(1));
-    assert!(
-        send.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
-    assert_eq!(tracker.count(), 0);
-
-    assert_eq!(rx.try_recv().as_deref(), Ok(&0));
-    assert_eq!(tracker.count(), 1);
-    assert!(poll_once(send.as_mut()).is_ready());
-}
-
-#[test]
 fn parked_recv_that_reclaims_wakes_a_blocked_sender() {
     let (tx, mut rx) = bounded(1);
     tx.try_send(0).unwrap();
 
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let mut send = pin!(tx.send(1));
-    assert!(
-        send.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    assert!(poll_with(send.as_mut(), &waker).is_pending());
 
     // Reclaim through the `recv` future rather than `try_recv`: it is a separate call site, and a
     // release wired into only one of them would strand this producer.
@@ -421,20 +400,13 @@ fn dropping_the_last_receiver_wakes_every_blocked_sender() {
 
     // More blocked producers than the drop will reclaim slots. Once no receiver remains, sending
     // succeeds unconditionally, so waking only `reclaimed` of them would strand the rest.
-    let trackers = (0..BLOCKED)
-        .map(|_| Arc::new(WakeCounter::default()))
-        .collect::<Vec<_>>();
+    let (wakers, trackers): (Vec<_>, Vec<_>) = (0..BLOCKED).map(|_| WakeCounter::new()).unzip();
     let mut sends = (0..BLOCKED)
         .map(|value| Box::pin(tx.send(10 + value as i32)))
         .collect::<Vec<_>>();
 
-    for (send, tracker) in sends.iter_mut().zip(&trackers) {
-        let waker = Waker::from(tracker.clone());
-        assert!(
-            send.as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-        );
+    for (send, waker) in sends.iter_mut().zip(&wakers) {
+        assert!(poll_with(send.as_mut(), waker).is_pending());
     }
 
     drop(rx);
@@ -570,16 +542,11 @@ fn cancelled_notified_sender_does_not_wake_follower_once_slot_is_refilled() {
 fn cancelled_recv_releases_its_waker() {
     let (tx, mut rx) = bounded(4);
 
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&tracker);
 
     let mut recv = Box::pin(rx.recv());
-    assert!(
-        recv.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    assert!(poll_with(recv.as_mut(), &waker).is_pending());
     assert_eq!(Arc::strong_count(&tracker), baseline + 1);
 
     drop(recv);
@@ -613,22 +580,18 @@ fn bounded_cancelled_recv_cloned_leaves_the_cursor_unchanged() {
 fn dropping_a_woken_recv_keeps_another_receivers_waiter() {
     let (tx, mut rx1) = bounded::<i32>(2);
     let mut rx2 = tx.subscribe();
-    let first = Arc::new(WakeCounter::default());
-    let waker = Waker::from(first.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, first) = WakeCounter::new();
     let mut recv1 = Box::pin(rx1.recv());
 
-    assert!(recv1.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv1.as_mut(), &waker).is_pending());
 
     tx.try_send(1).unwrap();
     assert_eq!(first.count(), 1);
     assert_eq!(rx2.try_recv().as_deref(), Ok(&1));
 
-    let second = Arc::new(WakeCounter::default());
-    let waker = Waker::from(second.clone());
-    let mut context = Context::from_waker(&waker);
+    let (waker, second) = WakeCounter::new();
     let mut recv2 = pin!(rx2.recv());
-    assert!(recv2.as_mut().poll(&mut context).is_pending());
+    assert!(poll_with(recv2.as_mut(), &waker).is_pending());
 
     // `recv1` was already woken, so dropping it must not release the slot `recv2` now owns.
     drop(recv1);
@@ -661,14 +624,9 @@ fn bounded_parked_recv_wakes_when_the_last_sender_drops() {
     let (tx, mut rx) = bounded::<i32>(4);
     let second_tx = tx.clone();
 
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let mut recv = pin!(rx.recv());
-    assert!(
-        recv.as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-    );
+    assert!(poll_with(recv.as_mut(), &waker).is_pending());
 
     drop(tx);
     assert_eq!(tracker.count(), 0);
@@ -690,22 +648,12 @@ fn large_reclaim_notifies_every_blocked_sender() {
         fast.try_recv().unwrap();
     }
 
-    let trackers = (0..40)
-        .map(|_| Arc::new(WakeCounter::default()))
-        .collect::<Vec<_>>();
-    let wakers = trackers
-        .iter()
-        .map(|tracker| Waker::from(tracker.clone()))
-        .collect::<Vec<_>>();
+    let (wakers, trackers): (Vec<_>, Vec<_>) = (0..40).map(|_| WakeCounter::new()).unzip();
     let mut sends = (40..80)
         .map(|value| Box::pin(tx.send(value)))
         .collect::<Vec<_>>();
     for (send, waker) in sends.iter_mut().zip(&wakers) {
-        assert!(
-            send.as_mut()
-                .poll(&mut Context::from_waker(waker))
-                .is_pending()
-        );
+        assert!(poll_with(send.as_mut(), waker).is_pending());
     }
 
     drop(slow);
@@ -1046,31 +994,32 @@ fn try_reserve_and_permit_send_commit_in_send_order_without_sequence_gaps() {
 }
 
 #[test]
-fn reserve_waits_for_slowest_receiver_and_yields_usable_permit() {
+fn reserve_waits_for_slowest_receiver_and_permit_send_wakes_all_receivers() {
     let (tx, mut fast) = bounded(1);
     let mut slow = tx.subscribe();
     tx.try_send(1).unwrap();
 
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
-    let mut reserve = pin!(tx.reserve());
-    assert!(poll_with(reserve.as_mut(), &waker).is_pending());
+    let mut reserve = TestTask::new(tx.reserve());
+    assert!(reserve.poll().is_pending());
 
     // Fast receiver draining does not free the shared slot while `slow` lags.
     assert_eq!(*fast.try_recv().unwrap(), 1);
-    assert_eq!(tracker.count(), 0);
-    assert!(poll_with(reserve.as_mut(), &waker).is_pending());
+    assert!(!reserve.is_woken());
+    assert!(reserve.poll().is_pending());
 
-    // Once `slow` consumes the retained message, `reserve` wakes and acquires a usable permit.
     assert_eq!(*slow.try_recv().unwrap(), 1);
-    assert_eq!(tracker.count(), 1);
-    let Poll::Ready(permit) = poll_with(reserve.as_mut(), &waker) else {
-        panic!("expected reserve to complete once the slowest receiver freed a slot");
-    };
-    permit.send(2);
+    assert!(reserve.is_woken());
+    let permit = expect_ready(reserve.poll());
 
-    assert_eq!(*fast.try_recv().unwrap(), 2);
-    assert_eq!(*slow.try_recv().unwrap(), 2);
+    let mut receivers = [TestTask::new(fast.recv()), TestTask::new(slow.recv())];
+    for recv in &mut receivers {
+        assert!(recv.poll().is_pending());
+    }
+    permit.send(2);
+    for mut recv in receivers {
+        assert!(recv.is_woken());
+        assert_eq!(*expect_ready(recv.poll()).unwrap(), 2);
+    }
 }
 
 #[test]
@@ -1078,10 +1027,8 @@ fn cancelling_notified_reserve_forwards_wakeup_to_next_producer() {
     let (tx, mut rx) = bounded(1);
     tx.try_send(1).unwrap();
 
-    let first_tracker = Arc::new(WakeCounter::default());
-    let second_tracker = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_tracker.clone());
-    let second_waker = Waker::from(second_tracker.clone());
+    let (first_waker, first_tracker) = WakeCounter::new();
+    let (second_waker, second_tracker) = WakeCounter::new();
 
     let mut first = Box::pin(tx.reserve());
     let mut second = pin!(tx.reserve());

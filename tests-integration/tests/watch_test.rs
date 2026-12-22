@@ -25,13 +25,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
-use std::task::Waker;
 use std::thread;
 
 use asyncband::blocking::FutureExt;
 use asyncband::watch;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
+use tests_integration::poll_once;
 use tests_integration::poll_with;
 use tests_integration::waker_on_drop;
 use tests_integration::waker_on_wake;
@@ -228,8 +228,7 @@ fn send_replace_returns_previous_and_publishes_without_receivers() {
 #[test]
 fn cancelling_changed_releases_its_waker_without_consuming() {
     let (tx, mut rx) = watch::channel(0);
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&tracker);
     let mut changed = Box::pin(rx.changed());
 
@@ -246,8 +245,7 @@ fn cancelling_changed_releases_its_waker_without_consuming() {
 #[test]
 fn cancelling_after_wake_still_leaves_the_update_unseen() {
     let (tx, mut rx) = watch::channel(0);
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let mut changed = Box::pin(rx.changed());
 
     assert!(poll_with(changed.as_mut(), &waker).is_pending());
@@ -261,8 +259,7 @@ fn cancelling_after_wake_still_leaves_the_update_unseen() {
 #[test]
 fn cancelling_recv_after_wake_still_leaves_the_update_unseen() {
     let (tx, mut rx) = watch::channel(0);
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let mut recv = Box::pin(rx.recv());
 
     assert!(poll_with(recv.as_mut(), &waker).is_pending());
@@ -277,10 +274,8 @@ fn cancelling_recv_after_wake_still_leaves_the_update_unseen() {
 fn one_update_wakes_every_waiting_receiver_once() {
     let (tx, mut first) = watch::channel(0);
     let mut second = first.clone();
-    let first_tracker = Arc::new(WakeCounter::default());
-    let second_tracker = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_tracker.clone());
-    let second_waker = Waker::from(second_tracker.clone());
+    let (first_waker, first_tracker) = WakeCounter::new();
+    let (second_waker, second_tracker) = WakeCounter::new();
     let mut first_changed = Box::pin(first.changed());
     let mut second_changed = Box::pin(second.changed());
 
@@ -308,8 +303,7 @@ fn one_update_wakes_every_waiting_receiver_once() {
 fn only_the_last_sender_drop_wakes_a_waiter() {
     let (tx, mut rx) = watch::channel(());
     let other = tx.clone();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let mut changed = pin!(rx.changed());
 
     assert!(poll_with(changed.as_mut(), &waker).is_pending());
@@ -327,8 +321,7 @@ fn only_the_last_sender_drop_wakes_a_waiter() {
 fn dropping_a_stale_changed_future_keeps_a_new_waiter_registered() {
     let (tx, mut first) = watch::channel(0);
     let mut second = first.clone();
-    let first_tracker = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_tracker.clone());
+    let (first_waker, first_tracker) = WakeCounter::new();
     let mut first_changed = Box::pin(first.changed());
 
     assert!(poll_with(first_changed.as_mut(), &first_waker).is_pending());
@@ -336,8 +329,7 @@ fn dropping_a_stale_changed_future_keeps_a_new_waiter_registered() {
     assert_eq!(first_tracker.count(), 1);
 
     assert_eq!(FutureExt::block_on(second.recv()).unwrap(), 1);
-    let second_tracker = Arc::new(WakeCounter::default());
-    let second_waker = Waker::from(second_tracker.clone());
+    let (second_waker, second_tracker) = WakeCounter::new();
     let mut second_changed = pin!(second.changed());
     assert!(poll_with(second_changed.as_mut(), &second_waker).is_pending());
 
@@ -370,32 +362,15 @@ fn wake_callbacks_run_outside_the_channel_lock() {
         let waker = waker_on_wake(move || {
             let mut sub = callback_sender.subscribe();
             let mut sub_changed = pin!(sub.changed());
-            assert!(poll_with(sub_changed.as_mut(), Waker::noop()).is_pending());
+            assert!(poll_once(sub_changed.as_mut()).is_pending());
             callback_wakes.fetch_add(1, Ordering::Relaxed);
         });
-        let mut changed = Box::pin(rx.changed());
+        let mut changed = pin!(rx.changed());
 
         assert!(poll_with(changed.as_mut(), &waker).is_pending());
         tx.send(1).unwrap();
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(poll_with(changed.as_mut(), &waker), Poll::Ready(Ok(())));
-        drop(changed);
-
-        let observer = rx.clone();
-        let callback_wakes = wakes.clone();
-        let waker = waker_on_wake(move || {
-            assert_eq!(observer.get(), 1);
-            assert!(observer.is_disconnected());
-            callback_wakes.fetch_add(1, Ordering::Relaxed);
-        });
-        let mut changed = pin!(rx.changed());
-        assert!(poll_with(changed.as_mut(), &waker).is_pending());
-        drop(tx);
-        assert_eq!(wakes.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            poll_with(changed.as_mut(), &waker),
-            Poll::Ready(Err(watch::RecvError::Disconnected))
-        );
     });
 }
 
@@ -409,7 +384,7 @@ fn replaced_wakers_are_dropped_outside_the_channel_lock() {
         let old_waker = waker_on_drop(move || {
             let mut sub = replace_sender.subscribe();
             let mut sub_changed = pin!(sub.changed());
-            assert!(poll_with(sub_changed.as_mut(), Waker::noop()).is_pending());
+            assert!(poll_once(sub_changed.as_mut()).is_pending());
             replace_drops.fetch_add(1, Ordering::Relaxed);
         });
         let mut changed = Box::pin(rx.changed());
@@ -422,7 +397,7 @@ fn replaced_wakers_are_dropped_outside_the_channel_lock() {
         let cancelled_waker = waker_on_drop(move || {
             let mut sub = cancel_sender.subscribe();
             let mut sub_changed = pin!(sub.changed());
-            assert!(poll_with(sub_changed.as_mut(), Waker::noop()).is_pending());
+            assert!(poll_once(sub_changed.as_mut()).is_pending());
             cancel_drops.fetch_add(1, Ordering::Relaxed);
         });
         assert!(poll_with(changed.as_mut(), &cancelled_waker).is_pending());

@@ -41,6 +41,9 @@ use crate::oneshot::deallocate_empty_channel;
 use crate::oneshot::drop_message_and_deallocate_channel;
 
 /// The sending half of a [`oneshot`](crate::oneshot) channel.
+///
+/// You can share `&Sender<T>` across threads to call [`is_disconnected`](Self::is_disconnected)
+/// for any `T`. Moving the sender itself to another thread requires `T: Send`.
 pub struct Sender<T> {
     channel_ptr: NonNull<Channel<T>>,
 }
@@ -51,8 +54,13 @@ impl<T> fmt::Debug for Sender<T> {
     }
 }
 
+// SAFETY: Moving `Sender<T>` to another thread transfers the ability to send a `T` to the paired
+// `Receiver<T>`, which is safe when `T: Send`.
 unsafe impl<T: Send> Send for Sender<T> {}
-unsafe impl<T: Sync> Sync for Sender<T> {}
+
+// SAFETY: Only `send(self, ...)` initializes the message slot, so a shared borrow of the sender
+// cannot access or drop a `T`. Access to shared channel state is synchronized independently of `T`.
+unsafe impl<T> Sync for Sender<T> {}
 
 impl<T> Sender<T> {
     /// Sends `message` to the paired [`Receiver`], consuming this sender.
@@ -248,4 +256,16 @@ impl<T> Sender<T> {
     pub(crate) fn channel_ptr(&self) -> NonNull<Channel<T>> {
         self.channel_ptr
     }
+}
+
+#[cfg(doctest)]
+mod compile_fail_tests {
+    /// ```compile_fail,E0277
+    /// use std::rc::Rc;
+    /// use asyncband::oneshot::Sender;
+    ///
+    /// fn assert_send<T: Send>() {}
+    /// assert_send::<Sender<Rc<u8>>>();
+    /// ```
+    struct MovingSenderRequiresSendPayload;
 }

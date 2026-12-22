@@ -37,8 +37,8 @@ use benchmarks::runtime::run_queue_batch;
 trait MpscPeer {
     type BoundedTx<T: Send + 'static>: Send + Sync + Clone + 'static;
     type BoundedRx<T: Send + 'static>: Send + 'static;
-    type UnboundedTx<T: Send + 'static>: Send + Sync + Clone + 'static;
-    type UnboundedRx<T: Send + 'static>: Send + 'static;
+    type UnboundedTx: Send + Sync + Clone + 'static;
+    type UnboundedRx: Send + 'static;
 
     fn bounded<T: Send + 'static>(capacity: usize) -> (Self::BoundedTx<T>, Self::BoundedRx<T>);
 
@@ -60,15 +60,13 @@ trait MpscPeer {
     fn poll_recv_bounded<T: Send + 'static>(rx: &mut Self::BoundedRx<T>, cx: &mut Context<'_>)
     -> T;
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>);
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx);
 
-    fn send_unbounded<T: Send + 'static>(tx: &Self::UnboundedTx<T>, value: T);
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize);
 
-    fn try_recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T;
+    fn try_recv_unbounded(rx: &mut Self::UnboundedRx) -> usize;
 
-    fn recv_unbounded<T: Send + 'static>(
-        rx: &mut Self::UnboundedRx<T>,
-    ) -> impl Future<Output = T> + Send;
+    fn recv_unbounded(rx: &mut Self::UnboundedRx) -> impl Future<Output = usize> + Send;
 
     fn send_range_bounded(
         tx: Self::BoundedTx<usize>,
@@ -81,13 +79,13 @@ trait MpscPeer {
     ) -> impl Future<Output = (usize, usize)> + Send + 'static;
 
     fn send_range_unbounded(
-        tx: Self::UnboundedTx<usize>,
+        tx: Self::UnboundedTx,
         start: usize,
         end: usize,
     ) -> impl Future<Output = ()> + Send + 'static;
 
     fn drain_recv_unbounded(
-        rx: Self::UnboundedRx<usize>,
+        rx: Self::UnboundedRx,
     ) -> impl Future<Output = (usize, usize)> + Send + 'static;
 }
 
@@ -100,8 +98,8 @@ struct Asyncband;
 impl MpscPeer for Asyncband {
     type BoundedTx<T: Send + 'static> = asyncband::mpsc::BoundedSender<T>;
     type BoundedRx<T: Send + 'static> = asyncband::mpsc::BoundedReceiver<T>;
-    type UnboundedTx<T: Send + 'static> = asyncband::mpsc::UnboundedSender<T>;
-    type UnboundedRx<T: Send + 'static> = asyncband::mpsc::UnboundedReceiver<T>;
+    type UnboundedTx = asyncband::mpsc::UnboundedSender<usize>;
+    type UnboundedRx = asyncband::mpsc::UnboundedReceiver<usize>;
 
     fn bounded<T: Send + 'static>(capacity: usize) -> (Self::BoundedTx<T>, Self::BoundedRx<T>) {
         asyncband::mpsc::bounded(capacity)
@@ -139,22 +137,22 @@ impl MpscPeer for Asyncband {
         poll_ready(rx.recv(), cx).unwrap()
     }
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         asyncband::mpsc::unbounded()
     }
 
     #[inline]
-    fn send_unbounded<T: Send + 'static>(tx: &Self::UnboundedTx<T>, value: T) {
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize) {
         tx.send(value).unwrap();
     }
 
     #[inline]
-    fn try_recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    fn try_recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.try_recv().unwrap()
     }
 
     #[inline]
-    async fn recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    async fn recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.recv().await.unwrap()
     }
 
@@ -174,13 +172,13 @@ impl MpscPeer for Asyncband {
         (count, sum)
     }
 
-    async fn send_range_unbounded(tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(mut rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(mut rx: Self::UnboundedRx) -> (usize, usize) {
         let mut count = 0usize;
         let mut sum = 0usize;
         while let Ok(value) = rx.recv().await {
@@ -204,8 +202,8 @@ struct Tokio;
 impl MpscPeer for Tokio {
     type BoundedTx<T: Send + 'static> = tokio::sync::mpsc::Sender<T>;
     type BoundedRx<T: Send + 'static> = tokio::sync::mpsc::Receiver<T>;
-    type UnboundedTx<T: Send + 'static> = tokio::sync::mpsc::UnboundedSender<T>;
-    type UnboundedRx<T: Send + 'static> = tokio::sync::mpsc::UnboundedReceiver<T>;
+    type UnboundedTx = tokio::sync::mpsc::UnboundedSender<usize>;
+    type UnboundedRx = tokio::sync::mpsc::UnboundedReceiver<usize>;
 
     fn bounded<T: Send + 'static>(capacity: usize) -> (Self::BoundedTx<T>, Self::BoundedRx<T>) {
         tokio::sync::mpsc::channel(capacity)
@@ -243,22 +241,22 @@ impl MpscPeer for Tokio {
         poll_ready(rx.recv(), cx).unwrap()
     }
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         tokio::sync::mpsc::unbounded_channel()
     }
 
     #[inline]
-    fn send_unbounded<T: Send + 'static>(tx: &Self::UnboundedTx<T>, value: T) {
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize) {
         tx.send(value).unwrap();
     }
 
     #[inline]
-    fn try_recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    fn try_recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.try_recv().unwrap()
     }
 
     #[inline]
-    async fn recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    async fn recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.recv().await.unwrap()
     }
 
@@ -278,13 +276,13 @@ impl MpscPeer for Tokio {
         (count, sum)
     }
 
-    async fn send_range_unbounded(tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(mut rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(mut rx: Self::UnboundedRx) -> (usize, usize) {
         let mut count = 0usize;
         let mut sum = 0usize;
         while let Some(value) = rx.recv().await {
@@ -308,8 +306,8 @@ struct AsyncChannel;
 impl MpscPeer for AsyncChannel {
     type BoundedTx<T: Send + 'static> = async_channel::Sender<T>;
     type BoundedRx<T: Send + 'static> = async_channel::Receiver<T>;
-    type UnboundedTx<T: Send + 'static> = async_channel::Sender<T>;
-    type UnboundedRx<T: Send + 'static> = async_channel::Receiver<T>;
+    type UnboundedTx = async_channel::Sender<usize>;
+    type UnboundedRx = async_channel::Receiver<usize>;
 
     fn bounded<T: Send + 'static>(capacity: usize) -> (Self::BoundedTx<T>, Self::BoundedRx<T>) {
         async_channel::bounded(capacity)
@@ -347,22 +345,22 @@ impl MpscPeer for AsyncChannel {
         poll_ready(rx.recv(), cx).unwrap()
     }
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         async_channel::unbounded()
     }
 
     #[inline]
-    fn send_unbounded<T: Send + 'static>(tx: &Self::UnboundedTx<T>, value: T) {
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize) {
         tx.try_send(value).unwrap();
     }
 
     #[inline]
-    fn try_recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    fn try_recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.try_recv().unwrap()
     }
 
     #[inline]
-    async fn recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    async fn recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.recv().await.unwrap()
     }
 
@@ -382,13 +380,13 @@ impl MpscPeer for AsyncChannel {
         (count, sum)
     }
 
-    async fn send_range_unbounded(tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.try_send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(rx: Self::UnboundedRx) -> (usize, usize) {
         Self::drain_recv_bounded(rx).await
     }
 }
@@ -398,8 +396,8 @@ struct Flume;
 impl MpscPeer for Flume {
     type BoundedTx<T: Send + 'static> = flume::Sender<T>;
     type BoundedRx<T: Send + 'static> = flume::Receiver<T>;
-    type UnboundedTx<T: Send + 'static> = flume::Sender<T>;
-    type UnboundedRx<T: Send + 'static> = flume::Receiver<T>;
+    type UnboundedTx = flume::Sender<usize>;
+    type UnboundedRx = flume::Receiver<usize>;
 
     fn bounded<T: Send + 'static>(capacity: usize) -> (Self::BoundedTx<T>, Self::BoundedRx<T>) {
         flume::bounded(capacity)
@@ -437,22 +435,22 @@ impl MpscPeer for Flume {
         poll_ready(rx.recv_async(), cx).unwrap()
     }
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         flume::unbounded()
     }
 
     #[inline]
-    fn send_unbounded<T: Send + 'static>(tx: &Self::UnboundedTx<T>, value: T) {
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize) {
         tx.send(value).unwrap();
     }
 
     #[inline]
-    fn try_recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    fn try_recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.try_recv().unwrap()
     }
 
     #[inline]
-    async fn recv_unbounded<T: Send + 'static>(rx: &mut Self::UnboundedRx<T>) -> T {
+    async fn recv_unbounded(rx: &mut Self::UnboundedRx) -> usize {
         rx.recv_async().await.unwrap()
     }
 
@@ -472,13 +470,13 @@ impl MpscPeer for Flume {
         (count, sum)
     }
 
-    async fn send_range_unbounded(tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(rx: Self::UnboundedRx) -> (usize, usize) {
         Self::drain_recv_bounded(rx).await
     }
 }
@@ -557,7 +555,7 @@ pub fn register(runner: &mut Runner) {
         "mpsc/unbounded/wake-receiver",
         15_000_000,
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
-            let (tx, mut rx) = M::unbounded::<usize>();
+            let (tx, mut rx) = M::unbounded();
             let mut cx = bench_context();
             bencher.bench_local(|| {
                 let mut recv = pin!(M::recv_unbounded(&mut rx));
@@ -593,7 +591,7 @@ pub fn register(runner: &mut Runner) {
         "mpsc/unbounded/seq-batch",
         2_400,
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
-            let (tx, mut rx) = M::unbounded::<usize>();
+            let (tx, mut rx) = M::unbounded();
             bencher.bench_local(|| {
                 for value in 0..BATCH_MESSAGES {
                     M::send_unbounded(&tx, value);
@@ -612,7 +610,7 @@ pub fn register(runner: &mut Runner) {
         "mpsc/unbounded/seq-batch-backlog",
         2_400,
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
-            let (tx, mut rx) = M::unbounded::<usize>();
+            let (tx, mut rx) = M::unbounded();
             // Pre-fill the upper half so every round drains a full 0..BATCH_MESSAGES checksum
             // while leaving `BATCH_MESSAGES / 2` items buffered for the next round.
             for value in (BATCH_MESSAGES / 2)..BATCH_MESSAGES {
@@ -731,12 +729,31 @@ pub fn register(runner: &mut Runner) {
     );
 
     runner.compare(
+        "mpsc/unbounded/tasks-1p1c",
+        550,
+        implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
+            let runtime = multi_thread(WORKERS);
+            bencher.bench_local(|| {
+                let (tx, rx) = M::unbounded();
+                run_queue_batch(
+                    &runtime,
+                    BATCH_MESSAGES,
+                    vec![tx],
+                    vec![rx],
+                    M::send_range_unbounded,
+                    M::drain_recv_unbounded,
+                );
+            });
+        }),
+    );
+
+    runner.compare(
         "mpsc/unbounded/tasks-4p1c",
         750,
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
             let runtime = multi_thread(WORKERS);
             bencher.bench_local(|| {
-                let (tx, rx) = M::unbounded::<usize>();
+                let (tx, rx) = M::unbounded();
                 let senders = vec![tx.clone(), tx.clone(), tx.clone(), tx];
                 run_queue_batch(
                     &runtime,

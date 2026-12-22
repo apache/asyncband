@@ -34,6 +34,7 @@ enum NotifiedReceiver {
     Receive,
     Cancel,
     TakeValueThenCancel,
+    TakeValueThenRetry,
 }
 
 fn receiver_notifications<S, R: Receiver<usize>>(
@@ -42,7 +43,7 @@ fn receiver_notifications<S, R: Receiver<usize>>(
 ) {
     use crate::notification::NotifiedReceiver::*;
 
-    for action in [Receive, Cancel, TakeValueThenCancel] {
+    for action in [Receive, Cancel, TakeValueThenCancel, TakeValueThenRetry] {
         let (sender, receiver) = channel();
         let competing = receiver.clone();
         let mut first = Box::pin(receiver.recv());
@@ -68,12 +69,17 @@ fn receiver_notifications<S, R: Receiver<usize>>(
                 drop(first);
                 1
             }
-            TakeValueThenCancel => {
+            TakeValueThenCancel | TakeValueThenRetry => {
                 assert_eq!(receiver.try_recv(), Ok(1));
-                drop(first);
+                if matches!(action, TakeValueThenCancel) {
+                    drop(first);
+                } else {
+                    // A receiver that lost the value must rejoin behind earlier waiters.
+                    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+                }
                 assert_eq!(second_wakes.count(), 0);
-                // Sending another value must still notify this waiter after cancellation.
                 send(&sender, 2);
+                assert_eq!(first_wakes.count(), 1);
                 2
             }
         };
@@ -89,7 +95,7 @@ fn receiver_notifications<S, R: Receiver<usize>>(
 #[test]
 fn bounded_receiver_notification_is_consumed_or_handed_off() {
     receiver_notifications(
-        || mpmc::bounded(2),
+        || mpmc::bounded(3),
         |sender, value| sender.try_send(value).unwrap(),
     );
 }
@@ -97,32 +103,6 @@ fn bounded_receiver_notification_is_consumed_or_handed_off() {
 #[test]
 fn unbounded_receiver_notification_is_consumed_or_handed_off() {
     receiver_notifications(mpmc::unbounded, |sender, value| sender.send(value).unwrap());
-}
-
-#[test]
-fn notified_receiver_that_loses_the_value_queues_behind_waiting_receivers() {
-    let (sender, receiver) = mpmc::unbounded();
-    let second_receiver = receiver.clone();
-    let barging = receiver.clone();
-    let mut first = pin!(receiver.recv());
-    let mut second = pin!(second_receiver.recv());
-    let (first_waker, first_wakes) = WakeCounter::new();
-    let (second_waker, second_wakes) = WakeCounter::new();
-
-    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
-    assert!(poll_with(second.as_mut(), &second_waker).is_pending());
-    sender.send(1).unwrap();
-    assert_eq!(first_wakes.count(), 1);
-    assert_eq!(barging.try_recv(), Ok(1));
-    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
-
-    sender.send(2).unwrap();
-    assert_eq!(first_wakes.count(), 1);
-    assert_eq!(second_wakes.count(), 1);
-    assert_eq!(
-        expect_ready(poll_with(second.as_mut(), &second_waker)),
-        Ok(2)
-    );
 }
 
 #[test]
@@ -139,37 +119,44 @@ fn bounded_cancelled_sender_notifies_next_sender_before_dropping_value() {
         }
     }
 
-    let (sender, receiver) = mpmc::bounded(1);
-    sender.try_send((0, None)).unwrap();
-    let first_sender = sender.clone();
-    let second_sender = sender.clone();
-    let (cancelled_waker, cancelled_wakes) = WakeCounter::new();
-    let (waiting_waker, waiting_wakes) = WakeCounter::new();
-    let wakes_during_drop = Arc::new(AtomicUsize::new(usize::MAX));
-    let observer = WakesSeenOnDrop {
-        wakes: waiting_wakes.clone(),
-        seen: wakes_during_drop.clone(),
-    };
-    let mut cancelled = Box::pin(first_sender.send((1, Some(observer))));
-    let mut waiting = pin!(second_sender.send((2, None)));
+    for capacity in [1, 3] {
+        let (sender, receiver) = mpmc::bounded(capacity);
+        let _held: Vec<_> = (1..capacity)
+            .map(|_| sender.try_reserve().unwrap())
+            .collect();
+        sender.try_send((0, None)).unwrap();
+        let first_sender = sender.clone();
+        let second_sender = sender.clone();
+        let (cancelled_waker, cancelled_wakes) = WakeCounter::new();
+        let (waiting_waker, waiting_wakes) = WakeCounter::new();
+        let wakes_during_drop = Arc::new(AtomicUsize::new(usize::MAX));
+        let observer = WakesSeenOnDrop {
+            wakes: waiting_wakes.clone(),
+            seen: wakes_during_drop.clone(),
+        };
+        let mut cancelled = Box::pin(first_sender.send((1, Some(observer))));
+        let mut waiting = pin!(second_sender.send((2, None)));
 
-    assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
-    assert!(poll_with(waiting.as_mut(), &waiting_waker).is_pending());
-    assert_eq!(receiver.try_recv().unwrap().0, 0);
-    assert_eq!(cancelled_wakes.count(), 1);
-    assert_eq!(waiting_wakes.count(), 0);
-    drop(cancelled);
+        assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
+        assert!(poll_with(waiting.as_mut(), &waiting_waker).is_pending());
+        assert_eq!(receiver.try_recv().unwrap().0, 0);
+        assert_eq!(cancelled_wakes.count(), 1);
+        assert_eq!(waiting_wakes.count(), 0);
+        drop(cancelled);
 
-    assert_eq!(wakes_during_drop.load(Ordering::Relaxed), 1);
-    assert_eq!(waiting_wakes.count(), 1);
-    expect_ready(poll_with(waiting.as_mut(), &waiting_waker)).unwrap();
-    assert_eq!(receiver.try_recv().unwrap().0, 2);
-    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(wakes_during_drop.load(Ordering::Relaxed), 1);
+        assert_eq!(waiting_wakes.count(), 1);
+        expect_ready(poll_with(waiting.as_mut(), &waiting_waker)).unwrap();
+        assert_eq!(receiver.try_recv().unwrap().0, 2);
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    }
 }
 
-#[test]
-fn last_sender_wakes_every_pending_receiver() {
-    let (sender, receiver) = mpmc::unbounded::<usize>();
+fn last_sender_wakes_all_receivers<S, R: Receiver<usize>>(
+    channel: impl Fn() -> (S, R),
+    send: impl Fn(&S, usize),
+) {
+    let (sender, receiver) = channel();
     let competing = receiver.clone();
     let mut first = pin!(receiver.recv());
     let mut second = pin!(competing.recv());
@@ -182,7 +169,7 @@ fn last_sender_wakes_every_pending_receiver() {
     assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
 
     // Disconnection must handle both notified and still-linked registrations.
-    sender.send(1).unwrap();
+    send(&sender, 1);
 
     drop(sender);
     assert_eq!(first_wakes.count(), 1);
@@ -197,36 +184,50 @@ fn last_sender_wakes_every_pending_receiver() {
 }
 
 #[test]
-fn last_receiver_wakes_every_pending_sender() {
-    let (sender, receiver) = mpmc::bounded(1);
-    sender.try_send(0).unwrap();
-    let competing = sender.clone();
-    let mut first = pin!(sender.send(1));
-    let mut second = pin!(competing.send(2));
-    let mut cancelled = Box::pin(sender.send(3));
-    let (first_waker, first_wakes) = WakeCounter::new();
-    let (second_waker, second_wakes) = WakeCounter::new();
-    let (cancelled_waker, cancelled_wakes) = WakeCounter::new();
-    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
-    assert!(poll_with(second.as_mut(), &second_waker).is_pending());
-    assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
-    assert_eq!(receiver.try_recv(), Ok(0));
+fn last_sender_wakes_every_pending_receiver() {
+    last_sender_wakes_all_receivers(mpmc::unbounded, |sender, value| sender.send(value).unwrap());
+    last_sender_wakes_all_receivers(
+        || mpmc::bounded(3),
+        |sender, value| sender.try_send(value).unwrap(),
+    );
+}
 
-    drop(receiver);
-    assert_eq!(first_wakes.count(), 1);
-    assert_eq!(second_wakes.count(), 1);
-    assert_eq!(cancelled_wakes.count(), 1);
-    drop(cancelled);
-    assert_eq!(
-        expect_ready(poll_with(first.as_mut(), &first_waker))
-            .unwrap_err()
-            .into_inner(),
-        1
-    );
-    assert_eq!(
-        expect_ready(poll_with(second.as_mut(), &second_waker))
-            .unwrap_err()
-            .into_inner(),
-        2
-    );
+#[test]
+fn last_receiver_wakes_every_pending_sender() {
+    for capacity in [1, 3] {
+        let (sender, receiver) = mpmc::bounded(capacity);
+        let _held: Vec<_> = (1..capacity)
+            .map(|_| sender.try_reserve().unwrap())
+            .collect();
+        sender.try_send(0).unwrap();
+        let competing = sender.clone();
+        let mut first = pin!(sender.send(1));
+        let mut second = pin!(competing.send(2));
+        let mut cancelled = Box::pin(sender.send(3));
+        let (first_waker, first_wakes) = WakeCounter::new();
+        let (second_waker, second_wakes) = WakeCounter::new();
+        let (cancelled_waker, cancelled_wakes) = WakeCounter::new();
+        assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+        assert!(poll_with(second.as_mut(), &second_waker).is_pending());
+        assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
+        assert_eq!(receiver.try_recv(), Ok(0));
+
+        drop(receiver);
+        assert_eq!(first_wakes.count(), 1);
+        assert_eq!(second_wakes.count(), 1);
+        assert_eq!(cancelled_wakes.count(), 1);
+        drop(cancelled);
+        assert_eq!(
+            expect_ready(poll_with(first.as_mut(), &first_waker))
+                .unwrap_err()
+                .into_inner(),
+            1
+        );
+        assert_eq!(
+            expect_ready(poll_with(second.as_mut(), &second_waker))
+                .unwrap_err()
+                .into_inner(),
+            2
+        );
+    }
 }

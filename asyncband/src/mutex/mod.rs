@@ -881,9 +881,9 @@ pub struct OwnedMappedMutexGuard<T: ?Sized, U: ?Sized> {
 // threads is safe when `T: Send` and `U: Send`.
 unsafe impl<T: ?Sized + Send, U: ?Sized + Send> Send for OwnedMappedMutexGuard<T, U> {}
 
-// SAFETY: `&OwnedMappedMutexGuard<T, U>` yields only `&U`, and dropping/cloning lock state requires
-// `Mutex<T>: Sync`, so sharing across threads is safe when `T: Send + Sync` and `U: Send + Sync`.
-unsafe impl<T: ?Sized + Send + Sync, U: ?Sized + Send + Sync> Sync for OwnedMappedMutexGuard<T, U> {}
+// SAFETY: `&OwnedMappedMutexGuard<T, U>` yields only `&U` (never `&T`), and `Mutex<T>: Sync`
+// requires only `T: Send`, so sharing across threads is safe when `T: Send` and `U: Sync`.
+unsafe impl<T: ?Sized + Send, U: ?Sized + Sync> Sync for OwnedMappedMutexGuard<T, U> {}
 
 impl<T: ?Sized, U: ?Sized + fmt::Debug> fmt::Debug for OwnedMappedMutexGuard<T, U> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1094,4 +1094,14 @@ mod compile_fail_tests {
     /// }
     /// ```
     struct OwnedMappedMutexGuardIsInvariant;
+
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::mutex::Mutex;
+    /// use asyncband::mutex::OwnedMappedMutexGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<OwnedMappedMutexGuard<Mutex<Cell<u8>>, Cell<u8>>>();
+    /// ```
+    struct SharingOwnedMappedGuardRequiresSyncProjection;
 }

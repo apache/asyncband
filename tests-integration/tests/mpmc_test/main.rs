@@ -17,6 +17,9 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use asyncband::mpmc;
 use asyncband::mpmc::RecvError;
@@ -247,4 +250,49 @@ fn unbounded_buffered_values_drain_in_order_before_disconnection() {
         |sender, value| sender.send(value).unwrap(),
         receiver,
     );
+}
+
+#[test]
+fn unbounded_backlog_keeps_order_across_partial_drains() {
+    // Large inline values make this backlog outgrow several storage segments.
+    let (sender, receiver) = mpmc::unbounded();
+    let competing = receiver.clone();
+    (0..200u64).for_each(|value| sender.send([value; 128]).unwrap());
+    for value in (0..150).step_by(2) {
+        assert_eq!(receiver.try_recv(), Ok([value; 128]));
+        assert_eq!(competing.try_recv(), Ok([value + 1; 128]));
+    }
+    (200..400).for_each(|value| sender.send([value; 128]).unwrap());
+    drop(sender);
+    for value in 150..400 {
+        assert!(!competing.is_empty());
+        assert_eq!(receiver.try_recv(), Ok([value; 128]));
+    }
+    assert_eq!(competing.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn bounded_last_receiver_drops_buffered_values_across_wrap() {
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (sender, receiver) = mpmc::bounded(3);
+    for _ in 0..3 {
+        sender.try_send(CountDrop(drops.clone())).unwrap();
+    }
+    drop(receiver.try_recv().unwrap());
+    sender.try_send(CountDrop(drops.clone())).unwrap();
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    drop(receiver);
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
+    assert!(matches!(
+        sender.try_send(CountDrop(drops.clone())),
+        Err(TrySendError::Disconnected(_))
+    ));
+    assert_eq!(drops.load(Ordering::Relaxed), 5);
 }
