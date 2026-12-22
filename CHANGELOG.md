@@ -26,6 +26,7 @@ All significant changes to this project will be documented in this file.
 ### Breaking changes
 
 * Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
+* The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
 
 ### Improvements
 
