@@ -233,14 +233,17 @@ impl<M: ManageObject> Pool<M> {
         if target_idle == 0 {
             return Ok(0);
         }
-        let needed = {
+        let reserved = {
             let slots = self.core.slots.lock();
             let idle_count = slots.idle_count();
             let missing_idle = target_idle.saturating_sub(idle_count);
+            // Idle objects occupy pool slots without holding permits. Keep `idle_count` stable
+            // while reserving capacity and serialize replenishments; concurrent checkouts already
+            // hold a permit before inspecting the idle queue or creating an object.
             let available_slots = self.permits.available_permits().saturating_sub(idle_count);
-            missing_idle.min(available_slots)
+            self.permits
+                .drain_permits(missing_idle.min(available_slots))
         };
-        let reserved = self.permits.drain_permits(needed);
         if reserved == 0 {
             return Ok(0);
         }
@@ -249,28 +252,8 @@ impl<M: ManageObject> Pool<M> {
             reserved,
         };
 
-        let to_create = {
-            let slots = self.core.slots.lock();
-            let idle_count = slots.idle_count();
-
-            // Idle objects occupy pool slots without holding permits. Available permits plus this
-            // reservation represent capacity not committed to other checkouts, creations, or
-            // replenishments; subtracting idle objects leaves the slots this call may create.
-            let uncommitted_capacity = self
-                .permits
-                .available_permits()
-                .checked_add(reservation.reserved)
-                .expect("invariant broken: semaphore capacity must not overflow");
-            let available_slots = uncommitted_capacity.saturating_sub(idle_count);
-            target_idle
-                .saturating_sub(idle_count)
-                .min(reservation.reserved)
-                .min(available_slots)
-        };
-        reservation.release(reservation.reserved - to_create);
-
         let mut replenished = 0;
-        for _ in 0..to_create {
+        for _ in 0..reserved {
             let object = self.core.manager.create().await?;
             let state = ObjectState::new(object);
             self.core.slots.lock().add_idle(state);
