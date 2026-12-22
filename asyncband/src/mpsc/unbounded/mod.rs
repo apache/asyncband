@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::task::Waker;
 
 use crate::internal::mutex::Mutex;
+use crate::internal::wakerset::WakerSet;
 use crate::mpsc::unbounded::buffer::Buffer;
 
 mod receiver;
@@ -51,6 +52,7 @@ pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
         senders: 1,
         receiver: true,
         recv_waker: None,
+        disconnect_waiters: None,
     }));
     (
         UnboundedSender::new(shared.clone()),
@@ -66,4 +68,5 @@ pub struct State<T> {
     // True while the receiving endpoint is alive.
     receiver: bool,
     recv_waker: Option<Waker>,
+    disconnect_waiters: Option<Box<WakerSet>>,
 }

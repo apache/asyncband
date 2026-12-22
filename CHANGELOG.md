@@ -27,6 +27,10 @@ All significant changes to this project will be documented in this file.
 
 * Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
 
+### New features
+
+* Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped; each channel retains a small inline disconnect-wait slot without extra heap allocation until `disconnected` is polled.
+
 ### Improvements
 
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
