@@ -25,7 +25,7 @@ All significant changes to this project will be documented in this file.
 
 ### Breaking changes
 
-* Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
+* Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once`, `once-cell`, `once-map`, `singleflight`, or `pool`. Enable `mutex` or `semaphore` explicitly if you use their APIs.
 
 ### Improvements
 
