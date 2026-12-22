@@ -94,29 +94,29 @@ macro_rules! try_ops {
 }
 
 trait UnboundedPeer {
-    type UnboundedTx<T: Send + 'static>: Send + 'static;
-    type UnboundedRx<T: Send + 'static>: Send + Sync + Clone + 'static;
+    type UnboundedTx: Send + 'static;
+    type UnboundedRx: Send + Sync + Clone + 'static;
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>);
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx);
 
     fn send_range_unbounded(
-        tx: Self::UnboundedTx<usize>,
+        tx: Self::UnboundedTx,
         start: usize,
         end: usize,
     ) -> impl Future<Output = ()> + Send + 'static;
 
     fn drain_recv_unbounded(
-        rx: Self::UnboundedRx<usize>,
+        rx: Self::UnboundedRx,
     ) -> impl Future<Output = (usize, usize)> + Send + 'static;
 }
 
 trait MpmcPeer: UnboundedPeer
 where
-    Self::UnboundedTx<usize>: Clone + Sync,
+    Self::UnboundedTx: Clone + Sync,
 {
-    fn send_unbounded(tx: &Self::UnboundedTx<usize>, value: usize);
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize);
 
-    fn recv_unbounded(rx: &Self::UnboundedRx<usize>) -> impl Future<Output = usize> + Send;
+    fn recv_unbounded(rx: &Self::UnboundedRx) -> impl Future<Output = usize> + Send;
 }
 
 struct AsyncbandMpmc;
@@ -141,20 +141,20 @@ impl BoundedPeer for AsyncbandMpmc {
 }
 
 impl UnboundedPeer for AsyncbandMpmc {
-    type UnboundedTx<T: Send + 'static> = asyncband::mpmc::UnboundedSender<T>;
-    type UnboundedRx<T: Send + 'static> = asyncband::mpmc::UnboundedReceiver<T>;
+    type UnboundedTx = asyncband::mpmc::UnboundedSender<usize>;
+    type UnboundedRx = asyncband::mpmc::UnboundedReceiver<usize>;
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         asyncband::mpmc::unbounded()
     }
 
-    async fn send_range_unbounded(tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(rx: Self::UnboundedRx) -> (usize, usize) {
         let mut count = 0usize;
         let mut sum = 0usize;
         while let Ok(value) = rx.recv().await {
@@ -167,12 +167,12 @@ impl UnboundedPeer for AsyncbandMpmc {
 
 impl MpmcPeer for AsyncbandMpmc {
     #[inline]
-    fn send_unbounded(tx: &Self::UnboundedTx<usize>, value: usize) {
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize) {
         tx.send(value).unwrap();
     }
 
     #[inline]
-    async fn recv_unbounded(rx: &Self::UnboundedRx<usize>) -> usize {
+    async fn recv_unbounded(rx: &Self::UnboundedRx) -> usize {
         rx.recv().await.unwrap()
     }
 }
@@ -199,20 +199,20 @@ impl BoundedPeer for AsyncbandSpmc {
 }
 
 impl UnboundedPeer for AsyncbandSpmc {
-    type UnboundedTx<T: Send + 'static> = asyncband::spmc::UnboundedSender<T>;
-    type UnboundedRx<T: Send + 'static> = asyncband::spmc::UnboundedReceiver<T>;
+    type UnboundedTx = asyncband::spmc::UnboundedSender<usize>;
+    type UnboundedRx = asyncband::spmc::UnboundedReceiver<usize>;
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         asyncband::spmc::unbounded()
     }
 
-    async fn send_range_unbounded(mut tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(mut tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(rx: Self::UnboundedRx) -> (usize, usize) {
         let mut count = 0usize;
         let mut sum = 0usize;
         while let Ok(value) = rx.recv().await {
@@ -245,32 +245,32 @@ impl BoundedPeer for AsyncChannel {
 }
 
 impl UnboundedPeer for AsyncChannel {
-    type UnboundedTx<T: Send + 'static> = async_channel::Sender<T>;
-    type UnboundedRx<T: Send + 'static> = async_channel::Receiver<T>;
+    type UnboundedTx = async_channel::Sender<usize>;
+    type UnboundedRx = async_channel::Receiver<usize>;
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         async_channel::unbounded()
     }
 
-    async fn send_range_unbounded(tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.try_send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(rx: Self::UnboundedRx) -> (usize, usize) {
         drain_recv::<Self>(rx).await
     }
 }
 
 impl MpmcPeer for AsyncChannel {
     #[inline]
-    fn send_unbounded(tx: &Self::UnboundedTx<usize>, value: usize) {
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize) {
         tx.try_send(value).unwrap();
     }
 
     #[inline]
-    async fn recv_unbounded(rx: &Self::UnboundedRx<usize>) -> usize {
+    async fn recv_unbounded(rx: &Self::UnboundedRx) -> usize {
         rx.recv().await.unwrap()
     }
 }
@@ -297,32 +297,32 @@ impl BoundedPeer for Flume {
 }
 
 impl UnboundedPeer for Flume {
-    type UnboundedTx<T: Send + 'static> = flume::Sender<T>;
-    type UnboundedRx<T: Send + 'static> = flume::Receiver<T>;
+    type UnboundedTx = flume::Sender<usize>;
+    type UnboundedRx = flume::Receiver<usize>;
 
-    fn unbounded<T: Send + 'static>() -> (Self::UnboundedTx<T>, Self::UnboundedRx<T>) {
+    fn unbounded() -> (Self::UnboundedTx, Self::UnboundedRx) {
         flume::unbounded()
     }
 
-    async fn send_range_unbounded(tx: Self::UnboundedTx<usize>, start: usize, end: usize) {
+    async fn send_range_unbounded(tx: Self::UnboundedTx, start: usize, end: usize) {
         for value in start..end {
             tx.send(value).unwrap();
         }
     }
 
-    async fn drain_recv_unbounded(rx: Self::UnboundedRx<usize>) -> (usize, usize) {
+    async fn drain_recv_unbounded(rx: Self::UnboundedRx) -> (usize, usize) {
         drain_recv::<Self>(rx).await
     }
 }
 
 impl MpmcPeer for Flume {
     #[inline]
-    fn send_unbounded(tx: &Self::UnboundedTx<usize>, value: usize) {
+    fn send_unbounded(tx: &Self::UnboundedTx, value: usize) {
         tx.send(value).unwrap();
     }
 
     #[inline]
-    async fn recv_unbounded(rx: &Self::UnboundedRx<usize>) -> usize {
+    async fn recv_unbounded(rx: &Self::UnboundedRx) -> usize {
         rx.recv_async().await.unwrap()
     }
 }
@@ -503,7 +503,7 @@ pub fn register(runner: &mut Runner) {
         "mpmc/unbounded/wake-receiver",
         10_000_000,
         implementations!([AsyncbandMpmc, AsyncChannel, Flume], |M, bencher| {
-            let (tx, rx) = M::unbounded::<usize>();
+            let (tx, rx) = M::unbounded();
             let mut cx = bench_context();
             bencher.bench_local(|| {
                 let mut recv = pin!(M::recv_unbounded(&rx));
@@ -615,7 +615,7 @@ pub fn register(runner: &mut Runner) {
         implementations!([AsyncbandMpmc, AsyncChannel, Flume], |M, bencher| {
             let runtime = multi_thread(WORKERS);
             bencher.bench_local(|| {
-                let (tx, rx) = M::unbounded::<usize>();
+                let (tx, rx) = M::unbounded();
                 let senders = vec![tx.clone(), tx.clone(), tx.clone(), tx];
                 let receivers = vec![rx.clone(), rx.clone(), rx.clone(), rx];
                 run_queue_batch(
@@ -731,7 +731,7 @@ pub fn register(runner: &mut Runner) {
             |M, bencher| {
                 let runtime = multi_thread(WORKERS);
                 bencher.bench_local(|| {
-                    let (tx, rx) = M::unbounded::<usize>();
+                    let (tx, rx) = M::unbounded();
                     let receivers = vec![rx.clone(), rx.clone(), rx.clone(), rx];
                     run_queue_batch(
                         &runtime,
