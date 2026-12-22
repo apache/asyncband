@@ -101,6 +101,11 @@ pub mod retry_waiter;
 #[allow(dead_code)]
 pub mod ring;
 
+#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+// MPSC shares only the segment sizing, and only SPMC counts queued values.
+#[allow(dead_code)]
+pub mod segmented_queue;
+
 #[cfg(any(
     feature = "mutex",
     feature = "pool",

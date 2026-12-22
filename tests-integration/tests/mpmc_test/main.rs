@@ -253,6 +253,25 @@ fn unbounded_buffered_values_drain_in_order_before_disconnection() {
 }
 
 #[test]
+fn unbounded_backlog_keeps_order_across_partial_drains() {
+    // Large inline values make this backlog outgrow several storage segments.
+    let (sender, receiver) = mpmc::unbounded();
+    let competing = receiver.clone();
+    (0..200u64).for_each(|value| sender.send([value; 128]).unwrap());
+    for value in (0..150).step_by(2) {
+        assert_eq!(receiver.try_recv(), Ok([value; 128]));
+        assert_eq!(competing.try_recv(), Ok([value + 1; 128]));
+    }
+    (200..400).for_each(|value| sender.send([value; 128]).unwrap());
+    drop(sender);
+    for value in 150..400 {
+        assert!(!competing.is_empty());
+        assert_eq!(receiver.try_recv(), Ok([value; 128]));
+    }
+    assert_eq!(competing.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
 fn bounded_last_receiver_drops_buffered_values_across_wrap() {
     struct CountDrop(Arc<AtomicUsize>);
     impl Drop for CountDrop {
