@@ -256,9 +256,9 @@ impl Semaphore {
 
     /// Tries to acquire `permits` without waiting, returning an owned guard on success.
     ///
-    /// If too few permits are available, returns [`None`] without taking any.
-    /// The [`OwnedSemaphorePermit`] holds an [`Arc`] and returns its permits on drop unless
-    /// [`OwnedSemaphorePermit::forget`] consumes it first.
+    /// If too few permits are available, returns [`None`] without taking any or cloning this
+    /// [`Arc`]. On success, the [`OwnedSemaphorePermit`] holds a clone of the `Arc` and returns
+    /// its permits on drop unless [`OwnedSemaphorePermit::forget`] consumes it first.
     ///
     /// # Examples
     ///
@@ -269,16 +269,19 @@ impl Semaphore {
     ///
     /// let quota = Arc::new(Semaphore::new(4));
     ///
-    /// let lease = quota.clone().try_acquire_owned(3).unwrap();
+    /// let lease = quota.try_acquire_owned(3).unwrap();
     /// assert_eq!(quota.available_permits(), 1);
-    /// assert!(quota.clone().try_acquire_owned(2).is_none());
+    /// assert!(quota.try_acquire_owned(2).is_none());
     ///
     /// drop(lease);
     /// assert_eq!(quota.available_permits(), 4);
     /// ```
-    pub fn try_acquire_owned(self: Arc<Self>, permits: usize) -> Option<OwnedSemaphorePermit> {
+    pub fn try_acquire_owned(self: &Arc<Self>, permits: usize) -> Option<OwnedSemaphorePermit> {
         if self.s.try_acquire(permits) {
-            Some(OwnedSemaphorePermit { sem: self, permits })
+            Some(OwnedSemaphorePermit {
+                sem: Arc::clone(self),
+                permits,
+            })
         } else {
             None
         }
@@ -499,7 +502,7 @@ impl OwnedSemaphorePermit {
     /// use asyncband::semaphore::Semaphore;
     ///
     /// let quota = Arc::new(Semaphore::new(6));
-    /// let held = quota.clone().try_acquire_owned(4).unwrap();
+    /// let held = quota.try_acquire_owned(4).unwrap();
     /// held.forget();
     ///
     /// assert_eq!(quota.available_permits(), 2);
@@ -525,8 +528,8 @@ impl OwnedSemaphorePermit {
     /// use asyncband::semaphore::Semaphore;
     ///
     /// let quota = Arc::new(Semaphore::new(8));
-    /// let mut combined = quota.clone().try_acquire_owned(2).unwrap();
-    /// combined.merge(quota.clone().try_acquire_owned(3).unwrap());
+    /// let mut combined = quota.try_acquire_owned(2).unwrap();
+    /// combined.merge(quota.try_acquire_owned(3).unwrap());
     ///
     /// assert_eq!(combined.permits(), 5);
     /// assert_eq!(quota.available_permits(), 3);

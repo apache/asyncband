@@ -32,20 +32,21 @@ fn try_methods_respect_held_guards() {
     let rwlock = Arc::new(RwLock::new(42));
 
     let first_reader = rwlock.try_read().unwrap();
-    let second_reader = rwlock.try_read().unwrap();
+    let second_reader = rwlock.try_read_owned().unwrap();
     assert_eq!(*first_reader, 42);
     assert_eq!(*second_reader, 42);
 
     assert!(rwlock.try_write().is_none());
 
     drop(first_reader);
+    assert!(rwlock.try_write_owned().is_none());
     drop(second_reader);
 
     let writer = rwlock.try_write().unwrap();
     assert_eq!(*writer, 42);
 
     assert!(rwlock.try_read().is_none());
-    assert!(rwlock.clone().try_read_owned().is_none());
+    assert!(rwlock.try_read_owned().is_none());
 }
 
 #[test]
@@ -167,7 +168,7 @@ fn downgraded_shared_projection_preserves_interior_mutability() {
 fn owned_downgraded_shared_projection_preserves_interior_mutability() {
     let lock = Arc::new(RwLock::new(Some(sync::Mutex::new(0u8))));
     let weak = Arc::downgrade(&lock);
-    let mut write = lock.clone().try_write_owned().unwrap();
+    let mut write = lock.try_write_owned().unwrap();
     *write.as_mut().unwrap().get_mut().unwrap() = 1;
     let read = OwnedRwLockReadGuard::filter_map(write.downgrade(), Option::as_ref).unwrap();
 

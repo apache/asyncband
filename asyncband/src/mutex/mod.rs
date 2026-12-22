@@ -31,9 +31,10 @@
 //! value and releases the lock when dropped. The guard may be held across `.await` points. When
 //! that is unnecessary, a synchronous mutex is usually cheaper.
 //!
-//! Lock requests complete in the order they begin waiting. Cancelling a pending request loses its
-//! place, so a later attempt waits behind requests already in progress. A panic while holding a
-//! guard releases the lock without poisoning it.
+//! The mutex grants access in the order requests begin waiting. A new caller cannot bypass a
+//! waiter that has been granted the lock but has not yet resumed. Cancelling a pending request
+//! loses its place in the queue. A panic while holding a guard releases the lock without poisoning
+//! it.
 //!
 //! # Examples
 //!
@@ -152,6 +153,10 @@ impl<T: ?Sized> Mutex<T> {
     /// Dropping a pending future removes this request and releases any assigned permit. A later
     /// attempt joins the back of the queue. No guard is returned on cancellation.
     ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this lock while holding a guard for the same mutex deadlocks.
+    ///
     /// # Examples
     ///
     /// ```
@@ -171,7 +176,10 @@ impl<T: ?Sized> Mutex<T> {
         MutexGuard { lock: self }
     }
 
-    /// Acquires the mutex without waiting, or returns `None` when it is already held.
+    /// Acquires the mutex without waiting, or returns `None` if it is unavailable.
+    ///
+    /// The mutex can be unavailable even after a guard is dropped if the next waiter has
+    /// been granted the lock but has not yet resumed.
     ///
     /// # Examples
     ///
@@ -188,8 +196,7 @@ impl<T: ?Sized> Mutex<T> {
     /// ```
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         if self.s.try_acquire(PERMITS_PER_LOCK) {
-            let guard = MutexGuard { lock: self };
-            Some(guard)
+            Some(MutexGuard { lock: self })
         } else {
             None
         }
@@ -205,6 +212,10 @@ impl<T: ?Sized> Mutex<T> {
     /// Dropping a pending future removes this request and releases any assigned permit. A later
     /// attempt joins the back of the queue. No guard is returned, and the future releases its owned
     /// `Arc`.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this lock while holding a guard for the same mutex deadlocks.
     ///
     /// # Examples
     ///
@@ -233,9 +244,10 @@ impl<T: ?Sized> Mutex<T> {
         OwnedMutexGuard { lock: self }
     }
 
-    /// Acquires the mutex without waiting and returns a guard that owns this [`Arc`].
+    /// Acquires the mutex without waiting and returns an owned guard on success.
     ///
-    /// Returns `None` when another guard currently holds the mutex.
+    /// Like [`try_lock`](Self::try_lock), this returns `None` if the mutex is held or has been
+    /// granted to a waiting caller. Only a successful acquisition clones this [`Arc`].
     ///
     /// # Examples
     ///
@@ -245,16 +257,17 @@ impl<T: ?Sized> Mutex<T> {
     /// use asyncband::mutex::Mutex;
     ///
     /// let shared = Arc::new(Mutex::new(vec!["a"]));
-    /// let mut guard = shared.clone().try_lock_owned().unwrap();
+    /// let mut guard = shared.try_lock_owned().unwrap();
     /// guard.push("b");
-    /// assert!(shared.clone().try_lock_owned().is_none());
+    /// assert!(shared.try_lock_owned().is_none());
     /// drop(guard);
     /// assert_eq!(shared.try_lock_owned().unwrap().len(), 2);
     /// ```
-    pub fn try_lock_owned(self: Arc<Self>) -> Option<OwnedMutexGuard<T>> {
+    pub fn try_lock_owned(self: &Arc<Self>) -> Option<OwnedMutexGuard<T>> {
         if self.s.try_acquire(PERMITS_PER_LOCK) {
-            let guard = OwnedMutexGuard { lock: self };
-            Some(guard)
+            Some(OwnedMutexGuard {
+                lock: Arc::clone(self),
+            })
         } else {
             None
         }

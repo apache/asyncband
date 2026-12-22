@@ -25,6 +25,7 @@ All significant changes to this project will be documented in this file.
 
 ### Breaking changes
 
+* Change `Semaphore::try_acquire_owned`, `Mutex::try_lock_owned`, and `RwLock::{try_read_owned, try_write_owned}` to take `&Arc<Self>` and clone the `Arc` only on success. Call them directly on the `Arc` and update wrappers or function pointers that require the old `Arc<Self>` receiver.
 * Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
 * The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
 

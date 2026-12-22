@@ -240,7 +240,7 @@ fn wait_owned_reacquires_the_mutex() {
     let mutex = Arc::new(Mutex::new(0));
     let condvar = Condvar::new();
 
-    let mut wait = pin!(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    let mut wait = pin!(condvar.wait_owned(mutex.try_lock_owned().unwrap()));
     assert!(poll_once(wait.as_mut()).is_pending());
     condvar.notify_one();
 
@@ -254,12 +254,12 @@ fn wait_owned_reacquires_the_mutex() {
 fn cancelling_notified_wait_owned_after_mutex_grant_passes_notify_one() {
     let mutex = Arc::new(Mutex::new(()));
     let condvar = Condvar::new();
-    let mut first = TestTask::new(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    let mut first = TestTask::new(condvar.wait_owned(mutex.try_lock_owned().unwrap()));
     assert!(first.poll().is_pending());
-    let mut second = TestTask::new(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    let mut second = TestTask::new(condvar.wait_owned(mutex.try_lock_owned().unwrap()));
     assert!(second.poll().is_pending());
 
-    let held = mutex.clone().try_lock_owned().unwrap();
+    let held = mutex.try_lock_owned().unwrap();
     condvar.notify_one();
     assert!(first.is_woken());
     assert!(first.poll().is_pending());
@@ -288,7 +288,7 @@ fn predicate_waits_support_unsized_state() {
     assert!(mutex.try_lock().is_none());
     drop(guard);
 
-    let guard = mutex.clone().try_lock_owned().unwrap();
+    let guard = mutex.try_lock_owned().unwrap();
     let mut owned = pin!(condvar.wait_while_owned(guard, |bytes| bytes[1] == 0));
     assert!(poll_once(owned.as_mut()).is_pending());
     mutex.try_lock().unwrap()[1] = 2;
