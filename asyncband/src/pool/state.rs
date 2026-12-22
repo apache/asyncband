@@ -99,33 +99,20 @@ impl<T> PoolState<T> {
     /// Retains matching idle objects without losing any object if the predicate panics.
     pub fn retain(&mut self, f: &mut impl FnMut(&mut T, ObjectStatus) -> bool) -> RetainResult<T> {
         let len = self.idle.len();
-        let mut retained = 0;
-        let mut current = 0;
+        let mut keep = |state: &mut ObjectState<T>| f(&mut state.o, state.status);
+        let mut retained = self
+            .idle
+            .iter_mut()
+            .position(|state| !keep(state))
+            .unwrap_or(len);
 
-        // Leave the deque untouched until the first object to remove is found. If the predicate
-        // panics, every object remains owned by the pool.
-        while current < len {
-            let state = &mut self.idle[current];
-            if !f(&mut state.o, state.status) {
-                current += 1;
-                break;
+        // Compact after the first rejection. A panic may change the order, but the
+        // pool owns every object until all predicate calls have completed.
+        for current in retained + 1..len {
+            if keep(&mut self.idle[current]) {
+                self.idle.swap(retained, current);
+                retained += 1;
             }
-            current += 1;
-            retained += 1;
-        }
-
-        // Compact retained objects in place. A panic may change their order, but no object is
-        // removed until every predicate call has completed.
-        while current < len {
-            let state = &mut self.idle[current];
-            if !f(&mut state.o, state.status) {
-                current += 1;
-                continue;
-            }
-
-            self.idle.swap(retained, current);
-            current += 1;
-            retained += 1;
         }
 
         let removed = self

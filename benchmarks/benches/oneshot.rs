@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fmt;
 use std::future::Future;
 use std::future::IntoFuture;
 use std::hint::black_box;
@@ -33,54 +34,42 @@ use benchmarks::runtime::multi_thread;
 const REQUESTS_PER_ROUND: usize = 1_024;
 
 trait OneshotPeer {
-    type OneshotTx<T: Send + 'static>: Send + 'static;
-    type OneshotRx<T: Send + 'static>: IntoFuture<Output = Self::RecvOut<T>, IntoFuture: Send>
+    type OneshotTx: Send + 'static;
+    type OneshotRx: IntoFuture<Output = Result<usize, Self::RecvError>, IntoFuture: Send>
         + Send
         + 'static;
-    type RecvOut<T: Send + 'static>;
+    type RecvError: fmt::Debug;
     type MpscTx: Send + Sync + 'static;
     type MpscRx: Send + 'static;
 
-    fn oneshot<T: Send + 'static>() -> (Self::OneshotTx<T>, Self::OneshotRx<T>);
+    fn oneshot() -> (Self::OneshotTx, Self::OneshotRx);
 
-    fn send_oneshot<T: Send + 'static>(tx: Self::OneshotTx<T>, value: T);
-
-    fn unwrap_oneshot<T: Send + 'static>(out: Self::RecvOut<T>) -> T;
+    fn send_oneshot(tx: Self::OneshotTx, value: usize);
 
     fn mpsc_bounded(capacity: usize) -> (Self::MpscTx, Self::MpscRx);
 
-    fn send_req(
-        tx: &Self::MpscTx,
-        reply: Self::OneshotTx<usize>,
-    ) -> impl Future<Output = ()> + Send;
+    fn send_req(tx: &Self::MpscTx, reply: Self::OneshotTx) -> impl Future<Output = ()> + Send;
 
-    fn recv_req(
-        rx: &mut Self::MpscRx,
-    ) -> impl Future<Output = Option<Self::OneshotTx<usize>>> + Send;
+    fn recv_req(rx: &mut Self::MpscRx) -> impl Future<Output = Option<Self::OneshotTx>> + Send;
 }
 
 struct Asyncband;
 
 impl OneshotPeer for Asyncband {
-    type OneshotTx<T: Send + 'static> = asyncband::oneshot::Sender<T>;
-    type OneshotRx<T: Send + 'static> = asyncband::oneshot::Receiver<T>;
-    type RecvOut<T: Send + 'static> = Result<T, asyncband::oneshot::RecvError>;
-    type MpscTx = asyncband::mpsc::BoundedSender<Self::OneshotTx<usize>>;
-    type MpscRx = asyncband::mpsc::BoundedReceiver<Self::OneshotTx<usize>>;
+    type OneshotTx = asyncband::oneshot::Sender<usize>;
+    type OneshotRx = asyncband::oneshot::Receiver<usize>;
+    type RecvError = asyncband::oneshot::RecvError;
+    type MpscTx = asyncband::mpsc::BoundedSender<Self::OneshotTx>;
+    type MpscRx = asyncband::mpsc::BoundedReceiver<Self::OneshotTx>;
 
     #[inline]
-    fn oneshot<T: Send + 'static>() -> (Self::OneshotTx<T>, Self::OneshotRx<T>) {
+    fn oneshot() -> (Self::OneshotTx, Self::OneshotRx) {
         asyncband::oneshot::channel()
     }
 
     #[inline]
-    fn send_oneshot<T: Send + 'static>(tx: Self::OneshotTx<T>, value: T) {
+    fn send_oneshot(tx: Self::OneshotTx, value: usize) {
         tx.send(value).unwrap();
-    }
-
-    #[inline]
-    fn unwrap_oneshot<T: Send + 'static>(out: Self::RecvOut<T>) -> T {
-        out.unwrap()
     }
 
     fn mpsc_bounded(capacity: usize) -> (Self::MpscTx, Self::MpscRx) {
@@ -88,12 +77,12 @@ impl OneshotPeer for Asyncband {
     }
 
     #[inline]
-    async fn send_req(tx: &Self::MpscTx, reply: Self::OneshotTx<usize>) {
+    async fn send_req(tx: &Self::MpscTx, reply: Self::OneshotTx) {
         tx.send(reply).await.unwrap();
     }
 
     #[inline]
-    async fn recv_req(rx: &mut Self::MpscRx) -> Option<Self::OneshotTx<usize>> {
+    async fn recv_req(rx: &mut Self::MpscRx) -> Option<Self::OneshotTx> {
         rx.recv().await.ok()
     }
 }
@@ -101,25 +90,20 @@ impl OneshotPeer for Asyncband {
 struct Tokio;
 
 impl OneshotPeer for Tokio {
-    type OneshotTx<T: Send + 'static> = tokio::sync::oneshot::Sender<T>;
-    type OneshotRx<T: Send + 'static> = tokio::sync::oneshot::Receiver<T>;
-    type RecvOut<T: Send + 'static> = Result<T, tokio::sync::oneshot::error::RecvError>;
-    type MpscTx = tokio::sync::mpsc::Sender<Self::OneshotTx<usize>>;
-    type MpscRx = tokio::sync::mpsc::Receiver<Self::OneshotTx<usize>>;
+    type OneshotTx = tokio::sync::oneshot::Sender<usize>;
+    type OneshotRx = tokio::sync::oneshot::Receiver<usize>;
+    type RecvError = tokio::sync::oneshot::error::RecvError;
+    type MpscTx = tokio::sync::mpsc::Sender<Self::OneshotTx>;
+    type MpscRx = tokio::sync::mpsc::Receiver<Self::OneshotTx>;
 
     #[inline]
-    fn oneshot<T: Send + 'static>() -> (Self::OneshotTx<T>, Self::OneshotRx<T>) {
+    fn oneshot() -> (Self::OneshotTx, Self::OneshotRx) {
         tokio::sync::oneshot::channel()
     }
 
     #[inline]
-    fn send_oneshot<T: Send + 'static>(tx: Self::OneshotTx<T>, value: T) {
-        tx.send(value).ok().unwrap();
-    }
-
-    #[inline]
-    fn unwrap_oneshot<T: Send + 'static>(out: Self::RecvOut<T>) -> T {
-        out.unwrap()
+    fn send_oneshot(tx: Self::OneshotTx, value: usize) {
+        tx.send(value).unwrap();
     }
 
     fn mpsc_bounded(capacity: usize) -> (Self::MpscTx, Self::MpscRx) {
@@ -127,12 +111,12 @@ impl OneshotPeer for Tokio {
     }
 
     #[inline]
-    async fn send_req(tx: &Self::MpscTx, reply: Self::OneshotTx<usize>) {
+    async fn send_req(tx: &Self::MpscTx, reply: Self::OneshotTx) {
         tx.send(reply).await.unwrap();
     }
 
     #[inline]
-    async fn recv_req(rx: &mut Self::MpscRx) -> Option<Self::OneshotTx<usize>> {
+    async fn recv_req(rx: &mut Self::MpscRx) -> Option<Self::OneshotTx> {
         rx.recv().await
     }
 }
@@ -151,9 +135,9 @@ fn bench_request_reply<O: OneshotPeer>(
         runtime.block_on(async {
             let mut sum = 0usize;
             for i in 0..REQUESTS_PER_ROUND {
-                let (reply_tx, reply_rx) = O::oneshot::<usize>();
+                let (reply_tx, reply_rx) = O::oneshot();
                 O::send_req(&req_tx, reply_tx).await;
-                let value = O::unwrap_oneshot(reply_rx.await);
+                let value = reply_rx.await.unwrap();
                 sum = sum.wrapping_add(value ^ i);
             }
             black_box(sum)
@@ -170,9 +154,9 @@ pub fn register(runner: &mut Runner) {
         implementations!([Asyncband, Tokio], |O, bencher| {
             let mut cx = bench_context();
             bencher.bench_local(|| {
-                let (tx, rx) = O::oneshot::<usize>();
+                let (tx, rx) = O::oneshot();
                 O::send_oneshot(tx, black_box(1usize));
-                O::unwrap_oneshot(poll_ready(rx.into_future(), &mut cx))
+                poll_ready(rx.into_future(), &mut cx).unwrap()
             });
         }),
     );
@@ -183,11 +167,11 @@ pub fn register(runner: &mut Runner) {
         implementations!([Asyncband, Tokio], |O, bencher| {
             let mut cx = bench_context();
             bencher.bench_local(|| {
-                let (tx, rx) = O::oneshot::<usize>();
+                let (tx, rx) = O::oneshot();
                 let mut rx = pin!(rx.into_future());
                 poll_pending(rx.as_mut(), &mut cx);
                 O::send_oneshot(tx, black_box(1usize));
-                O::unwrap_oneshot(poll_pinned_ready(rx.as_mut(), &mut cx))
+                poll_pinned_ready(rx.as_mut(), &mut cx).unwrap()
             });
         }),
     );
