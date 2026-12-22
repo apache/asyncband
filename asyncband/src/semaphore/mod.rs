@@ -163,7 +163,11 @@ impl Semaphore {
     ///
     /// # Panics
     ///
-    /// Panics if adding the permits would overflow the total permit count.
+    /// Panics if this release would raise the available permit count above `usize::MAX`.
+    ///
+    /// This check excludes permits held by guards or assigned to pending acquisitions. Even if
+    /// this call succeeds, dropping a guard or cancelling an acquisition can later panic if
+    /// returning those permits would exceed the limit.
     ///
     /// # Examples
     ///
