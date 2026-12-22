@@ -73,6 +73,8 @@ Decision: [#257](https://github.com/apache/asyncband/pull/257).
 
 ## Documentation
 
+Asyncband publishes one API reference on docs.rs with all features enabled. Check intra-doc links in that configuration with `cargo x lint`. The `cargo x check` feature matrix covers compilation only. Keep cross-feature links and do not report or work around warnings caused solely by disabled features in local rustdoc builds ([#261](https://github.com/apache/asyncband/pull/261#issuecomment-5482277091)).
+
 Keep each Markdown prose paragraph and list item on one source line. Format Markdown tables so their columns and separators align in the source. Keep skill resource links within the skill directory; reference other skills or agents by name and resolve repository paths from the supplied repository root.
 
 Write public API documentation from Asyncband's observable contracts. Start with a short action or query summary, then describe waiting conditions, ordering, ownership, and state changes relevant to callers. Keep implementation details out unless callers need them to use the API correctly. Use public API names as intra-doc link labels and hide private module paths in explicit link targets so internal layouts do not leak into rendered prose.
