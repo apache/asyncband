@@ -24,12 +24,14 @@ use crate::internal::update_waker;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 
+/// A grant assigns capacity to a detached waiter node until its future claims or releases it.
 pub enum GrantWaiter {
     Waiting(Waker),
     Granted,
 }
 
 impl WaitList<GrantWaiter> {
+    /// Registers an operation waiting for capacity or refreshes its waker without losing its place.
     #[inline]
     #[must_use = "drop the replaced waker after releasing the queue lock"]
     pub fn register_waiter(&mut self, id: &mut Option<WaiterId>, current: &Waker) -> Option<Waker> {

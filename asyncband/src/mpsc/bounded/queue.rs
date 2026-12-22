@@ -862,18 +862,7 @@ impl<T> Shared<T> {
         if self.producer.tail.load(Ordering::Acquire) & RX_WAITING_BIT == 0 {
             return;
         }
-        let waker = {
-            let mut control = self.endpoint.control.lock();
-            self.producer
-                .tail
-                .fetch_and(!RX_WAITING_BIT, Ordering::Release);
-            control
-                .recv_slot_ticket
-                .is_none()
-                .then(|| control.recv_waker.take())
-                .flatten()
-        };
-        if let Some(waker) = waker {
+        if let Some(waker) = self.take_recv_waker() {
             waker.wake();
         }
     }
@@ -973,7 +962,6 @@ impl<T> Shared<T> {
                 }
                 Err(TryRecvError::Empty) => {
                     let mut control = self.endpoint.control.lock();
-                    control.recv_slot_ticket = None;
                     let old_waker = register_waker(&mut control.recv_waker, cx.waker());
                     let prev_tail = self
                         .producer
