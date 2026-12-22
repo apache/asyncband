@@ -99,6 +99,10 @@ pub trait ManageObject: Send + Sync {
 
     /// Checks whether `o` can be reused for another checkout, refreshing it if needed.
     ///
+    /// The pool calls this method only when checking out an idle object. The check may inspect
+    /// local state or await I/O, such as a network ping. See [recycling diagnostics and check
+    /// timing](crate::pool#recycling-diagnostics-and-check-timing).
+    ///
     /// # Errors
     ///
     /// Returns an implementation-defined error when the object should not be reused. The pool
