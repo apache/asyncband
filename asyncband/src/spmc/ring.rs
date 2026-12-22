@@ -156,6 +156,11 @@ impl<T> Shared<T> {
         }
         let wake = {
             let mut consumer = self.consumer.lock();
+            // An active receiver can drain the ring between publication and this lock.
+            // Leave the next waiter registered until there is a value to receive.
+            if !self.has_value(&mut consumer) {
+                return;
+            }
             let wake = consumer.recv_waiters.notify_one();
             self.update_recv_waiting(&consumer);
             wake
@@ -428,5 +433,32 @@ impl<T> Drop for Recv<'_, T> {
             waker.wake();
         }
         drop(retired);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+
+    use super::*;
+    use crate::test_support::WakeCounter;
+    use crate::test_support::poll_once;
+
+    #[test]
+    fn draining_before_notification_keeps_the_waiter_registered() {
+        let shared = Shared::new(2);
+        let (waker, wakes) = WakeCounter::new();
+        let mut cx = Context::from_waker(&waker);
+        let mut receive = pin!(shared.recv());
+        assert!(receive.as_mut().poll(&mut cx).is_pending());
+
+        // Resume the producer's notification after a competing receiver drained the ring.
+        shared.notify_receiver();
+        assert_eq!(wakes.count(), 0);
+
+        // SAFETY: This is the only producer.
+        unsafe { shared.try_send(7) }.unwrap();
+        assert_eq!(wakes.count(), 1);
+        assert_eq!(poll_once(receive.as_mut()), Poll::Ready(Ok(7)));
     }
 }
