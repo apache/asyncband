@@ -134,15 +134,16 @@ mod tests {
     #[test]
     fn partial_drains_release_segments_and_an_empty_queue_keeps_at_most_one() {
         let mut queue = SegmentedQueue::new();
-        // Four values of 8 KiB fill a segment. Start mid-ring so the first segment wraps.
-        queue.push([0u64; 1024]);
-        queue.push([0; 1024]);
-        pop(&mut queue);
-        pop(&mut queue);
-
-        for value in 0..64 {
+        // Four values of 8 KiB fill a segment. Drop two placeholders so the first segment wraps.
+        for value in [0u64, 0, 0, 1] {
             queue.push([value; 1024]);
         }
+        pop(&mut queue);
+        pop(&mut queue);
+        for value in 2..64 {
+            queue.push([value; 1024]);
+        }
+        assert!(!queue.front.as_slices().1.is_empty());
         assert_eq!(allocated_bytes(&queue), 16 * SEGMENT_BYTES);
         for value in 0..32 {
             assert_eq!(pop(&mut queue).unwrap(), [value; 1024]);
