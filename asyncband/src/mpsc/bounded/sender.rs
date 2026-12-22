@@ -65,9 +65,6 @@ impl<T> BoundedSender<T> {
 
     /// Sends a value, waiting for capacity when the queue is full.
     ///
-    /// Once capacity is acquired, claiming the next queue slot and copying `value` proceeds as
-    /// described on [`try_send`](Self::try_send).
-    ///
     /// # Errors
     ///
     /// Returns [`SendError`] containing the unsent value if the receiver has been dropped.
@@ -100,7 +97,7 @@ impl<T> BoundedSender<T> {
     ///
     /// # Errors
     ///
-    /// Returns `SendError(())` if the receiver has been dropped. A successful reservation
+    /// Returns [`SendError`]`(())` if the receiver has been dropped. A successful reservation
     /// can still fail to send if disconnection happens before [`Permit::send`].
     ///
     /// # Cancellation
@@ -157,10 +154,10 @@ impl<T> BoundedSender<T> {
 
     /// Sends a value without waiting for capacity.
     ///
-    /// Acquiring capacity and claiming a queue position are separate steps: a concurrent sender can
-    /// observe [`TrySendError::Full`] as soon as the last capacity unit is taken, including while
-    /// another sender holds a [`Permit`] or has just acquired capacity and has not yet claimed its
-    /// queue slot.
+    /// Held [`Permit`]s and in-flight sends occupy capacity. This method can report
+    /// [`TrySendError::Full`] before a message is visible to
+    /// [`BoundedReceiver::try_recv`](crate::mpsc::BoundedReceiver::try_recv) or
+    /// [`BoundedReceiver::is_empty`](crate::mpsc::BoundedReceiver::is_empty).
     ///
     /// # Errors
     ///

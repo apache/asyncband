@@ -188,6 +188,9 @@ impl Semaphore {
     /// The [`SemaphorePermit`] borrows this semaphore and returns its permits on drop unless
     /// [`SemaphorePermit::forget`] consumes it first.
     ///
+    /// Requesting `0` permits succeeds immediately, even with queued requests or outstanding debt
+    /// from [`reduce_permits`](Self::reduce_permits).
+    ///
     /// # Examples
     ///
     /// ```
@@ -216,8 +219,13 @@ impl Semaphore {
     /// waiting for the rest, delaying smaller requests behind it.
     /// Dropping the guard returns its permits unless you call [`SemaphorePermit::forget`].
     ///
+    /// Requesting `0` permits succeeds immediately, even with queued requests or outstanding debt
+    /// from [`reduce_permits`](Self::reduce_permits).
+    ///
     /// # Cancellation
     ///
+    /// Queuing begins on the first poll. Dropping an unpolled future has no effect on the
+    /// semaphore.
     /// Dropping a pending future removes the request and returns any permits already assigned to
     /// it. Retrying joins the back of the queue.
     ///
@@ -260,6 +268,9 @@ impl Semaphore {
     /// [`Arc`]. On success, the [`OwnedSemaphorePermit`] holds a clone of the `Arc` and returns
     /// its permits on drop unless [`OwnedSemaphorePermit::forget`] consumes it first.
     ///
+    /// Requesting `0` permits succeeds immediately, even with queued requests or outstanding debt
+    /// from [`reduce_permits`](Self::reduce_permits).
+    ///
     /// # Examples
     ///
     /// ```
@@ -292,8 +303,13 @@ impl Semaphore {
     /// This method shares a queue with [`acquire`](Self::acquire). Dropping the guard returns
     /// its permits unless you call [`OwnedSemaphorePermit::forget`].
     ///
+    /// Requesting `0` permits succeeds immediately, even with queued requests or outstanding debt
+    /// from [`reduce_permits`](Self::reduce_permits).
+    ///
     /// # Cancellation
     ///
+    /// Queuing begins on the first poll. Dropping an unpolled future has no effect on the
+    /// semaphore. It still releases its owned [`Arc`].
     /// Dropping a pending future removes the request, returns any permits already assigned to
     /// it, and drops the future's `Arc`. Retrying joins the back of the queue.
     ///

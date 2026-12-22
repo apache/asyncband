@@ -40,10 +40,17 @@ pub fn from_access<T: ?Sized>(access: WriteAccess<&RwLock<T>>) -> RwLockWriteGua
 impl<T: ?Sized> RwLock<T> {
     /// Waits for exclusive access and returns a guard borrowing this lock.
     ///
+    /// See the [module documentation](crate::rwlock) for queue ordering.
+    ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes the request and returns any permits already assigned to
-    /// it. Retrying joins the back of the queue.
+    /// Dropping an unpolled future has no effect. Dropping a pending future removes the request and
+    /// releases any reader slots or exclusive access already granted to it. Retrying joins the back
+    /// of the queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding any read or write guard for the same lock deadlocks.
     pub async fn write(&self) -> RwLockWriteGuard<'_, T> {
         let access = WriteAccess::acquire(self).await;
         RwLockWriteGuard { access }
@@ -58,7 +65,12 @@ impl<T: ?Sized> RwLock<T> {
 
 /// Exclusive access to a locked value borrowed for the guard lifetime.
 ///
-/// Created by [`RwLock::write`]. Dropping the guard releases its access.
+/// Created by [`RwLock::write`], [`RwLock::try_write`],
+/// [`UpgradableRwLock::write`](crate::rwlock::UpgradableRwLock::write),
+/// [`UpgradableRwLock::try_write`](crate::rwlock::UpgradableRwLock::try_write),
+/// [`RwLockUpgradableReadGuard::upgrade`](crate::rwlock::RwLockUpgradableReadGuard::upgrade), and
+/// [`RwLockUpgradableReadGuard::try_upgrade`](crate::rwlock::RwLockUpgradableReadGuard::try_upgrade).
+/// Dropping the guard releases its access.
 #[must_use = "dropping the guard releases its write access immediately"]
 pub struct RwLockWriteGuard<'a, T: ?Sized> {
     access: WriteAccess<&'a RwLock<T>>,

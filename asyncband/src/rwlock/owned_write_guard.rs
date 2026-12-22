@@ -40,8 +40,13 @@ impl<T: ?Sized> RwLock<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes the request and returns any permits already assigned to
-    /// it. Retrying joins the back of the queue. The future also releases its owned `Arc`.
+    /// Dropping an unpolled future leaves the lock unchanged. Dropping a pending future removes the
+    /// request and releases any reader slots or exclusive access already granted to it. In either
+    /// case, the future releases its owned [`Arc`]. Retrying joins the back of the queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding any read or write guard for the same lock deadlocks.
     pub async fn write_owned(self: Arc<Self>) -> OwnedRwLockWriteGuard<T> {
         let access = WriteAccess::acquire(self).await;
         OwnedRwLockWriteGuard { access }

@@ -27,25 +27,33 @@
 //!
 //! Receiving a value advances the subscription before returning that value. The channel tracks
 //! unread messages, not application work: retaining a received value or processing it
-//! asynchronously does not hold backlog capacity. `recv` and `try_recv` hand out the channel's own
-//! `Arc<T>`, so an `Arc` kept past the receive keeps its payload alive after the message has left
-//! the backlog, and a bounded channel's capacity limits retained messages rather than memory.
-//! Callers that wrapped values in an `Arc` only to avoid broadcast cloning can send `T` directly,
-//! since the channel already shares one `Arc<T>` with every receiver. There is no acknowledgement
-//! or processing-completion barrier. If `T::clone` panics inside `recv_cloned` or
-//! `try_recv_cloned`, that subscription has still advanced past the value.
+//! asynchronously does not hold backlog capacity.
 //!
-//! Shared receives of the same message also share its interior mutable state: changes made through
-//! one subscriber's `Arc<T>` can be observed by the others. To preserve the previous owning-receive
-//! behavior, use `recv_cloned` or `try_recv_cloned`. These methods follow `T`'s `Clone` semantics,
-//! which need not produce an independent copy of its state.
+//! [`BoundedReceiver::recv`] and
+//! [`BoundedReceiver::try_recv`] return the
+//! same `Arc<T>` to all subscribers for a given message. Keeping the `Arc` keeps the payload alive
+//! after it leaves the backlog. Subscribers can observe changes to shared interior mutable state.
+//!
+//! For an owned `T`, use
+//! [`BoundedReceiver::recv_cloned`] or
+//! [`BoundedReceiver::try_recv_cloned`].
+//! Cloning follows `T`'s `Clone` semantics and may still share state. If `T::clone` panics, the
+//! subscription has already advanced past the value.
+//!
+//! [`UnboundedReceiver`] offers the same four methods
+//! with the same ownership and delivery guarantees.
 //!
 //! Sending with no subscriptions discards the value and succeeds. A later subscription starts
 //! with future publications; it does not replay discarded or previously retained values.
 //!
-//! Operations briefly acquire internal mutexes. No mutex is held across an await point or while
-//! cloning or dropping payloads. The `try_*` methods do not wait for messages or capacity, but may
-//! wait to acquire a mutex. Sending a value does not wait for subscribers to receive or process it.
+//! Sending a value does not wait for subscribers to receive or process that value. No internal
+//! lock is held across an await point or while cloning or dropping payloads.
+//!
+//! On a bounded channel, `try_*` methods never wait for messages or capacity. On an unbounded
+//! channel, [`UnboundedReceiver::try_recv`](crate::broadcast::mpmc::UnboundedReceiver::try_recv)
+//! and [`UnboundedReceiver::try_recv_cloned`](crate::broadcast::mpmc::UnboundedReceiver::try_recv_cloned)
+//! never wait for new messages, though they may wait if a concurrent publisher is finishing
+//! a publication it has already claimed.
 
 mod bounded;
 pub use self::bounded::BoundedReceiver;

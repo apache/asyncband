@@ -93,8 +93,6 @@ pub trait FutureExt: IntoFuture {
     /// [`blocking`](crate::blocking) module documentation for other runtime limitations and
     /// executor-thread caveats.
     ///
-    /// # Returns
-    ///
     /// Returns `Some(output)` if the future completes, or `None` when the timeout is observed
     /// while the future is pending.
     ///

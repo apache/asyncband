@@ -39,8 +39,15 @@ impl<T: ?Sized> RwLock<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future removes the request and returns any permits already assigned to
-    /// it. Retrying joins the back of the queue. The future also releases its owned `Arc`.
+    /// Dropping an unpolled future leaves the lock unchanged. Dropping a pending future removes the
+    /// request and releases any reader slot already assigned to it. In either case, the future
+    /// releases its owned [`Arc`]. Retrying joins the back of the queue.
+    ///
+    /// # Deadlocks
+    ///
+    /// Awaiting this method while holding a read guard for the same lock can deadlock if a writer
+    /// is queued ahead or the reader limit is one. Holding a write guard for the same lock while
+    /// awaiting this method deadlocks.
     pub async fn read_owned(self: Arc<Self>) -> OwnedRwLockReadGuard<T> {
         OwnedRwLockReadGuard {
             access: ReadAccess::acquire(self).await,
@@ -59,8 +66,9 @@ impl<T: ?Sized> RwLock<T> {
 
 /// Shared access to a locked value kept alive by an `Arc`.
 ///
-/// Created by [`RwLock::read_owned`] and [`RwLock::try_read_owned`]. Dropping the guard
-/// releases its access.
+/// Created by [`RwLock::read_owned`], [`RwLock::try_read_owned`], and
+/// [`OwnedRwLockWriteGuard::downgrade`](crate::rwlock::OwnedRwLockWriteGuard::downgrade). Dropping
+/// the guard releases its access.
 #[must_use = "dropping the guard releases its read access immediately"]
 pub struct OwnedRwLockReadGuard<T: ?Sized> {
     pub(crate) access: ReadAccess<Arc<RwLock<T>>>,

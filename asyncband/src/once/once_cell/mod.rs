@@ -36,16 +36,14 @@ use crate::internal::value_cell::ValueCell;
 ///
 /// Callers provide an initializer when accessing an empty cell. An initializer that returns an
 /// error, panics, or is cancelled leaves the cell empty so a later caller can retry. Use
-/// `LazyCell` instead when the cell should own a one-shot initializer and preserve its in-flight
-/// future across caller cancellation.
+/// [`LazyCell`](crate::once::LazyCell) when the cell should own a one-shot initializer and
+/// preserve its in-flight future across caller cancellation.
 ///
 /// # Examples
 ///
 /// ```
 /// # #[tokio::main]
 /// # async fn main() {
-/// use std::sync::Arc;
-///
 /// use asyncband::once::OnceCell;
 ///
 /// static CELL: OnceCell<u8> = OnceCell::new();
@@ -99,7 +97,7 @@ impl<T> OnceCell<T> {
         self.value.get()
     }
 
-    /// Returns an exclusive reference to the stored value without blocking or initializing.
+    /// Returns an exclusive reference to the stored value without waiting or initializing.
     ///
     /// Yields [`None`] when the cell is empty. Because `&mut self` forbids concurrent access, no
     /// asynchronous initialization can be in flight during this call.
@@ -336,7 +334,13 @@ impl<T> OnceCell<T> {
     /// # Cancellation
     ///
     /// Dropping a pending future drops `value` without storing it. It does not cancel another
-    /// caller's initialization.
+    /// caller's initialization. Retrying checks the cell again and stores the new value if the
+    /// cell is empty.
+    ///
+    /// # Deadlocks
+    ///
+    /// An active initializer must not await `try_insert` on the same cell, because the call
+    /// waits for that initializer to finish.
     ///
     /// # Examples
     ///
@@ -376,7 +380,13 @@ impl<T> OnceCell<T> {
     /// # Cancellation
     ///
     /// Dropping a pending future drops `value` without storing it. It does not cancel another
-    /// caller's initialization.
+    /// caller's initialization. Retrying checks the cell again and stores the new value if the
+    /// cell is empty.
+    ///
+    /// # Deadlocks
+    ///
+    /// An active initializer must not await `set` on the same cell, because the call
+    /// waits for that initializer to finish.
     ///
     /// # Examples
     ///

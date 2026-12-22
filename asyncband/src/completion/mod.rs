@@ -23,10 +23,10 @@
 //! The stored value is returned by reference, so callers decide whether to borrow it, clone it, or
 //! use an [`Arc`]-wrapped value when they need independently owned shared results.
 //!
-//! Unlike `oneshot`, which transfers one value to one receiver, completion can fan one result out
-//! to many current and future observers without creating and managing one channel per observer.
-//! Unlike `OnceCell`, initialization is controlled only by the distinct completer capability;
-//! observers can only inspect or wait for the result.
+//! [`oneshot`](crate::oneshot) transfers one value to one receiver. A completion shares one result
+//! with any number of current and future observers. Unlike [`OnceCell`](crate::once::OnceCell),
+//! a completion can only be initialized by its completer. Observers can only inspect or wait for
+//! the result.
 //!
 //! # Examples
 //!
@@ -95,7 +95,8 @@ impl<T> Shared<T> {
     }
 }
 
-/// The error returned by [`Completion::wait`] when the completer was dropped without a value.
+/// The error reported by [`Completion::wait`] and [`Completion::get`] when the completer was
+/// dropped without publishing a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Abandoned(());
 
@@ -208,7 +209,7 @@ impl<T> Completion<T> {
     /// and has not published a value.
     ///
     /// Returns `Some(Ok(&value))` after [`Completer::complete`] publishes a value, and
-    /// `Some(Err(Abandoned))` if the completer was dropped without publishing one. Once this
+    /// `Some(Err(`[`Abandoned`]`))` if the completer was dropped without publishing one. Once this
     /// returns `Some(...)`, every subsequent call on any observer of this completion returns the
     /// same outcome.
     ///

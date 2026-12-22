@@ -21,12 +21,13 @@
 //! it retains at most one signal, coalescing further sets. A [`ManualResetEvent`] releases all
 //! registered waits and remains set until explicitly reset.
 //!
-//! Both types offer `is_set` to inspect the state without changing it and `try_wait` to attempt
-//! an immediate wait. A successful wait consumes the signal only for an auto-reset event.
+//! [`AutoResetEvent::is_set`] and [`ManualResetEvent::is_set`] inspect the state without changing
+//! it. [`AutoResetEvent::try_wait`] and [`ManualResetEvent::try_wait`] attempt an immediate wait. A
+//! successful wait consumes the signal only for an auto-reset event.
 //!
 //! Both types retain state, unlike a condition variable's unbuffered notifications. Use a
-//! semaphore when unused permits must accumulate, or a watch channel when each receiver needs to
-//! observe state changes independently.
+//! [`semaphore`](crate::semaphore) when unused permits must accumulate, or a
+//! [`watch`](crate::watch) channel when each receiver needs to observe state changes independently.
 
 mod auto_reset;
 pub use self::auto_reset::AutoResetEvent;

@@ -30,24 +30,22 @@ pub use self::sender::Permit;
 
 mod queue;
 
-/// Creates a bounded mpsc channel with room for `buffer` queued messages.
+/// Creates a bounded mpsc channel with a fixed capacity of `buffer` messages.
 ///
-/// [`BoundedSender::send`] waits for capacity when the buffer is full. Receiving a message releases
-/// one slot for a waiting sender. Capacity is granted in the order that pending `send` and
-/// `reserve` operations enter the wait queue; new senders cannot take an already granted slot.
+/// Queued messages and held [`Permit`](crate::mpsc::Permit)s share this capacity. Pending
+/// [`BoundedSender::send`] and [`BoundedSender::reserve`] calls receive capacity in FIFO order
+/// as slots become available.
 ///
-/// Message storage is preallocated for `buffer` values. Queued messages and outstanding
-/// reservations together occupy at most `buffer` capacity units. Sending is a two-step operation:
-/// [`BoundedSender::send`] and [`BoundedSender::try_send`] first acquire a capacity unit (just like
-/// [`BoundedSender::reserve`]) and then claim the next queue position to copy the message. While a
-/// concurrent send is between those two steps, another producer can observe
-/// [`TrySendError::Full`](crate::mpsc::TrySendError::Full) before the message becomes visible to
-/// [`BoundedReceiver::try_recv`] or [`BoundedReceiver::is_empty`].
+/// Held permits and in-flight sends can cause [`BoundedSender::try_send`] to report
+/// [`TrySendError::Full`](crate::mpsc::TrySendError::Full) even when [`BoundedReceiver::is_empty`]
+/// returns `true`. [`BoundedReceiver::try_recv`] may briefly wait for a concurrent sender to
+/// finish writing the next message.
+///
+/// No lock is held across an await point, while waking tasks, or while dropping messages.
 ///
 /// # Panics
 ///
-/// Panics if `buffer` is zero or the preallocated message storage exceeds the allocation size
-/// limit.
+/// Panics if `buffer` is zero or the message buffer exceeds the allocation size limit.
 #[track_caller]
 pub fn bounded<T>(buffer: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
     let Some(capacity) = NonZeroUsize::new(buffer) else {

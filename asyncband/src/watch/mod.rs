@@ -399,7 +399,7 @@ impl<T> Drop for Receiver<T> {
 impl<T> Receiver<T> {
     /// Returns a clone of the current value without marking its version observed.
     ///
-    /// Use `T = Arc<U>` when the underlying state is expensive to clone.
+    /// Use `T = `[`Arc`]`<U>` when the underlying state is expensive to clone.
     ///
     /// # Deadlocks
     ///
@@ -452,8 +452,8 @@ impl<T> Receiver<T> {
     ///
     /// Intermediate updates may be coalesced. An unseen final version remains available after all
     /// senders have been dropped.
-    /// The returned value and observed version correspond to the same publication. Use `T = Arc<U>`
-    /// when cloning the underlying value is expensive.
+    /// The returned value and observed version correspond to the same publication. Use `T =
+    /// `[`Arc`]`<U>` when cloning the underlying value is expensive.
     ///
     /// # Errors
     ///
@@ -486,8 +486,9 @@ impl<T> Receiver<T> {
 
     /// Returns whether all senders have been dropped.
     ///
-    /// This does not mark the current version observed, so it may return `true` while a final
-    /// unseen value is still available through [`Receiver::changed`].
+    /// This does not mark the current version observed. Even if it returns `true`,
+    /// [`Receiver::has_changed`] can report a final unseen value that [`Receiver::changed`]
+    /// can mark observed or [`Receiver::recv`] can return.
     pub fn is_disconnected(&self) -> bool {
         self.shared.closed.load(Ordering::Acquire)
     }

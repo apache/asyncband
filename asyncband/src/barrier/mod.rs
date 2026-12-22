@@ -141,14 +141,6 @@ impl Barrier {
     ///
     /// Each generation completes when `n` calls to [`wait`](Self::wait) have arrived. Passing zero
     /// selects the same immediately completing behavior as passing one.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::barrier::Barrier;
-    ///
-    /// let barrier = Barrier::new(3);
-    /// ```
     pub const fn new(n: u32) -> Self {
         // Normalize an empty group to one participant so every wait completes its own generation.
         let n = if n > 0 { n } else { 1 };
@@ -167,12 +159,7 @@ impl Barrier {
     /// arrived.
     ///
     /// The final participant to arrive completes the generation, wakes the waiting participants,
-    /// and is designated as that generation's leader.
-    ///
-    /// # Returns
-    ///
-    /// Returns a [`BarrierWaitResult`] identifying whether this call completed the generation
-    /// and was selected as its leader.
+    /// and receives the only [`BarrierWaitResult`] marked as leader.
     ///
     /// # Cancellation
     ///

@@ -51,13 +51,15 @@ use crate::internal::value_cell::ValueCell;
 /// naturally requires those stored types to be `Send`.
 ///
 /// `LazyCell` represents one asynchronous initialization attempt. If initialization needs
-/// access-time arguments or should retry after returning an error, use `OnceCell::get_or_try_init`
-/// instead. A `Result` may still be the stored value when an error should be cached.
+/// access-time arguments or should retry after returning an error, use
+/// [`OnceCell::get_or_try_init`](crate::once::OnceCell::get_or_try_init) instead. A `Result` may
+/// still be the stored value when an error should be cached.
 ///
 /// # Poisoning
 ///
-/// A panic while creating or polling the initialization future permanently poisons the cell. The
-/// panic is propagated to its caller, and future calls to any forcing method panic.
+/// A panic while creating or polling the initialization future or dropping the completed future
+/// permanently poisons the cell. The panic propagates to the caller, and all later forcing calls
+/// panic.
 ///
 /// # Examples
 ///
@@ -180,7 +182,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
 
     /// Returns a shared reference to the initialized value, if available.
     ///
-    /// This method never starts initialization or waits for an active attempt. It returns `None`
+    /// This method never starts initialization or waits for an active attempt. It returns [`None`]
     /// when the cell is uninitialized, initializing, or poisoned.
     #[inline]
     pub fn get(this: &Self) -> Option<&T> {
@@ -189,7 +191,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
 
     /// Returns an exclusive reference to the initialized value, if available.
     ///
-    /// This method never starts initialization. It returns `None` when the cell is uninitialized
+    /// This method never starts initialization. It returns [`None`] when the cell is uninitialized
     /// or poisoned.
     #[inline]
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
@@ -217,19 +219,20 @@ where
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending call preserves the initialization future in the cell. A later caller
-    /// resumes that same future instead of invoking the initializer again. Already performed
-    /// effects remain in place; initialization does not continue without a caller polling it.
+    /// Dropping a waiting call unregisters only that wait and leaves the active caller running.
+    /// Dropping the call driving initialization preserves the future in the cell. A waiting or
+    /// later caller resumes that same future without invoking the initializer again. Effects
+    /// already performed remain in place. Initialization advances only when a caller polls it.
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Deadlocks
     ///
-    /// The initializer must not await forced access to the same cell, because it would wait for
-    /// its own completion.
+    /// The initializer or initialization future must not await forced access to the same cell,
+    /// because it would wait for its own completion.
     ///
     /// # Examples
     ///
@@ -263,8 +266,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Examples
     ///
@@ -296,19 +299,20 @@ where
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending call preserves the initialization future in the cell. A later caller
-    /// resumes that same future instead of invoking the initializer again. Already performed
-    /// effects remain in place; initialization does not continue without a caller polling it.
+    /// Dropping a waiting call unregisters only that wait and leaves the active caller running.
+    /// Dropping the call driving initialization preserves the future in the cell. A waiting or
+    /// later caller resumes that same future without invoking the initializer again. Effects
+    /// already performed remain in place. Initialization advances only when a caller polls it.
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Deadlocks
     ///
-    /// The initializer must not await forced access to the same cell, because it would wait for
-    /// its own completion.
+    /// The initializer or initialization future must not await forced access to the same cell,
+    /// because it would wait for its own completion.
     ///
     /// # Examples
     ///
@@ -371,8 +375,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if the cell is poisoned. A panic while invoking or polling the initializer propagates
-    /// to the caller and poisons the cell; subsequent forcing calls panic as well.
+    /// Panics if the cell is poisoned. A panic while creating or polling the initialization
+    /// future or dropping the completed future propagates to the caller and poisons the cell.
     ///
     /// # Examples
     ///

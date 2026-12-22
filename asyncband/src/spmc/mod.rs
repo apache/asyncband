@@ -29,7 +29,7 @@
 //! receivers drain buffered messages before observing disconnection. Dropping the last receiver
 //! releases buffered messages and makes sending return the unsent value.
 //!
-//! # Example
+//! # Examples
 //!
 //! ```
 //! # #[tokio::main]

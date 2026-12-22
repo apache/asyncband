@@ -22,7 +22,7 @@ use std::fmt;
 /// An attempt to send a message or reserve capacity failed because the receiver has been dropped.
 ///
 /// Returned by [`UnboundedSender::send`], [`BoundedSender::send`], [`Permit::send`], and
-/// [`reserve`].
+/// [`BoundedSender::reserve`](crate::mpsc::BoundedSender::reserve).
 ///
 /// If sending fails, the error retains the unsent message. If reserving capacity fails, the error
 /// carries `()` because no message has been provided yet. Access the value with
@@ -30,7 +30,6 @@ use std::fmt;
 ///
 /// [`UnboundedSender::send`]: crate::mpsc::UnboundedSender::send
 /// [`BoundedSender::send`]: crate::mpsc::BoundedSender::send
-/// [`reserve`]: crate::mpsc::BoundedSender::reserve
 /// [`Permit::send`]: crate::mpsc::Permit::send
 #[derive(Clone, PartialEq, Eq)]
 pub struct SendError<T>(T);
@@ -68,10 +67,9 @@ impl<T> Error for SendError<T> {}
 
 /// An attempt to send or reserve capacity failed.
 ///
-/// Returned by [`try_send`](crate::mpsc::BoundedSender::try_send) and
-/// [`try_reserve`](crate::mpsc::BoundedSender::try_reserve). If sending fails, the error retains
-/// the unsent message; if reserving capacity fails, it carries `()` because no message has been
-/// provided yet.
+/// Returned by [`BoundedSender::try_send`](crate::mpsc::BoundedSender::try_send) and
+/// [`BoundedSender::try_reserve`](crate::mpsc::BoundedSender::try_reserve). A failed send retains
+/// the unsent message. A failed reservation carries `()` because no message was provided.
 #[derive(Clone, PartialEq, Eq)]
 pub enum TrySendError<T> {
     /// No capacity is available for sending or reserving a message.
@@ -118,6 +116,9 @@ impl<T> fmt::Debug for TrySendError<T> {
 impl<T> Error for TrySendError<T> {}
 
 /// An attempt to receive a value failed because the channel is disconnected.
+///
+/// Returned by [`BoundedReceiver::recv`](crate::mpsc::BoundedReceiver::recv)
+/// and [`UnboundedReceiver::recv`](crate::mpsc::UnboundedReceiver::recv).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecvError {
     /// All senders have been dropped, and no buffered messages remain.
@@ -133,6 +134,9 @@ impl fmt::Display for RecvError {
 impl Error for RecvError {}
 
 /// A non-blocking attempt to receive a value failed.
+///
+/// Returned by [`BoundedReceiver::try_recv`](crate::mpsc::BoundedReceiver::try_recv)
+/// and [`UnboundedReceiver::try_recv`](crate::mpsc::UnboundedReceiver::try_recv).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is currently available, but at least one sender remains.

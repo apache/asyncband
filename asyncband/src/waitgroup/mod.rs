@@ -298,14 +298,6 @@ impl Default for WaitGroup {
 
 impl WaitGroup {
     /// Creates a new `WaitGroup` containing one participant.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use asyncband::waitgroup::WaitGroup;
-    ///
-    /// let wg = WaitGroup::new();
-    /// ```
     #[inline]
     pub fn new() -> Self {
         Self {
