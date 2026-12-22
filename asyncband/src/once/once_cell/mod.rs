@@ -323,9 +323,9 @@ impl<T> OnceCell<T> {
         Ok(self.set_value_mut(value))
     }
 
-    /// Stores `value` if the cell is empty and returns a reference to it.
+    /// Waits for any active initializer, then inserts `value` if the cell is still empty.
     ///
-    /// Waits for an active initializer before checking whether a value has already been published.
+    /// Returns a reference to the inserted value on success.
     ///
     /// # Errors
     ///
@@ -337,6 +337,10 @@ impl<T> OnceCell<T> {
     ///
     /// Dropping a pending future drops `value` without storing it. It does not cancel another
     /// caller's initialization.
+    ///
+    /// # Deadlocks
+    ///
+    /// An initializer that awaits `try_insert` on the same cell waits for itself to finish.
     ///
     /// # Examples
     ///
@@ -364,9 +368,7 @@ impl<T> OnceCell<T> {
         }
     }
 
-    /// Stores `value` if the cell is empty.
-    ///
-    /// Waits for an active initializer before checking whether a value has already been published.
+    /// Waits for any active initializer, then stores `value` if the cell is still empty.
     ///
     /// # Errors
     ///
@@ -377,6 +379,10 @@ impl<T> OnceCell<T> {
     ///
     /// Dropping a pending future drops `value` without storing it. It does not cancel another
     /// caller's initialization.
+    ///
+    /// # Deadlocks
+    ///
+    /// An initializer that awaits `set` on the same cell waits for itself to finish.
     ///
     /// # Examples
     ///

@@ -187,6 +187,11 @@ impl Once {
     /// Dropping a pending future unregisters only this wait. It does not cancel initialization,
     /// change the completed state, or affect other waiters.
     ///
+    /// # Deadlocks
+    ///
+    /// An initializer must not await `wait` on the same `Once` because this wait cannot complete
+    /// until the initializer returns.
+    ///
     /// # Examples
     ///
     /// ```
