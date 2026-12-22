@@ -49,8 +49,7 @@ impl<T: ?Sized> RwLock<T> {
 
     /// Returns an owned read guard immediately, or `None` when no reader slot is available.
     ///
-    /// Only a successful acquisition clones the `Arc`; a `None` result leaves its reference count
-    /// unchanged.
+    /// Only a successful acquisition clones this `Arc`.
     pub fn try_read_owned(self: &Arc<Self>) -> Option<OwnedRwLockReadGuard<T>> {
         Some(OwnedRwLockReadGuard {
             access: ReadAccess::try_acquire_owned(self)?,
@@ -60,7 +59,8 @@ impl<T: ?Sized> RwLock<T> {
 
 /// Shared access to a locked value kept alive by an `Arc`.
 ///
-/// Created by [`RwLock::read_owned`]. Dropping the guard releases its access.
+/// Created by [`RwLock::read_owned`] and [`RwLock::try_read_owned`]. Dropping the guard
+/// releases its access.
 #[must_use = "dropping the guard releases its read access immediately"]
 pub struct OwnedRwLockReadGuard<T: ?Sized> {
     pub(crate) access: ReadAccess<Arc<RwLock<T>>>,

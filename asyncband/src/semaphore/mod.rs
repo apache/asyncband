@@ -256,12 +256,9 @@ impl Semaphore {
 
     /// Tries to acquire `permits` without waiting, returning an owned guard on success.
     ///
-    /// If too few permits are available, returns [`None`] without taking any.
-    /// The [`OwnedSemaphorePermit`] holds an [`Arc`] and returns its permits on drop unless
-    /// [`OwnedSemaphorePermit::forget`] consumes it first.
-    ///
-    /// Only a successful acquisition clones the `Arc`; a [`None`] result leaves its reference count
-    /// unchanged.
+    /// If too few permits are available, returns [`None`] without taking any or cloning this
+    /// [`Arc`]. On success, the [`OwnedSemaphorePermit`] holds a clone of the `Arc` and returns
+    /// its permits on drop unless [`OwnedSemaphorePermit::forget`] consumes it first.
     ///
     /// # Examples
     ///

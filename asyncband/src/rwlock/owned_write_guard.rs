@@ -49,8 +49,7 @@ impl<T: ?Sized> RwLock<T> {
 
     /// Returns an owned write guard immediately, or `None` when exclusive access is unavailable.
     ///
-    /// Only a successful acquisition clones the `Arc`; a `None` result leaves its reference count
-    /// unchanged.
+    /// Only a successful acquisition clones this `Arc`.
     pub fn try_write_owned(self: &Arc<Self>) -> Option<OwnedRwLockWriteGuard<T>> {
         Some(OwnedRwLockWriteGuard {
             access: WriteAccess::try_acquire_owned(self)?,
@@ -60,7 +59,8 @@ impl<T: ?Sized> RwLock<T> {
 
 /// Exclusive access to a locked value kept alive by an `Arc`.
 ///
-/// Created by [`RwLock::write_owned`]. Dropping the guard releases its access.
+/// Created by [`RwLock::write_owned`] and [`RwLock::try_write_owned`]. Dropping the guard
+/// releases its access.
 #[must_use = "dropping the guard releases its write access immediately"]
 pub struct OwnedRwLockWriteGuard<T: ?Sized> {
     access: WriteAccess<Arc<RwLock<T>>>,
