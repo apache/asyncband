@@ -64,7 +64,13 @@ pub struct RwLockReadGuard<'a, T: ?Sized> {
     pub(crate) access: ReadAccess<&'a RwLock<T>>,
 }
 
+// SAFETY: Moving `RwLockReadGuard<'_, T>` to another thread only grants `&T` access and releases a
+// read permit on drop without moving or dropping `T`, which is safe when `T: Sync`.
 unsafe impl<T: ?Sized + Sync> Send for RwLockReadGuard<'_, T> {}
+
+// SAFETY: `&RwLockReadGuard<'_, T>` exposes only `&T` and provides no `&RwLock<T>` accessor, so
+// sharing it across threads is safe when `T: Sync`.
+unsafe impl<T: ?Sized + Sync> Sync for RwLockReadGuard<'_, T> {}
 
 impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLockReadGuard<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
