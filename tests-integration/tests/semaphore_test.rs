@@ -32,8 +32,10 @@ use std::thread;
 
 use asyncband::blocking::FutureExt;
 use asyncband::semaphore::Semaphore;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::expect_ready;
+use tests_integration::poll_once;
 use tests_integration::poll_with;
 
 #[test]
@@ -238,22 +240,24 @@ fn cancellation_restores_permits_before_dropping_waker() {
 #[test]
 fn reduce_permits_takes_priority_over_pending_acquires() {
     let s = Semaphore::new(0);
-    let mut acquire = pin!(s.acquire(1));
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-
-    assert!(acquire.as_mut().poll(&mut context).is_pending());
-
+    let mut acquire = TestTask::new(s.acquire(1));
+    assert!(acquire.poll().is_pending());
     s.reduce_permits(1);
-    s.release(1);
-    assert!(acquire.as_mut().poll(&mut context).is_pending());
+
+    // Zero-permit requests bypass both the debt and the queued acquisition.
+    assert_eq!(s.try_acquire(0).unwrap().permits(), 0);
+    assert_eq!(expect_ready(poll_once(pin!(s.acquire(0)))).permits(), 0);
+    s.reduce_permits(0);
+    assert!(!acquire.is_woken());
 
     s.release(1);
-    let Poll::Ready(permit) = acquire.as_mut().poll(&mut context) else {
-        panic!("acquire should complete after the reduction debt is repaid");
-    };
+    assert!(!acquire.is_woken());
+    assert!(acquire.poll().is_pending());
+
+    s.release(1);
+    assert!(acquire.is_woken());
+    let permit = expect_ready(acquire.poll());
     assert_eq!(s.available_permits(), 0);
-
     drop(permit);
     assert_eq!(s.available_permits(), 1);
 }

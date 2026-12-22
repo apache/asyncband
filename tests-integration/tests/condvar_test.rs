@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use asyncband::condvar::Condvar;
 use asyncband::mutex::Mutex;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
@@ -247,6 +248,29 @@ fn wait_owned_reacquires_the_mutex() {
     *guard = 1;
     drop(guard);
     assert_eq!(*mutex.try_lock().unwrap(), 1);
+}
+
+#[test]
+fn cancelling_notified_wait_owned_after_mutex_grant_passes_notify_one() {
+    let mutex = Arc::new(Mutex::new(()));
+    let condvar = Condvar::new();
+    let mut first = TestTask::new(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    assert!(first.poll().is_pending());
+    let mut second = TestTask::new(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    assert!(second.poll().is_pending());
+
+    let held = mutex.clone().try_lock_owned().unwrap();
+    condvar.notify_one();
+    assert!(first.is_woken());
+    assert!(first.poll().is_pending());
+    drop(held);
+    assert!(first.is_woken());
+    assert!(!second.is_woken());
+
+    // Cancel after the mutex grant but before the first task can claim the guard.
+    drop(first);
+    assert!(second.is_woken());
+    drop(expect_ready(second.poll()));
 }
 
 #[test]

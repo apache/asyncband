@@ -92,3 +92,29 @@ fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
     assert!(wakes.count() > 0);
     assert!(waiting.as_mut().poll(&mut cx).is_ready());
 }
+
+#[test]
+fn permit_send_after_forgotten_recv_wakes_producer_and_releases_stale_waker() {
+    let (tx, mut rx) = bounded(1);
+    let (recv_waker, tracker) = WakeCounter::new();
+    let baseline = Arc::strong_count(&tracker);
+    let mut recv_cx = Context::from_waker(&recv_waker);
+
+    // Forget the stack-allocated wait to leave its registration behind without leaking a box.
+    let mut recv = rx.wait_next();
+    assert!(Pin::new(&mut recv).poll(&mut recv_cx).is_pending());
+    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    mem::forget(recv);
+    drop(rx);
+
+    let permit = tx.try_reserve().unwrap();
+    let (producer_waker, producer_wakes) = WakeCounter::new();
+    let mut producer_cx = Context::from_waker(&producer_waker);
+    let mut reserve = pin!(tx.reserve());
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_pending());
+
+    permit.send(1);
+    assert_eq!(producer_wakes.count(), 1);
+    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_ready());
+}

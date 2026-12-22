@@ -309,7 +309,7 @@ impl<L: Deref<Target = Latch> + Unpin> Future for LatchWait<L> {
 
 impl<L: Deref<Target = Latch>> Drop for LatchWait<L> {
     fn drop(&mut self) {
-        if self.token.is_some() {
+        if self.token.is_some() && self.latch.count() != 0 {
             self.latch.unregister_waiter(&mut self.token);
         }
     }

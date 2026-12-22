@@ -27,6 +27,7 @@ use std::thread;
 
 use asyncband::blocking::FutureExt;
 use asyncband::broadcast::mpmc::*;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
@@ -993,30 +994,32 @@ fn try_reserve_and_permit_send_commit_in_send_order_without_sequence_gaps() {
 }
 
 #[test]
-fn reserve_waits_for_slowest_receiver_and_yields_usable_permit() {
+fn reserve_waits_for_slowest_receiver_and_permit_send_wakes_all_receivers() {
     let (tx, mut fast) = bounded(1);
     let mut slow = tx.subscribe();
     tx.try_send(1).unwrap();
 
-    let (waker, tracker) = WakeCounter::new();
-    let mut reserve = pin!(tx.reserve());
-    assert!(poll_with(reserve.as_mut(), &waker).is_pending());
+    let mut reserve = TestTask::new(tx.reserve());
+    assert!(reserve.poll().is_pending());
 
     // Fast receiver draining does not free the shared slot while `slow` lags.
     assert_eq!(*fast.try_recv().unwrap(), 1);
-    assert_eq!(tracker.count(), 0);
-    assert!(poll_with(reserve.as_mut(), &waker).is_pending());
+    assert!(!reserve.is_woken());
+    assert!(reserve.poll().is_pending());
 
-    // Once `slow` consumes the retained message, `reserve` wakes and acquires a usable permit.
     assert_eq!(*slow.try_recv().unwrap(), 1);
-    assert_eq!(tracker.count(), 1);
-    let Poll::Ready(permit) = poll_with(reserve.as_mut(), &waker) else {
-        panic!("expected reserve to complete once the slowest receiver freed a slot");
-    };
-    permit.send(2);
+    assert!(reserve.is_woken());
+    let permit = expect_ready(reserve.poll());
 
-    assert_eq!(*fast.try_recv().unwrap(), 2);
-    assert_eq!(*slow.try_recv().unwrap(), 2);
+    let mut receivers = [TestTask::new(fast.recv()), TestTask::new(slow.recv())];
+    for recv in &mut receivers {
+        assert!(recv.poll().is_pending());
+    }
+    permit.send(2);
+    for mut recv in receivers {
+        assert!(recv.is_woken());
+        assert_eq!(*expect_ready(recv.poll()).unwrap(), 2);
+    }
 }
 
 #[test]

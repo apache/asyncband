@@ -40,6 +40,8 @@ All significant changes to this project will be documented in this file.
 * Release message storage in `mpmc::unbounded` and `spmc::unbounded` as a backlog drains instead of holding the peak until the last receiver drops, and avoid sends that pause every endpoint while a large backlog is copied into bigger storage. Bounded queues that allocate message storage lazily benefit in the same way. Some sends and receives cost slightly more, and channels that keep a very large backlog of large inline messages can be noticeably slower on some platforms.
 * Avoid cloning the stored value in `OnceMap::remove` when no other caller still holds a reference to the evicted entry; shared entries continue to clone on removal.
 * Avoid cloning the completed value in `singleflight::Group::{work, try_work}` when no other caller still holds a reference to the completed entry; coalesced callers sharing an entry continue to clone.
+* Shrink the futures returned by `Condvar::{wait, wait_owned, wait_while, wait_while_owned}`.
+* Speed up `broadcast::mpmc::Permit::send` when one or a few receivers are waiting for the next message.
 
 ### Bug fixes
 
