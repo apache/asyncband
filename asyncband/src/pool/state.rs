@@ -190,6 +190,8 @@ impl<T, M: ManageObject<Object = T>> PoolCore<T, M> {
 
     pub fn retain(&self, mut f: impl FnMut(&mut T, ObjectStatus) -> bool) -> RetainResult<T> {
         let mut result = self.slots.lock().retain(&mut f);
+        // The predicate may own a checked-out object or a lock needed by `on_detached`.
+        drop(f);
         for object in &mut result.removed {
             self.manager.on_detached(object);
         }
