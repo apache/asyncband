@@ -37,6 +37,11 @@ use crate::internal::coalesce::EntryTable;
 /// [`get`](Self::get), [`compute`](Self::compute), and [`try_compute`](Self::try_compute) return
 /// owned clones of `V`. Choose a cheaply cloned value type, such as `Arc<T>`, when entries are
 /// large or frequently shared.
+///
+/// # Deadlocks
+///
+/// Key comparisons and [`Borrow::borrow`] run while the map is locked. They must not reenter
+/// the same map, even for a different key. The computation itself runs outside the lock.
 pub struct OnceMap<K, V, S = RandomState> {
     table: EntryTable<K, V, S>,
 }
@@ -115,7 +120,8 @@ where
     /// # Panics
     ///
     /// A panic in `func` propagates to its caller without publishing a value. Another caller may
-    /// retry the computation.
+    /// retry the computation. If `V::clone` panics, the value has already been published and the
+    /// panic does not evict it.
     ///
     /// # Deadlocks
     ///
@@ -155,7 +161,8 @@ where
     /// # Panics
     ///
     /// A panic in `func` propagates to its caller without publishing a value. Another caller may
-    /// retry the computation.
+    /// retry the computation. If `V::clone` panics, the value has already been published and the
+    /// panic does not evict it.
     ///
     /// # Deadlocks
     ///
@@ -207,6 +214,10 @@ where
     /// in-flight entry leaves callers that already joined that attempt unaffected while preventing
     /// its result from being stored in the map. Use [`discard`](Self::discard) to evict an entry
     /// without returning or cloning its value.
+    ///
+    /// # Panics
+    ///
+    /// If `V::clone` panics, the entry has already been removed.
     pub fn remove<Q>(&self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,

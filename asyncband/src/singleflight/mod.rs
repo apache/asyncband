@@ -43,6 +43,11 @@ use crate::internal::coalesce::EntryTable;
 ///
 /// Different keys run independently. A group neither caches completed results nor limits overall
 /// concurrency.
+///
+/// # Deadlocks
+///
+/// Key comparisons and [`Borrow::borrow`] run while the group is locked. They must not reenter
+/// the same group, even for a different key. The computation itself runs outside the lock.
 pub struct Group<K, V, S = RandomState> {
     table: EntryTable<K, V, S>,
 }
@@ -108,7 +113,8 @@ where
     /// # Panics
     ///
     /// A panic in `func` propagates to its caller without publishing a value. Another caller may
-    /// retry the computation.
+    /// retry the computation. If `V::clone` panics, the entry has already completed and other
+    /// callers on that entry can still receive the value.
     ///
     /// # Deadlocks
     ///
@@ -176,7 +182,8 @@ where
     /// # Panics
     ///
     /// A panic in `func` propagates to its caller without publishing a value. Another caller may
-    /// retry the computation.
+    /// retry the computation. If `V::clone` panics, the entry has already completed and other
+    /// callers on that entry can still receive the value.
     ///
     /// # Deadlocks
     ///
