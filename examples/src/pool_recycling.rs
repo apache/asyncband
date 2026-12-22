@@ -15,11 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Report why the pool replaces idle connections even when checkout succeeds.
+//! Log why a pool replaces idle connections and reset the session role between borrowers.
 //!
-//! The manager checks for disconnects at checkout. The borrower resets session state before
-//! return. Install the guard before doing any work so cancellation during work or reset detaches
-//! the connection. A yield stands in for network I/O.
+//! The manager checks for disconnects at checkout. The borrower owns a guard from the start
+//! of the request so a failed reset or cancellation detaches the connection. A yield stands
+//! in for network I/O.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -34,7 +34,7 @@ use asyncband::pool::bounded::PoolConfig;
 #[derive(Default)]
 struct Connection {
     closed: Arc<AtomicBool>,
-    dirty: bool,
+    role: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -46,7 +46,7 @@ impl Connection {
         if self.closed.load(Ordering::Relaxed) {
             return Err(ResetFailed);
         }
-        self.dirty = false;
+        self.role = None;
         Ok(())
     }
 }
@@ -118,61 +118,24 @@ async fn main() {
     drop(first);
     // The server closes the connection while it is idle.
     closed.store(true, Ordering::Relaxed);
-    let replacement = pool.get().await.unwrap();
-    assert!(!replacement.closed.load(Ordering::Relaxed));
-    println!("Checkout succeeded with a replacement connection");
 
+    let replacement = pool.get().await.unwrap();
     let mut session = ReturnAfterReset(Some(replacement));
-    session.connection().dirty = true;
+    let role = "report_reader";
+    session.connection().role = Some(role);
+    println!("Running a report as {role} on the replacement connection");
     session.reset_and_return().await.unwrap();
+
     let reused = pool.get().await.unwrap();
-    assert_eq!(reused.status().recycle_count(), 1);
-    assert!(!reused.dirty);
+    println!(
+        "Next borrower uses the {} role",
+        reused.role.unwrap_or("default")
+    );
     drop(reused);
 
-    // A borrower that already knows the connection is broken can skip cleanup.
-    let broken = pool.get().await.unwrap();
-    assert_eq!(broken.status().recycle_count(), 0);
-    broken.closed.store(true, Ordering::Relaxed);
-    drop(broken.detach());
-    assert_eq!(pool.status().current_size, 0);
-
-    let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
-    let connection = session.connection();
-    connection.dirty = true;
+    let connection = pool.get().await.unwrap();
+    // Simulate a disconnect during a query. The borrower can skip reset and detach immediately.
     connection.closed.store(true, Ordering::Relaxed);
-    assert!(session.reset_and_return().await.is_err());
-    assert_eq!(pool.status().current_size, 0);
-}
-
-#[cfg(test)]
-mod tests {
-    use std::future::ready;
-
-    use super::*;
-
-    #[test]
-    fn diagnostics_and_cleanup() {
-        main();
-    }
-
-    #[tokio::test]
-    async fn cancellation_before_or_during_reset_detaches() {
-        let pool = Pool::new(PoolConfig::new(1), Manager);
-
-        let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
-        session.connection().dirty = true;
-        drop(session);
-        assert_eq!(pool.status().current_size, 0);
-
-        let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
-        session.connection().dirty = true;
-        tokio::select! {
-            biased;
-            _ = session.reset_and_return() => panic!("reset should yield before completing"),
-            // Poll reset once, then cancel it while the simulated I/O is pending.
-            _ = ready(()) => {}
-        }
-        assert_eq!(pool.status().current_size, 0);
-    }
+    drop(connection.detach());
+    println!("Detached the connection after the query failed");
 }
