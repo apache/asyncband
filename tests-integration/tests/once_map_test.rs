@@ -26,12 +26,16 @@ use std::panic::catch_unwind;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
+use std::thread;
 
 use asyncband::once::OnceMap;
 use tests_integration::poll_once;
+use tests_integration::poll_with;
+use tests_integration::waker_on_drop;
 use tokio::sync::oneshot;
 
 #[tokio::test]
@@ -460,4 +464,39 @@ async fn remove_clones_only_while_another_caller_holds_the_entry() {
     assert_eq!(map.remove("shared").unwrap().0, 2);
     assert_eq!(clones.get(), 1);
     assert_eq!(waiter.await.0, 2);
+}
+
+#[test]
+fn cancelled_waiter_racing_with_completion_keeps_cached_entry() {
+    let map = OnceMap::new();
+
+    for key in 0..32 {
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut leader = pin!(map.compute(key, async || release_rx.await.unwrap()));
+        assert!(poll_once(leader.as_mut()).is_pending());
+
+        let published = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut waiter = pin!(map.compute(key, async || unreachable!()));
+                let published = Arc::clone(&published);
+                // Pause cancellation after unregistering the waiter, before orphan cleanup.
+                let waker = waker_on_drop(move || {
+                    release_tx.send(key).unwrap();
+                    while !published.load(Ordering::Relaxed) {
+                        thread::yield_now();
+                    }
+                });
+                assert!(poll_with(waiter.as_mut(), &waker).is_pending());
+            });
+
+            while poll_once(leader.as_mut()).is_pending() {
+                thread::yield_now();
+            }
+            // An acquire/release handoff here would hide a missing synchronization in the map.
+            published.store(true, Ordering::Relaxed);
+        });
+
+        assert_eq!(map.get(&key), Some(key));
+    }
 }

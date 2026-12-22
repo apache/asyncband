@@ -44,6 +44,7 @@ All significant changes to this project will be documented in this file.
 
 * Saturate `pool::ObjectStatus::recycle_count` at `usize::MAX` instead of overflowing during checkout.
 * Prevent deadlocks when a custom output writer reenters the same `Barrier`, `Latch`, `Phaser`, or `Semaphore` during `Debug` formatting.
+* Preserve cached `OnceMap` entries when a cancelled waiter cleans up concurrently with publication on weakly ordered architectures.
 
 ## v0.8.1 (2026-11-30)
 
