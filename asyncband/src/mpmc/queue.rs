@@ -25,6 +25,7 @@ use std::task::Waker;
 use crate::internal::grant_waiter::GrantWaiter;
 use crate::internal::mutex::Mutex;
 use crate::internal::retry_waiter::RetryWaiter;
+use crate::internal::segmented_queue::SegmentedQueue;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 use crate::mpmc::RecvError;
@@ -40,7 +41,7 @@ pub struct Shared<T> {
 /// waiter it selects are decided together. Wake callbacks and waker or value destructors run
 /// outside the lock, because they may reenter the queue.
 struct State<T> {
-    values: VecDeque<T>,
+    values: SegmentedQueue<T>,
     // None is an unbounded queue. In a bounded queue, each slot belongs to available,
     // a queued value, a Permit, or a detached waiter with a grant.
     available: Option<usize>,
@@ -84,13 +85,18 @@ impl<T> State<T> {
 
     /// Queues a value and selects a waiting receiver's waker.
     fn push(&mut self, value: T) -> Option<Waker> {
-        self.values.push_back(value);
+        self.values.push(value);
         self.recv_waiters.notify_one()
     }
 
     /// Takes the next value and grants its capacity to the first waiting operation.
-    fn pop(&mut self) -> Result<(T, Option<Waker>), TryRecvError> {
-        if let Some(value) = self.values.pop_front() {
+    ///
+    /// Drop `retired` storage after unlocking.
+    fn pop(
+        &mut self,
+        retired: &mut Option<VecDeque<T>>,
+    ) -> Result<(T, Option<Waker>), TryRecvError> {
+        if let Some(value) = self.values.pop(retired) {
             Ok((value, self.release()))
         } else if self.senders == 0 {
             Err(TryRecvError::Disconnected)
@@ -112,7 +118,7 @@ impl<T> Shared<T> {
     fn new(capacity: Option<usize>) -> Self {
         Self {
             state: Mutex::new(State {
-                values: VecDeque::new(),
+                values: SegmentedQueue::new(),
                 available: capacity,
                 senders: 1,
                 receivers: 1,
@@ -154,7 +160,7 @@ impl<T> Shared<T> {
                 return;
             }
             (
-                mem::take(&mut state.values),
+                mem::replace(&mut state.values, SegmentedQueue::new()),
                 mem::replace(&mut state.send_waiters, WaitList::new()),
             )
         };
@@ -229,7 +235,8 @@ impl<T> Shared<T> {
     }
 
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        let (value, waker) = self.state.lock().pop()?;
+        let mut storage = None;
+        let (value, waker) = self.state.lock().pop(&mut storage)?;
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -322,12 +329,13 @@ struct Recv<'a, T> {
 
 impl<T> Recv<'_, T> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        let mut storage = None;
         let mut state = self.shared.state.lock();
         if state.senders == 0 {
             // Buffered values remain readable after the waiter storage has been detached.
             self.waiter = None;
         }
-        let outcome = match state.pop() {
+        let outcome = match state.pop(&mut storage) {
             Ok(popped) => Ok(popped),
             Err(TryRecvError::Disconnected) => Err(RecvError::Disconnected),
             Err(TryRecvError::Empty) => {
