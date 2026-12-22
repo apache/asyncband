@@ -41,6 +41,9 @@ use crate::oneshot::deallocate_empty_channel;
 use crate::oneshot::drop_message_and_deallocate_channel;
 
 /// The sending half of a [`oneshot`](crate::oneshot) channel.
+///
+/// You can share `&Sender<T>` across threads to call [`is_disconnected`](Self::is_disconnected)
+/// for any `T`. Moving the sender itself to another thread requires `T: Send`.
 pub struct Sender<T> {
     channel_ptr: NonNull<Channel<T>>,
 }
@@ -55,8 +58,8 @@ impl<T> fmt::Debug for Sender<T> {
 // `Receiver<T>`, which is safe when `T: Send`.
 unsafe impl<T: Send> Send for Sender<T> {}
 
-// SAFETY: `&Sender<T>` only performs atomic reads of the channel state (`is_disconnected`) and
-// opaque `Debug` formatting; it never reads, mutates, or drops `T`.
+// SAFETY: Only `send(self, ...)` initializes the message slot, so a shared borrow of the sender
+// cannot access or drop a `T`. Access to shared channel state is synchronized independently of `T`.
 unsafe impl<T> Sync for Sender<T> {}
 
 impl<T> Sender<T> {
