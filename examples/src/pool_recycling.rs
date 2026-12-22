@@ -15,30 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A service observes connection churn even when acquisition succeeds, and resets session state
-//! before return.
+//! Report why the pool replaces idle connections even when checkout succeeds.
 //!
-//! `WithRecycleDiagnostics` adapts an existing manager without changing its error type or retry
-//! policy. Failed pings and intentional retirement have separate counters; the same adapter works
-//! with either managed pool variant. Its callback runs on the acquiring task, so it should be quick
-//! and nonblocking. Cancelled checks have no result to report. The connections simulate I/O
-//! outcomes.
-//!
-//! `ReturnAfterReset` detaches by default so a failed or cancelled reset cannot return an unclean
-//! connection. Install it before borrower work begins; only successful cleanup permits ordinary
-//! return. This guard is application policy, independent of the pool's checkout cancellation
-//! strategy. A successful reset cannot prevent a later disconnect while idle, so this service also
-//! checks at checkout. Workloads that only need local-state checks can implement those in
-//! `is_recyclable`.
+//! The manager checks for disconnects at checkout. The borrower resets session state before
+//! return. Install the guard before doing any work so cancellation during work or reset detaches
+//! the connection. A yield stands in for network I/O.
 
-use std::future::Future;
-use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Waker;
 
 use asyncband::pool::ManageObject;
 use asyncband::pool::ObjectStatus;
@@ -46,37 +31,23 @@ use asyncband::pool::bounded::Object;
 use asyncband::pool::bounded::Pool;
 use asyncband::pool::bounded::PoolConfig;
 
-struct WithRecycleDiagnostics<M, F> {
-    manager: M,
-    report: F,
+#[derive(Default)]
+struct Connection {
+    closed: Arc<AtomicBool>,
+    dirty: bool,
 }
 
-impl<M, F> ManageObject for WithRecycleDiagnostics<M, F>
-where
-    M: ManageObject,
-    F: Fn(&M::Error, &ObjectStatus) + Send + Sync,
-{
-    type Object = M::Object;
-    type Error = M::Error;
+#[derive(Debug)]
+struct ResetFailed;
 
-    async fn create(&self) -> Result<Self::Object, Self::Error> {
-        self.manager.create().await
-    }
-
-    async fn is_recyclable(
-        &self,
-        object: &mut Self::Object,
-        status: &ObjectStatus,
-    ) -> Result<(), Self::Error> {
-        let result = self.manager.is_recyclable(object, status).await;
-        if let Err(error) = &result {
-            (self.report)(error, status);
+impl Connection {
+    async fn reset(&mut self) -> Result<(), ResetFailed> {
+        tokio::task::yield_now().await;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(ResetFailed);
         }
-        result
-    }
-
-    fn on_detached(&self, object: &mut Self::Object) {
-        self.manager.on_detached(object);
+        self.dirty = false;
+        Ok(())
     }
 }
 
@@ -86,47 +57,14 @@ enum RecycleError {
     Retired,
 }
 
-#[derive(Debug)]
-struct ResetFailed;
-
-struct Connection {
-    connected: Arc<AtomicBool>,
-    dirty: bool,
-}
-
-impl Connection {
-    async fn ping(&self) -> Result<(), RecycleError> {
-        tokio::task::yield_now().await;
-        if self.connected.load(Ordering::Relaxed) {
-            Ok(())
-        } else {
-            Err(RecycleError::PingFailed)
-        }
-    }
-
-    async fn reset(&mut self) -> Result<(), ResetFailed> {
-        tokio::task::yield_now().await;
-        if !self.connected.load(Ordering::Relaxed) {
-            return Err(ResetFailed);
-        }
-        self.dirty = false;
-        Ok(())
-    }
-}
-
-struct Manager {
-    detached: Arc<AtomicUsize>,
-}
+struct Manager;
 
 impl ManageObject for Manager {
     type Object = Connection;
     type Error = RecycleError;
 
     async fn create(&self) -> Result<Connection, RecycleError> {
-        Ok(Connection {
-            connected: Arc::new(AtomicBool::new(true)),
-            dirty: false,
-        })
+        Ok(Connection::default())
     }
 
     async fn is_recyclable(
@@ -134,34 +72,36 @@ impl ManageObject for Manager {
         connection: &mut Connection,
         status: &ObjectStatus,
     ) -> Result<(), RecycleError> {
-        // A low usage limit makes intentional retirement easy to observe in this example.
         if status.recycle_count() >= 1 {
+            println!("Retiring a connection after one reuse");
             return Err(RecycleError::Retired);
         }
-        connection.ping().await
-    }
 
-    fn on_detached(&self, _: &mut Connection) {
-        self.detached.fetch_add(1, Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        if connection.closed.load(Ordering::Relaxed) {
+            eprintln!("Ping failed because the server closed an idle connection");
+            return Err(RecycleError::PingFailed);
+        }
+        Ok(())
     }
 }
 
-struct ReturnAfterReset<M: ManageObject>(Option<Object<M>>);
+struct ReturnAfterReset(Option<Object<Manager>>);
 
-impl<M: ManageObject<Object = Connection>> ReturnAfterReset<M> {
+impl ReturnAfterReset {
     fn connection(&mut self) -> &mut Connection {
         self.0.as_mut().unwrap()
     }
 
     async fn reset_and_return(mut self) -> Result<(), ResetFailed> {
+        // Keep ownership until reset succeeds so cancellation runs the guard's drop handler.
         self.connection().reset().await?;
-        // Taking the wrapper disarms the guard only after the awaited reset succeeds.
-        drop(self.0.take());
+        self.0 = None;
         Ok(())
     }
 }
 
-impl<M: ManageObject> Drop for ReturnAfterReset<M> {
+impl Drop for ReturnAfterReset {
     fn drop(&mut self) {
         if let Some(object) = self.0.take() {
             drop(object.detach());
@@ -171,90 +111,44 @@ impl<M: ManageObject> Drop for ReturnAfterReset<M> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let failed_pings = AtomicUsize::new(0);
-    let retirements = AtomicUsize::new(0);
-    let detached = Arc::new(AtomicUsize::new(0));
-    let manager = WithRecycleDiagnostics {
-        manager: Manager {
-            detached: detached.clone(),
-        },
-        report: |error: &RecycleError, _status: &ObjectStatus| match error {
-            RecycleError::PingFailed => {
-                failed_pings.fetch_add(1, Ordering::Relaxed);
-            }
-            RecycleError::Retired => {
-                retirements.fetch_add(1, Ordering::Relaxed);
-            }
-        },
-    };
-    let pool = Pool::new(PoolConfig::new(1), manager);
+    let pool = Pool::new(PoolConfig::new(1), Manager);
 
     let first = pool.get().await.unwrap();
-    let remote_connection = first.connected.clone();
+    let closed = first.closed.clone();
     drop(first);
-    // The remote end disconnects while the connection is idle.
-    remote_connection.store(false, Ordering::Relaxed);
+    // The server closes the connection while it is idle.
+    closed.store(true, Ordering::Relaxed);
     let replacement = pool.get().await.unwrap();
-    assert_eq!(failed_pings.load(Ordering::Relaxed), 1);
-    assert_eq!(detached.load(Ordering::Relaxed), 1);
-    assert!(!Arc::ptr_eq(&remote_connection, &replacement.connected));
-    println!("Acquisition succeeded after reporting one failed ping");
+    assert!(!replacement.closed.load(Ordering::Relaxed));
+    println!("Checkout succeeded with a replacement connection");
 
-    drop(replacement);
-    let reused = pool.get().await.unwrap();
-    assert_eq!(reused.status().recycle_count(), 1);
-    drop(reused);
-    let clean = pool.get().await.unwrap();
-    assert_eq!(retirements.load(Ordering::Relaxed), 1);
-    assert_eq!(failed_pings.load(Ordering::Relaxed), 1);
-    println!("Usage-limit retirement counted separately from failed pings");
-
-    let mut session = ReturnAfterReset(Some(clean));
+    let mut session = ReturnAfterReset(Some(replacement));
     session.connection().dirty = true;
-    let connection = session.connection().connected.clone();
     session.reset_and_return().await.unwrap();
     let reused = pool.get().await.unwrap();
+    assert_eq!(reused.status().recycle_count(), 1);
     assert!(!reused.dirty);
-    assert!(Arc::ptr_eq(&connection, &reused.connected));
+    drop(reused);
 
-    let mut session = ReturnAfterReset(Some(reused));
-    session.connection().dirty = true;
-    session
-        .connection()
-        .connected
-        .store(false, Ordering::Relaxed);
-    let result = session.reset_and_return().await;
-    assert!(matches!(result, Err(ResetFailed)));
-    assert_eq!(pool.status().current_size, 0);
-    assert_eq!(detached.load(Ordering::Relaxed), 3);
-
-    {
-        let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
-        session.connection().dirty = true;
-        let mut reset = pin!(session.reset_and_return());
-        // Poll through yield_now to simulate cancellation during asynchronous cleanup.
-        assert!(
-            reset
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-    }
-    assert_eq!(pool.status().current_size, 0);
-    assert_eq!(detached.load(Ordering::Relaxed), 4);
-    println!("Failed and cancelled resets both detached their connections");
-
+    // A borrower that already knows the connection is broken can skip cleanup.
     let broken = pool.get().await.unwrap();
-    broken.connected.store(false, Ordering::Relaxed);
-    // A borrower that has already observed a failure can skip reset and another ping.
+    assert_eq!(broken.status().recycle_count(), 0);
+    broken.closed.store(true, Ordering::Relaxed);
     drop(broken.detach());
     assert_eq!(pool.status().current_size, 0);
-    assert_eq!(failed_pings.load(Ordering::Relaxed), 1);
-    assert_eq!(detached.load(Ordering::Relaxed), 5);
+
+    let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
+    let connection = session.connection();
+    connection.dirty = true;
+    connection.closed.store(true, Ordering::Relaxed);
+    assert!(session.reset_and_return().await.is_err());
+    assert_eq!(pool.status().current_size, 0);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+
     use super::*;
 
     #[test]
@@ -263,38 +157,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_before_reset_also_detaches() {
-        let detached = Arc::new(AtomicUsize::new(0));
-        let pool = Pool::new(
-            PoolConfig::new(1),
-            Manager {
-                detached: detached.clone(),
-            },
-        );
-
-        // Cancellation can occur in borrower work, before reset is even requested.
-        {
-            let mut borrower = pin!(async {
-                let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
-                session.connection().dirty = true;
-                std::future::pending::<()>().await;
-                session.reset_and_return().await.unwrap();
-            });
-            assert!(
-                borrower
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-        }
-        assert_eq!(pool.status().current_size, 0);
-        assert_eq!(detached.load(Ordering::Relaxed), 1);
+    async fn cancellation_before_or_during_reset_detaches() {
+        let pool = Pool::new(PoolConfig::new(1), Manager);
 
         let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
         session.connection().dirty = true;
-        // The future owns the guard even if it is dropped without being polled.
-        drop(session.reset_and_return());
+        drop(session);
         assert_eq!(pool.status().current_size, 0);
-        assert_eq!(detached.load(Ordering::Relaxed), 2);
+
+        let mut session = ReturnAfterReset(Some(pool.get().await.unwrap()));
+        session.connection().dirty = true;
+        tokio::select! {
+            biased;
+            _ = session.reset_and_return() => panic!("reset should yield before completing"),
+            // Poll reset once, then cancel it while the simulated I/O is pending.
+            _ = ready(()) => {}
+        }
+        assert_eq!(pool.status().current_size, 0);
     }
 }

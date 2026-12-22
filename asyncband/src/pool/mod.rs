@@ -208,18 +208,16 @@
 //!
 //! # Recycling diagnostics and check timing
 //!
-//! A rejected idle object does not necessarily fail acquisition: [`ManageObject::is_recyclable`]
-//! errors cause `get()` to detach the object and retry. Record rejection reasons in the manager,
-//! or wrap an existing manager to report its errors. Distinguish intentional retirement from failed
-//! health checks in application diagnostics; [`ManageObject::on_detached`] receives no reason.
+//! Checkout can succeed even when [`ManageObject::is_recyclable`] rejects an idle object. The pool
+//! detaches it and retries. Record the reason in the manager or a wrapper to distinguish a failed
+//! health check from intentional retirement. [`ManageObject::on_detached`] receives no reason.
 //!
-//! Returning an object does not validate or reset it. Callers can await cleanup before return or
-//! detach an object already known to be broken. If cancellation could leave it unusable, an
-//! application guard should own the object before borrower work begins and detach on drop unless
-//! cleanup succeeds. [`RecycleCancelledStrategy`] applies only to checkout checks.
+//! Returning an object does not validate or reset it. Borrowers can detach a known-broken object
+//! or await cleanup before return. If cancellation could leave the object unusable, put it in a
+//! guard before starting work and detach it on drop unless cleanup succeeds.
+//! [`RecycleCancelledStrategy`] applies only to checks during checkout.
 //!
-//! The [pool recycling example](https://github.com/apache/asyncband/blob/main/examples/src/pool_recycling.rs)
-//! demonstrates diagnostics and cleanup using the existing manager and object APIs.
+//! The `pool_recycling` example demonstrates both checkout diagnostics and cleanup before return.
 
 pub mod bounded;
 pub mod unbounded;
