@@ -212,6 +212,24 @@ impl<T: ?Sized> RwLock<T> {
 
 #[cfg(doctest)]
 mod compile_fail_tests {
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::rwlock::RwLockReadGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<RwLockReadGuard<'_, Cell<u8>>>();
+    /// ```
+    struct SharingReadGuardRequiresSyncValue;
+
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::rwlock::MappedRwLockWriteGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<MappedRwLockWriteGuard<'_, Cell<u8>>>();
+    /// ```
+    struct SharingMappedWriteGuardRequiresSyncProjection;
+
     /// ```compile_fail
     /// use asyncband::rwlock::RwLockWriteGuard;
     ///

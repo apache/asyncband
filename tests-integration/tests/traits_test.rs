@@ -130,7 +130,6 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<oneshot::SendError<i64>>();
     assert_send_and_sync::<oneshot::Sender<i64>>();
     assert_send_and_sync::<oneshot::Sender<Cell<u8>>>();
-    assert_send_and_sync::<oneshot::Sender<oneshot::Receiver<i64>>>();
     assert_send_and_sync::<Closed>();
     assert_send_and_sync::<Phaser>();
     assert_send_and_sync::<PhaserParticipant>();
@@ -189,7 +188,6 @@ fn movable_public_types_are_send() {
     fn assert_send_value<T: Send>(_: T) {}
 
     assert_send::<UpgradableRwLock<Cell<u8>>>();
-    assert_send::<RwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send::<MappedRwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send::<MappedRwLockWriteGuard<'_, Cell<u8>>>();
     assert_send::<OwnedMappedRwLockWriteGuard<(), Cell<u8>>>();

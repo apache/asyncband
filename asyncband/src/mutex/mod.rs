@@ -1091,4 +1091,14 @@ mod compile_fail_tests {
     /// }
     /// ```
     struct OwnedMappedMutexGuardIsInvariant;
+
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::mutex::Mutex;
+    /// use asyncband::mutex::OwnedMappedMutexGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<OwnedMappedMutexGuard<Mutex<Cell<u8>>, Cell<u8>>>();
+    /// ```
+    struct SharingOwnedMappedGuardRequiresSyncProjection;
 }

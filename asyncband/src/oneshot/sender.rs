@@ -257,3 +257,15 @@ impl<T> Sender<T> {
         self.channel_ptr
     }
 }
+
+#[cfg(doctest)]
+mod compile_fail_tests {
+    /// ```compile_fail,E0277
+    /// use std::rc::Rc;
+    /// use asyncband::oneshot::Sender;
+    ///
+    /// fn assert_send<T: Send>() {}
+    /// assert_send::<Sender<Rc<u8>>>();
+    /// ```
+    struct MovingSenderRequiresSendPayload;
+}
