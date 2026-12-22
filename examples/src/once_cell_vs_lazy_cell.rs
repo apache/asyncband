@@ -19,11 +19,10 @@
 //! access-time configuration, and a captured credential initializer that survives caller
 //! cancellation.
 
+use std::cell::Cell;
 use std::future::Ready;
 use std::future::ready;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
+use std::pin::pin;
 
 use asyncband::event::AutoResetEvent;
 use asyncband::once::LazyCell;
@@ -85,49 +84,32 @@ async fn lazy_cell_owns_a_local_fn_once() {
         token: String,
     }
 
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(AutoResetEvent::new());
-    let resume = Arc::new(AutoResetEvent::new());
+    let attempts = Cell::new(0);
+    let started = AutoResetEvent::new();
+    let resume = AutoResetEvent::new();
     let credentials = Credentials {
         token: "secret".to_owned(),
     };
 
-    let initialize = {
-        let attempts = Arc::clone(&attempts);
-        let started = Arc::clone(&started);
-        let resume = Arc::clone(&resume);
-
-        // Moving `credentials.token` out makes this local initializer `FnOnce`, not `Fn`.
-        move || {
-            let token = credentials.token;
-
-            async move {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                started.set();
-                resume.wait().await;
-                Client { token }
-            }
-        }
+    // Moving the token into the client makes this initializer `FnOnce`.
+    let initialize = async || {
+        let token = credentials.token;
+        attempts.set(attempts.get() + 1);
+        started.set();
+        resume.wait().await;
+        Client { token }
     };
 
-    // A caller could pass `initialize` to `OnceCell::get_or_init` once, but the call consumes it.
-    // If that call is cancelled, a later caller cannot supply the same `FnOnce` again. `LazyCell`
-    // owns the initializer and preserves its in-flight future across callers.
-    let client = Arc::pin(LazyCell::new(initialize));
+    // A caller could pass `initialize` to `OnceCell::get_or_init` only once. With `LazyCell`,
+    // cancelling the first caller leaves the in-flight future and its token in the cell.
+    let client = pin!(LazyCell::new(initialize));
+    tokio::select! {
+        _ = LazyCell::force_pin(client.as_ref()) => panic!("client completed before resume"),
+        _ = started.wait() => {}
+    }
 
-    let first_caller = tokio::spawn({
-        let client = client.clone();
-        async move {
-            LazyCell::force_pin(client.as_ref()).await;
-        }
-    });
-    started.wait().await;
-    first_caller.abort();
-    assert!(first_caller.await.unwrap_err().is_cancelled());
-
-    // Cancellation does not consume the captured credentials or restart the initializer. The next
-    // caller resumes the same future.
+    // The next caller resumes the same future.
     resume.set();
     assert_eq!(LazyCell::force_pin(client.as_ref()).await.token, "secret");
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(attempts.get(), 1);
 }
