@@ -32,8 +32,10 @@ use std::thread;
 
 use asyncband::blocking::FutureExt;
 use asyncband::semaphore::Semaphore;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::expect_ready;
+use tests_integration::poll_once;
 use tests_integration::poll_with;
 
 #[test]
@@ -238,63 +240,26 @@ fn cancellation_restores_permits_before_dropping_waker() {
 #[test]
 fn reduce_permits_takes_priority_over_pending_acquires() {
     let s = Semaphore::new(0);
-    let mut acquire = pin!(s.acquire(1));
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-
-    assert!(acquire.as_mut().poll(&mut context).is_pending());
-
+    let mut acquire = TestTask::new(s.acquire(1));
+    assert!(acquire.poll().is_pending());
     s.reduce_permits(1);
-    s.release(1);
-    assert!(acquire.as_mut().poll(&mut context).is_pending());
+
+    // Zero-permit requests bypass both the debt and the queued acquisition.
+    assert_eq!(s.try_acquire(0).unwrap().permits(), 0);
+    assert_eq!(expect_ready(poll_once(pin!(s.acquire(0)))).permits(), 0);
+    s.reduce_permits(0);
+    assert!(!acquire.is_woken());
 
     s.release(1);
-    let Poll::Ready(permit) = acquire.as_mut().poll(&mut context) else {
-        panic!("acquire should complete after the reduction debt is repaid");
-    };
+    assert!(!acquire.is_woken());
+    assert!(acquire.poll().is_pending());
+
+    s.release(1);
+    assert!(acquire.is_woken());
+    let permit = expect_ready(acquire.poll());
     assert_eq!(s.available_permits(), 0);
-
     drop(permit);
     assert_eq!(s.available_permits(), 1);
-}
-
-#[test]
-fn zero_permit_operations_succeed_without_disturbing_queue() {
-    let s = Semaphore::new(1);
-    let (waker, wakes) = WakeCounter::new();
-
-    // Queue a waiter that consumes the single available permit and still needs two more, then add
-    // priority debt at the head of the queue.
-    let mut waiter = pin!(s.acquire(3));
-    assert!(poll_with(waiter.as_mut(), &waker).is_pending());
-    s.reduce_permits(1);
-
-    let zero_try = s.try_acquire(0).expect("try_acquire(0) must succeed");
-    assert_eq!(zero_try.permits(), 0);
-    drop(zero_try);
-
-    let mut zero_async = pin!(s.acquire(0));
-    let zero_permit = expect_ready(poll_with(zero_async.as_mut(), Waker::noop()));
-    assert_eq!(zero_permit.permits(), 0);
-    drop(zero_permit);
-
-    s.reduce_permits(0);
-    assert_eq!(wakes.count(), 0);
-    assert_eq!(s.available_permits(), 0);
-
-    // Repay the priority debt first, then the two remaining permits for the queued waiter.
-    s.release(1);
-    assert_eq!(wakes.count(), 0);
-    assert!(poll_with(waiter.as_mut(), &waker).is_pending());
-
-    s.release(2);
-    assert_eq!(wakes.count(), 1);
-    let permit = expect_ready(poll_with(waiter.as_mut(), &waker));
-    assert_eq!(permit.permits(), 3);
-    assert_eq!(s.available_permits(), 0);
-
-    drop(permit);
-    assert_eq!(s.available_permits(), 3);
 }
 
 /// Releases race acquisitions that take all available permits and link waiters. The permit count
