@@ -31,9 +31,8 @@ use crate::spmc::queue::Shared;
 /// Storage is reclaimed incrementally as values are received. A bounded amount of empty storage may
 /// be retained for reuse, independently of the queue's previous peak occupancy.
 ///
-/// Operations briefly acquire an internal mutex. No lock is held across an await point, while
-/// waking tasks, or while dropping messages. Sending and trying to receive may wait to acquire
-/// a mutex, but never wait for capacity or new messages.
+/// Sending and trying to receive never wait for capacity or new messages. No lock is held across
+/// an await point, while waking tasks, or while dropping messages.
 pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let shared = Arc::new(Shared::unbounded());
     (
@@ -103,7 +102,7 @@ impl<T> UnboundedSender<T> {
     }
 }
 
-/// Receives values from the associated [`UnboundedSender`] handles.
+/// Receives values from the associated [`UnboundedSender`].
 ///
 /// Cloned receivers compete for values, and every accepted value is returned by exactly one
 /// receiver while a receiver remains. Dropping the final receiver releases buffered values.

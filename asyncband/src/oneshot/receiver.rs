@@ -76,15 +76,11 @@ impl<T> IntoFuture for Receiver<T> {
 
     type IntoFuture = Recv<T>;
 
-    /// Converts this receiver into a future that owns the receiving endpoint.
+    /// Converts this receiver into a [`Recv`] future that owns the receiving endpoint.
     ///
-    /// The returned future is not fused and must not be polled again after returning
-    /// [`Poll::Ready`].
-    ///
-    /// # Errors
-    ///
-    /// The future reports [`RecvError::Disconnected`] if the sender drops without sending or
-    /// the message was already taken. See [`Recv`].
+    /// The future reports [`RecvError::Disconnected`] if the sender drops without sending or the
+    /// message was already taken. It is not fused. After [`Poll::Ready`], each subsequent poll
+    /// returns `Poll::Ready(Err(RecvError::Disconnected))`.
     ///
     /// # Cancellation
     ///
@@ -194,8 +190,9 @@ impl<T> Drop for Receiver<T> {
 
 /// A future that receives the channel's only message.
 ///
-/// Created by [`Receiver::into_future`], this future owns the receiving endpoint. This future is
-/// not fused and must not be polled again after returning [`Poll::Ready`].
+/// Created by [`Receiver::into_future`], this future owns the receiving endpoint.
+/// It is not fused. After [`Poll::Ready`], each subsequent poll returns
+/// `Poll::Ready(Err(RecvError::Disconnected))` without yielding the message again.
 ///
 /// # Errors
 ///

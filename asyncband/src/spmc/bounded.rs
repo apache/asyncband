@@ -37,9 +37,8 @@ type Shared<T> = Storage<Arc<ring::Shared<T>>, Arc<queue::Shared<T>>>;
 /// Storage may be preallocated when the queue is created; very large capacities use lazily
 /// allocated storage.
 ///
-/// The `try_*` methods do not wait for capacity or messages, but may wait to acquire an internal
-/// mutex. Operations are not lock-free. No lock is held across an await point, while waking
-/// tasks, or while dropping messages.
+/// The `try_*` methods never wait for capacity or messages. No lock is held across an await point,
+/// while waking tasks, or while dropping messages.
 ///
 /// # Panics
 ///
@@ -119,7 +118,7 @@ impl<T> BoundedSender<T> {
     ///
     /// # Errors
     ///
-    /// Returns `SendError(())` if all receivers have been dropped. A successful reservation can
+    /// Returns [`SendError`]`(())` if all receivers have been dropped. A successful reservation can
     /// still fail to send if disconnection happens before [`Permit::send`].
     ///
     /// # Cancellation
@@ -219,7 +218,7 @@ impl<T> BoundedSender<T> {
     }
 }
 
-/// Receives values from the associated [`BoundedSender`] handles.
+/// Receives values from the associated [`BoundedSender`].
 ///
 /// Cloned receivers compete for values, and every accepted value is returned by exactly one
 /// receiver while a receiver remains. Dropping the final receiver releases buffered values.
@@ -316,8 +315,8 @@ impl<T> BoundedReceiver<T> {
 
     /// Returns `true` if no queued value is waiting to be received.
     ///
-    /// Held permits and sends still waiting for capacity are not queued values. The result is an
-    /// instantaneous observation and may become stale as other tasks send or receive.
+    /// Held [`Permit`]s and sends still waiting for capacity are not queued values. The result is
+    /// an instantaneous observation and may become stale as other tasks send or receive.
     ///
     /// # Examples
     ///

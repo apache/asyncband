@@ -31,10 +31,10 @@ pub use self::sender::UnboundedSender;
 
 mod buffer;
 
-/// Creates an unbounded mpsc channel. Sending never waits for capacity.
+/// Creates an unbounded multi-producer, single-consumer queue.
 ///
-/// Pending messages can grow with producer demand and are limited only by successful memory
-/// allocation. Use a [`bounded`](crate::mpsc::bounded) channel or external admission control when
+/// Sends are synchronous and values may be buffered until available memory is exhausted.
+/// Use a [`bounded`](crate::mpsc::bounded) channel or external admission control when
 /// producers may outpace the receiver.
 ///
 /// Messages are received in the order they were sent. After the last sender is dropped, the
@@ -43,8 +43,8 @@ mod buffer;
 /// Storage is reclaimed incrementally as messages are received. A bounded amount of empty
 /// storage may be retained for reuse, independently of the channel's previous peak occupancy.
 ///
-/// Sending and trying to receive never wait for capacity or new messages, but may briefly block
-/// on an internal mutex.
+/// Sending and trying to receive never wait for capacity or new messages. No lock is held across
+/// an await point, while waking tasks, or while dropping messages.
 pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let shared = Arc::new(Mutex::new(State {
         buffer: Buffer::new(),

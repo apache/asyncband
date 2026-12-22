@@ -69,7 +69,8 @@ impl<T> fmt::Debug for TrySendError<T> {
 
 impl<T> Error for TrySendError<T> {}
 
-/// Error returned by `recv`.
+/// Returned by [`BoundedReceiver::recv`](crate::broadcast::mpmc::BoundedReceiver::recv)
+/// and [`UnboundedReceiver::recv`](crate::broadcast::mpmc::UnboundedReceiver::recv).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecvError {
     /// All senders have been dropped, and this receiver has no remaining messages.
@@ -84,7 +85,8 @@ impl fmt::Display for RecvError {
 
 impl Error for RecvError {}
 
-/// Error returned by `try_recv`.
+/// Returned by [`BoundedReceiver::try_recv`](crate::broadcast::mpmc::BoundedReceiver::try_recv)
+/// and [`UnboundedReceiver::try_recv`](crate::broadcast::mpmc::UnboundedReceiver::try_recv).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is currently available, but at least one sender remains.

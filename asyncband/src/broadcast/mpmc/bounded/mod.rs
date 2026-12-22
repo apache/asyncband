@@ -725,9 +725,9 @@ impl<T> Drop for BoundedReceiver<T> {
 }
 
 impl<T> BoundedReceiver<T> {
-    /// Waits for this receiver's next value and returns the channel's shared `Arc<T>`.
+    /// Waits for this receiver's next value and returns the channel's shared [`Arc`]`<T>`.
     ///
-    /// Receiving never clones `T`. The `Arc` outlives the message's stay in the backlog: a
+    /// Receiving never clones `T`. The [`Arc`] outlives the message's stay in the backlog: a
     /// caller that keeps it keeps the payload alive but holds no capacity. Use
     /// [`recv_cloned`](BoundedReceiver::recv_cloned) to take an owned value instead.
     ///
@@ -760,8 +760,9 @@ impl<T> BoundedReceiver<T> {
     /// Waits for this receiver's next value and returns it as an owned `T`.
     ///
     /// The payload is moved out of the channel without cloning when this read reclaims the message
-    /// and nothing else still refers to it, such as an `Arc` kept from a shared receive or another
-    /// receiver's clone still in progress. Otherwise it is cloned with the channel unlocked.
+    /// and nothing else still refers to it, such as an [`Arc`] kept from a shared receive or
+    /// another receiver's clone still in progress. Otherwise it is cloned with the channel
+    /// unlocked.
     ///
     /// # Errors
     ///
@@ -799,9 +800,9 @@ impl<T> BoundedReceiver<T> {
     }
 
     /// Attempts to take this receiver's next value without waiting, as the channel's shared
-    /// `Arc<T>`.
+    /// [`Arc`]`<T>`.
     ///
-    /// See [`recv`](BoundedReceiver::recv) for what keeping the `Arc` means, and
+    /// See [`recv`](BoundedReceiver::recv) for what keeping the [`Arc`] means, and
     /// [`try_recv_cloned`](BoundedReceiver::try_recv_cloned) to take an owned value instead.
     ///
     /// # Errors

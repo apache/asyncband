@@ -37,9 +37,8 @@ type Shared<T> = Storage<Arc<ring::Shared<T>>, Arc<queue::Shared<T>>>;
 /// waits for a receiver to free capacity when none is available. Storage may be preallocated;
 /// the smallest queues and very large queues use lazily allocated storage.
 ///
-/// The `try_*` methods do not wait for capacity or messages, but may wait to acquire internal
-/// mutexes. Operations are not lock-free. No lock is held across an await point, while waking
-/// tasks, or while dropping messages.
+/// The `try_*` methods never wait for capacity or messages. No lock is held across an await point,
+/// while waking tasks, or while dropping messages.
 ///
 /// # Panics
 ///
@@ -105,9 +104,9 @@ impl<T> BoundedSender<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending `send` future releases its waiting resources before dropping `value`,
-    /// without sending it or retaining capacity. Use [`reserve`](Self::reserve) to wait for
-    /// capacity before constructing a value.
+    /// Dropping a pending `send` future loses its place in the wait queue and drops `value`.
+    /// If capacity was already granted, it passes to the next waiting sender or becomes available
+    /// again. Use [`reserve`](Self::reserve) to wait for capacity before constructing a value.
     pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
         let value = match self.try_send(value) {
             Ok(()) => return Ok(()),
@@ -128,7 +127,7 @@ impl<T> BoundedSender<T> {
     ///
     /// # Errors
     ///
-    /// Returns `SendError(())` if all receivers have been dropped. A successful reservation
+    /// Returns [`SendError`]`(())` if all receivers have been dropped. A successful reservation
     /// can still fail to send if disconnection happens before [`Permit::send`].
     ///
     /// # Cancellation
@@ -322,8 +321,8 @@ impl<T> BoundedReceiver<T> {
 
     /// Returns `true` if no queued value is waiting to be received.
     ///
-    /// Held permits and sends still waiting for capacity are not queued values. The result is an
-    /// instantaneous observation and may become stale as other tasks send or receive.
+    /// Held [`Permit`]s and sends still waiting for capacity are not queued values. The result is
+    /// an instantaneous observation and may become stale as other tasks send or receive.
     ///
     /// # Examples
     ///
