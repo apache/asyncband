@@ -20,8 +20,9 @@ use std::pin::pin;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Barrier;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
-use std::task::Waker;
 use std::thread;
 
 use asyncband::blocking::FutureExt;
@@ -40,6 +41,7 @@ fn all_observers_borrow_the_same_non_clone_value() {
     let first = completion.clone();
     let second = completion.clone();
     drop(completion);
+    assert!(first.get().is_none());
 
     assert!(completer.complete(NotClone(String::from("ready"))).is_ok());
 
@@ -49,11 +51,13 @@ fn all_observers_borrow_the_same_non_clone_value() {
     assert_eq!(first_value.0.as_str(), "ready");
     assert!(ptr::eq(first_value, second_value));
     assert!(ptr::eq(first_value, repeated));
+    assert!(ptr::eq(first.get().unwrap().unwrap(), first_value));
 
     let late = first.clone();
     drop(first);
     let late_value = FutureExt::block_on(late.wait()).unwrap();
     assert!(ptr::eq(second_value, late_value));
+    assert!(ptr::eq(late.get().unwrap().unwrap(), late_value));
 }
 
 #[test]
@@ -69,7 +73,12 @@ fn completer_transfers_a_send_only_value_between_threads() {
 #[test]
 fn complete_returns_the_value_when_no_observers_remain() {
     let (completer, completion) = completion::new();
+    let extra = completion.clone();
+    assert!(!completer.is_disconnected());
     drop(completion);
+    assert!(!completer.is_disconnected());
+    drop(extra);
+    assert!(completer.is_disconnected());
     assert_eq!(
         completer.complete(String::from("unobserved")).unwrap_err(),
         "unobserved"
@@ -92,19 +101,19 @@ fn completed_payload_is_released_with_the_last_observer() {
 fn abandonment_wakes_registered_waits_and_is_visible_to_late_observers() {
     let (completer, first) = completion::new::<usize>();
     let second = first.clone();
-    let first_tracker = Arc::new(WakeCounter::default());
-    let second_tracker = Arc::new(WakeCounter::default());
-    let first_waker = Waker::from(first_tracker.clone());
-    let second_waker = Waker::from(second_tracker.clone());
+    let (first_waker, first_tracker) = WakeCounter::new();
+    let (second_waker, second_tracker) = WakeCounter::new();
     let mut first_wait = pin!(first.wait());
     let mut second_wait = pin!(second.wait());
 
     assert!(poll_with(first_wait.as_mut(), &first_waker).is_pending());
     assert!(poll_with(second_wait.as_mut(), &second_waker).is_pending());
+    assert_eq!(first.get(), None);
     drop(completer);
 
     assert_eq!(first_tracker.count(), 1);
     assert_eq!(second_tracker.count(), 1);
+    assert!(matches!(first.get(), Some(Err(_))));
     assert!(matches!(
         poll_with(first_wait.as_mut(), &first_waker),
         Poll::Ready(Err(_))
@@ -115,6 +124,7 @@ fn abandonment_wakes_registered_waits_and_is_visible_to_late_observers() {
     ));
 
     let late = first.clone();
+    assert!(matches!(late.get(), Some(Err(_))));
     assert!(FutureExt::block_on(late.wait()).is_err());
 }
 
@@ -122,6 +132,7 @@ fn abandonment_wakes_registered_waits_and_is_visible_to_late_observers() {
 fn payload_errors_remain_distinct_from_abandonment() {
     let (completer, completion) = completion::new::<Result<u8, &'static str>>();
     completer.complete(Err("domain error")).unwrap();
+    assert_eq!(completion.get(), Some(Ok(&Err("domain error"))));
     assert_eq!(
         FutureExt::block_on(completion.wait()),
         Ok(&Err("domain error"))
@@ -129,16 +140,15 @@ fn payload_errors_remain_distinct_from_abandonment() {
 
     let (completer, completion) = completion::new::<Result<u8, &'static str>>();
     drop(completer);
+    assert!(matches!(completion.get(), Some(Err(_))));
     assert!(FutureExt::block_on(completion.wait()).is_err());
 }
 
 #[test]
 fn cancelling_a_wait_releases_only_its_waker() {
     let (completer, completion) = completion::new();
-    let cancelled_tracker = Arc::new(WakeCounter::default());
-    let waiting_tracker = Arc::new(WakeCounter::default());
-    let cancelled_waker = Waker::from(cancelled_tracker.clone());
-    let waiting_waker = Waker::from(waiting_tracker.clone());
+    let (cancelled_waker, cancelled_tracker) = WakeCounter::new();
+    let (waiting_waker, waiting_tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&cancelled_tracker);
     let mut cancelled = Box::pin(completion.wait());
     let mut waiting = pin!(completion.wait());
@@ -162,8 +172,7 @@ fn cancelling_a_wait_releases_only_its_waker() {
 fn cancelling_after_wake_does_not_consume_the_shared_result() {
     let (completer, first) = completion::new();
     let second = first.clone();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let mut wait = Box::pin(first.wait());
 
     assert!(poll_with(wait.as_mut(), &waker).is_pending());
@@ -177,8 +186,7 @@ fn cancelling_after_wake_does_not_consume_the_shared_result() {
 #[test]
 fn cancelling_after_abandonment_does_not_retain_the_waker() {
     let (completer, completion) = completion::new::<usize>();
-    let tracker = Arc::new(WakeCounter::default());
-    let waker = Waker::from(tracker.clone());
+    let (waker, tracker) = WakeCounter::new();
     let baseline = Arc::strong_count(&tracker);
     let mut wait = Box::pin(completion.wait());
 
@@ -192,28 +200,35 @@ fn cancelling_after_abandonment_does_not_retain_the_waker() {
 }
 
 #[test]
-fn wake_callbacks_run_outside_the_completion_lock() {
+fn wake_callbacks_can_reenter_terminal_waits() {
     assert_completes_without_deadlock(|| {
+        let wakes = Arc::new(AtomicUsize::new(0));
         let (completer, completion) = completion::new();
         let callback_completion = completion.clone();
+        let callback_wakes = wakes.clone();
         let waker = waker_on_wake(move || {
             assert_eq!(FutureExt::block_on(callback_completion.wait()), Ok(&13));
+            callback_wakes.fetch_add(1, Ordering::Relaxed);
         });
         let mut wait = Box::pin(completion.wait());
 
         assert!(poll_with(wait.as_mut(), &waker).is_pending());
         completer.complete(13).unwrap();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(poll_with(wait.as_mut(), &waker), Poll::Ready(Ok(&13)));
         drop(wait);
 
         let (completer, completion) = completion::new::<usize>();
         let callback_completion = completion.clone();
+        let callback_wakes = wakes.clone();
         let waker = waker_on_wake(move || {
             assert!(FutureExt::block_on(callback_completion.wait()).is_err());
+            callback_wakes.fetch_add(1, Ordering::Relaxed);
         });
         let mut wait = pin!(completion.wait());
         assert!(poll_with(wait.as_mut(), &waker).is_pending());
         drop(completer);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
         assert!(matches!(
             poll_with(wait.as_mut(), &waker),
             Poll::Ready(Err(_))
@@ -230,8 +245,7 @@ fn replaced_wakers_are_dropped_outside_the_completion_lock() {
         assert!(poll_with(wait.as_mut(), &old_waker).is_pending());
         drop(old_waker);
 
-        let tracker = Arc::new(WakeCounter::default());
-        let replacement = Waker::from(tracker.clone());
+        let (replacement, tracker) = WakeCounter::new();
         assert!(poll_with(wait.as_mut(), &replacement).is_pending());
         assert_eq!(tracker.count(), 1);
         assert!(matches!(

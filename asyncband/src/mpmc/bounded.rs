@@ -16,23 +16,30 @@
 // under the License.
 
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
 
+use crate::internal::ring::RingSlots;
+use crate::internal::ring::Storage;
 use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
 use crate::mpmc::TryRecvError;
 use crate::mpmc::TrySendError;
-use crate::mpmc::queue::Permit;
-use crate::mpmc::queue::Shared;
+use crate::mpmc::queue;
+use crate::mpmc::ring;
+
+type Shared<T> = Storage<Arc<ring::Shared<T>>, Arc<queue::Shared<T>>>;
 
 /// Creates a bounded multi-producer, multi-consumer queue.
 ///
 /// Queued values, held permits, and capacity granted to waiting senders occupy at most `capacity`
 /// slots. Pending `send` and `reserve` operations receive capacity in wait-queue order. Sending
-/// waits for a receiver to free capacity when none is available.
+/// waits for a receiver to free capacity when none is available. Storage may be preallocated;
+/// the smallest queues and very large queues use lazily allocated storage.
 ///
-/// The `try_*` methods do not wait for capacity or messages, but may briefly block on an internal
-/// mutex.
+/// The `try_*` methods do not wait for capacity or messages, but may wait to acquire internal
+/// mutexes. Operations are not lock-free. No lock is held across an await point, while waking
+/// tasks, or while dropping messages.
 ///
 /// # Panics
 ///
@@ -40,7 +47,13 @@ use crate::mpmc::queue::Shared;
 #[track_caller]
 pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
     assert!(capacity > 0, "mpmc bounded queue requires capacity > 0");
-    let shared = Arc::new(Shared::bounded(capacity));
+    // With at most two slots, frequent handoffs outweigh the benefit of overlapping
+    // reads and writes. Keep those handoffs under a single lock.
+    let shared = if capacity > 2 && RingSlots::<T>::supports(capacity) {
+        Shared::Ring(Arc::new(ring::Shared::new(capacity)))
+    } else {
+        Shared::General(Arc::new(queue::Shared::bounded(capacity)))
+    };
     (
         BoundedSender {
             shared: shared.clone(),
@@ -53,12 +66,15 @@ pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
 ///
 /// Instances are created by [`bounded`] and can be cloned to add producers.
 pub struct BoundedSender<T> {
-    shared: Arc<Shared<T>>,
+    shared: Shared<T>,
 }
 
 impl<T> Clone for BoundedSender<T> {
     fn clone(&self) -> Self {
-        self.shared.clone_sender();
+        match &self.shared {
+            Shared::Ring(shared) => shared.clone_sender(),
+            Shared::General(shared) => shared.clone_sender(),
+        }
         Self {
             shared: self.shared.clone(),
         }
@@ -73,32 +89,49 @@ impl<T> fmt::Debug for BoundedSender<T> {
 
 impl<T> Drop for BoundedSender<T> {
     fn drop(&mut self) {
-        self.shared.drop_sender();
+        match &self.shared {
+            Shared::Ring(shared) => shared.drop_sender(),
+            Shared::General(shared) => shared.drop_sender(),
+        }
     }
 }
 
 impl<T> BoundedSender<T> {
-    /// Sends a value, waiting until capacity is available if the queue is full.
+    /// Sends a value, waiting for capacity when the queue is full.
     ///
-    /// If all receivers have been dropped, the value is returned in [`SendError`].
+    /// # Errors
     ///
-    /// # Cancel safety
+    /// Returns [`SendError`] containing the unsent value if all receivers have been dropped.
+    ///
+    /// # Cancellation
     ///
     /// Dropping a pending `send` future releases its waiting resources before dropping `value`,
     /// without sending it or retaining capacity. Use [`reserve`](Self::reserve) to wait for
     /// capacity before constructing a value.
     pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
-        self.shared.send(value).await
+        let value = match self.try_send(value) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(value)) => return Err(SendError::new(value)),
+            Err(TrySendError::Full(value)) => value,
+        };
+        match self.reserve().await {
+            Ok(permit) => permit.send(value),
+            Err(_) => Err(SendError::new(value)),
+        }
     }
 
-    /// Reserves capacity for one value before constructing it.
+    /// Reserves capacity for one message before the caller supplies its value.
     ///
-    /// A successful reservation returns a [`Permit`]. Dropping it releases capacity. A permit
-    /// reserves space, not message order, and does not keep receivers alive.
+    /// The returned [`Permit`] holds one capacity slot. Dropping it releases that slot;
+    /// [`Permit::send`] publishes a value without waiting for space. Holding a permit does not
+    /// establish message order or keep a receiver alive.
     ///
-    /// Returns `SendError(())` if all receivers have been dropped.
+    /// # Errors
     ///
-    /// # Cancel safety
+    /// Returns `SendError(())` if all receivers have been dropped. A successful reservation
+    /// can still fail to send if disconnection happens before [`Permit::send`].
+    ///
+    /// # Cancellation
     ///
     /// Dropping a pending `reserve` future releases its place in the wait queue. If it was already
     /// granted capacity, that capacity passes to the next waiter or becomes available again.
@@ -121,23 +154,73 @@ impl<T> BoundedSender<T> {
     /// # }
     /// ```
     pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>> {
-        self.shared.reserve().await
+        match &self.shared {
+            Shared::Ring(shared) => shared.reserve().await?,
+            Shared::General(shared) => shared.reserve().await?,
+        }
+        Ok(Permit {
+            shared: &self.shared,
+        })
     }
 
-    /// Reserves capacity for one value without waiting.
+    /// Reserves capacity for one message without waiting.
     ///
-    /// Returns [`TrySendError::Full`] when all capacity belongs to queued values, held permits,
-    /// or granted waiters, and [`TrySendError::Disconnected`] when all receivers are gone.
+    /// Dropping the returned [`Permit`] releases its capacity. See [`reserve`](Self::reserve)
+    /// for reservation and message ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrySendError::Full`] if capacity is unavailable, or
+    /// [`TrySendError::Disconnected`] if all receivers have been dropped. Errors carry `()`
+    /// because no message has been supplied.
     pub fn try_reserve(&self) -> Result<Permit<'_, T>, TrySendError<()>> {
-        self.shared.try_reserve()
+        match &self.shared {
+            Shared::Ring(shared) => shared.try_reserve()?,
+            Shared::General(shared) => shared.try_reserve()?,
+        }
+        Ok(Permit {
+            shared: &self.shared,
+        })
     }
 
-    /// Attempts to send a value without waiting for capacity.
+    /// Sends a value without waiting for capacity.
     ///
-    /// Returns [`TrySendError::Full`] when no unassigned capacity remains and
-    /// [`TrySendError::Disconnected`] when all receivers have been dropped.
+    /// # Errors
+    ///
+    /// Returns [`TrySendError::Full`] if capacity is unavailable, or
+    /// [`TrySendError::Disconnected`] if all receivers have been dropped. Both errors contain the
+    /// unsent value; nothing is enqueued on error.
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
-        self.shared.try_send(value)
+        match &self.shared {
+            Shared::Ring(shared) => shared.try_send(value),
+            Shared::General(shared) => shared.try_send(value),
+        }
+    }
+
+    /// Returns `true` if every receiver has been dropped.
+    ///
+    /// Once this returns `true`, every later [`send`](Self::send), [`try_send`](Self::try_send),
+    /// [`reserve`](Self::reserve) or [`try_reserve`](Self::try_reserve) fails with a disconnection
+    /// error, as does [`Permit::send`] on a permit reserved earlier. A `false` result can be
+    /// outdated as soon as it is returned, because the last receiver may be dropped concurrently.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::bounded::<u8>(1);
+    /// let competing = receiver.clone();
+    /// drop(receiver);
+    /// assert!(!sender.is_disconnected());
+    /// drop(competing);
+    /// assert!(sender.is_disconnected());
+    /// ```
+    pub fn is_disconnected(&self) -> bool {
+        match &self.shared {
+            Shared::Ring(shared) => !shared.has_receivers(),
+            Shared::General(shared) => !shared.has_receivers(),
+        }
     }
 }
 
@@ -146,12 +229,15 @@ impl<T> BoundedSender<T> {
 /// Cloned receivers compete for values, and every accepted value is returned by exactly one
 /// receiver while a receiver remains. Dropping the final receiver releases buffered values.
 pub struct BoundedReceiver<T> {
-    shared: Arc<Shared<T>>,
+    shared: Shared<T>,
 }
 
 impl<T> Clone for BoundedReceiver<T> {
     fn clone(&self) -> Self {
-        self.shared.clone_receiver();
+        match &self.shared {
+            Shared::Ring(shared) => shared.clone_receiver(),
+            Shared::General(shared) => shared.clone_receiver(),
+        }
         Self {
             shared: self.shared.clone(),
         }
@@ -166,29 +252,140 @@ impl<T> fmt::Debug for BoundedReceiver<T> {
 
 impl<T> Drop for BoundedReceiver<T> {
     fn drop(&mut self) {
-        self.shared.drop_receiver();
+        match &self.shared {
+            Shared::Ring(shared) => shared.drop_receiver(),
+            Shared::General(shared) => shared.drop_receiver(),
+        }
     }
 }
 
 impl<T> BoundedReceiver<T> {
-    /// Receives the next available value.
+    /// Waits for and receives the next queued value, freeing one capacity slot.
     ///
-    /// Buffered values remain available after the final sender is dropped. Once they are drained,
-    /// this method returns [`RecvError::Disconnected`].
+    /// Queued values remain receivable after disconnection.
     ///
-    /// # Cancel safety
+    /// # Errors
     ///
-    /// Dropping a pending `recv` future does not consume a value or prevent other receivers from
-    /// receiving it.
+    /// Returns [`RecvError::Disconnected`] once all senders have been dropped and the queue is
+    /// empty.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future does not remove a value from the queue or prevent another receiver
+    /// from receiving it.
     pub async fn recv(&self) -> Result<T, RecvError> {
-        self.shared.recv().await
+        match &self.shared {
+            Shared::Ring(shared) => shared.recv().await,
+            Shared::General(shared) => shared.recv().await,
+        }
     }
 
-    /// Attempts to receive the next available value without waiting for a message.
+    /// Receives the next queued value without waiting for a message, freeing one capacity slot.
     ///
-    /// Returns [`TryRecvError::Empty`] while the queue is empty and a sender remains, or
-    /// [`TryRecvError::Disconnected`] once the queue is empty and all senders have been dropped.
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] when the queue is empty but a sender remains.
+    /// Returns [`TryRecvError::Disconnected`] once all senders have been dropped and the queue is
+    /// empty.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        self.shared.try_recv()
+        match &self.shared {
+            Shared::Ring(shared) => shared.try_recv(),
+            Shared::General(shared) => shared.try_recv(),
+        }
+    }
+
+    /// Returns `true` if every sender has been dropped.
+    ///
+    /// Buffered values stay receivable after disconnection, so [`recv`](Self::recv) and
+    /// [`try_recv`](Self::try_recv) report disconnection only once the queue has been drained. A
+    /// `false` result can be outdated as soon as it is returned, because the last sender may be
+    /// dropped concurrently.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::bounded(1);
+    /// sender.try_send(1).unwrap();
+    /// assert!(!receiver.is_disconnected());
+    /// drop(sender);
+    /// assert!(receiver.is_disconnected());
+    /// assert_eq!(receiver.try_recv(), Ok(1));
+    /// ```
+    pub fn is_disconnected(&self) -> bool {
+        match &self.shared {
+            Shared::Ring(shared) => !shared.has_senders(),
+            Shared::General(shared) => !shared.has_senders(),
+        }
+    }
+
+    /// Returns `true` if no queued value is waiting to be received.
+    ///
+    /// Held permits and sends still waiting for capacity are not queued values. The result is an
+    /// instantaneous observation and may become stale as other tasks send or receive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::bounded(1);
+    /// assert!(receiver.is_empty());
+    /// sender.try_send(1).unwrap();
+    /// assert!(!receiver.is_empty());
+    /// assert_eq!(receiver.try_recv(), Ok(1));
+    /// assert!(receiver.is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        match &self.shared {
+            Shared::Ring(shared) => shared.is_empty(),
+            Shared::General(shared) => shared.is_empty(),
+        }
+    }
+}
+
+/// Capacity reserved for one value on a bounded MPMC queue.
+///
+/// A permit does not keep any receiver alive or claim message order. Dropping it without sending
+/// passes its capacity to the next waiting sender or makes it available again.
+#[must_use = "dropping the permit releases its reserved capacity"]
+pub struct Permit<'a, T> {
+    shared: &'a Shared<T>,
+}
+
+impl<T> fmt::Debug for Permit<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Permit").finish_non_exhaustive()
+    }
+}
+
+impl<T> Permit<'_, T> {
+    /// Publishes a value using this reserved capacity without waiting for space.
+    ///
+    /// This consumes the permit, including when sending fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] containing the unsent value if all receivers have been dropped.
+    pub fn send(self, value: T) -> Result<(), SendError<T>> {
+        let shared = self.shared;
+        mem::forget(self);
+        match shared {
+            // SAFETY: This permit owns one reservation. Forgetting it above prevents
+            // Drop from returning the same capacity.
+            Shared::Ring(shared) => unsafe { shared.send_reserved(value) },
+            Shared::General(shared) => shared.send_reserved(value),
+        }
+    }
+}
+
+impl<T> Drop for Permit<'_, T> {
+    fn drop(&mut self) {
+        match self.shared {
+            // SAFETY: Only an unspent permit reaches Drop.
+            Shared::Ring(shared) => unsafe { shared.release_reserved() },
+            Shared::General(shared) => shared.release_reserved(),
+        }
     }
 }

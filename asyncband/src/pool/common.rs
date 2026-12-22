@@ -52,16 +52,16 @@ impl ObjectStatus {
         self.last_returned.unwrap_or(self.created)
     }
 
-    /// Returns the number of successful checkouts from the idle queue.
+    /// Returns the number of successful checkouts from the idle queue, saturating at `usize::MAX`.
     pub fn recycle_count(&self) -> usize {
         self.recycle_count
     }
 
-    pub(super) fn mark_recycled(&mut self) {
-        self.recycle_count += 1;
+    pub(crate) fn mark_recycled(&mut self) {
+        self.recycle_count = self.recycle_count.saturating_add(1);
     }
 
-    pub(super) fn mark_returned(&mut self) {
+    pub(crate) fn mark_returned(&mut self) {
         self.last_returned = Some(Instant::now());
     }
 }
@@ -85,18 +85,36 @@ pub trait ManageObject: Send + Sync {
     type Error: Send;
 
     /// Creates a new object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an implementation-defined error when an object cannot be created. Pool checkout
+    /// and replenishment propagate this error to their caller.
+    ///
+    /// # Cancellation
+    ///
+    /// The pool may drop this future when checkout or replenishment is cancelled. Implementations
+    /// must arrange cleanup of resources owned by an unfinished creation attempt.
     fn create(&self) -> impl Future<Output = Result<Self::Object, Self::Error>> + Send;
 
-    /// Whether the object `o` is recyclable.
+    /// Checks whether `o` can be reused for another checkout, refreshing it if needed.
     ///
-    /// Returns `Ok(())` if the object is recyclable. On error, the pool detaches the object and
-    /// retries checkout with another idle object or creates a replacement. The error is discarded
-    /// rather than returned by `Pool::get`; record any needed diagnostics in this implementation.
+    /// The pool calls this method only when checking out an idle object. The check may inspect
+    /// local state or await I/O, such as a network ping. See [recycling diagnostics and check
+    /// timing](crate::pool#recycling-diagnostics-and-check-timing).
     ///
-    /// This check runs when checking out an idle object, not when creating or returning one.
-    /// It may inspect local state or await I/O, such as a network ping. For diagnostics,
-    /// intentional retirement, and cleanup before return, see the [pool module
-    /// documentation](crate::pool#recycling-diagnostics-and-check-timing).
+    /// # Errors
+    ///
+    /// Returns an implementation-defined error when the object should not be reused. The pool
+    /// detaches the object and retries checkout; it does not return this error to the caller.
+    /// Record any required diagnostics in this implementation.
+    ///
+    /// # Cancellation
+    ///
+    /// The pool may drop this future when checkout is cancelled. Mutations already made to `o`
+    /// are not rolled back. [`RecycleCancelledStrategy`] determines whether the object is detached
+    /// or returned to the idle queue; returning it requires the object to remain valid after an
+    /// interrupted check.
     fn is_recyclable(
         &self,
         o: &mut Self::Object,
@@ -148,4 +166,19 @@ pub enum RecycleCancelledStrategy {
     /// This assumes that interrupting the check does not invalidate the object. The object is put
     /// back into the pool.
     ReturnToPool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recycle_count_saturates_at_usize_max() {
+        let mut status = ObjectStatus {
+            recycle_count: usize::MAX,
+            ..ObjectStatus::default()
+        };
+        status.mark_recycled();
+        assert_eq!(status.recycle_count(), usize::MAX);
+    }
 }

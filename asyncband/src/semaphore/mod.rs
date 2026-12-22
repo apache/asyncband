@@ -26,9 +26,9 @@
 
 //! Limit concurrent access with a set of permits.
 //!
-//! [`Semaphore::acquire`] waits for the requested number of permits and returns a guard that puts
-//! them back when dropped. [`Semaphore::try_acquire`] performs the same operation without waiting,
-//! while [`Semaphore::release`] adds permits that were not represented by a guard.
+//! [`Semaphore::acquire`] waits for the requested permits, while [`Semaphore::try_acquire`]
+//! returns immediately. Both return a guard on success. Dropping the guard releases its
+//! permits automatically. Use [`Semaphore::release`] to add permits explicitly.
 //!
 //! # Examples
 //!
@@ -37,42 +37,48 @@
 //! # async fn main() {
 //! use asyncband::semaphore::Semaphore;
 //!
-//! let semaphore = Semaphore::new(3);
-//! let a_permit = semaphore.acquire(1).await;
-//! let two_permits = semaphore.acquire(2).await;
+//! let limits = Semaphore::new(4);
+//! let batch = limits.acquire(3).await;
+//! assert_eq!(limits.available_permits(), 1);
 //!
-//! assert_eq!(semaphore.available_permits(), 0);
+//! assert!(limits.try_acquire(2).is_none());
 //!
-//! let permit_attempt = semaphore.try_acquire(1);
-//! assert!(permit_attempt.is_none());
-//!
-//! drop(a_permit);
-//! assert_eq!(semaphore.available_permits(), 1);
+//! drop(batch);
+//! assert_eq!(limits.available_permits(), 4);
 //! # }
 //! ```
 
+use std::fmt;
 use std::ptr;
 use std::sync::Arc;
 
 use crate::internal::semaphore;
 
-/// An async counting semaphore for controlling access to a set of resources.
+/// Asynchronous counting semaphore that bounds concurrent access with permits.
 ///
 /// See the [module level documentation](self) for more.
-#[derive(Debug)]
 pub struct Semaphore {
     s: semaphore::Semaphore,
 }
 
+impl fmt::Debug for Semaphore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Semaphore")
+            .field("available_permits", &self.available_permits())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Semaphore {
-    /// Creates a new semaphore with the given number of permits.
+    /// Creates a semaphore initialized with `permits` available permits.
     ///
     /// # Examples
     ///
     /// ```
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Semaphore::new(5); // Creates a semaphore with 5 permits
+    /// let sem = Semaphore::new(5);
+    /// assert_eq!(sem.available_permits(), 5);
     /// ```
     pub const fn new(permits: usize) -> Self {
         Self {
@@ -80,7 +86,9 @@ impl Semaphore {
         }
     }
 
-    /// Returns the current number of permits available.
+    /// Returns the number of permits available for immediate acquisition.
+    ///
+    /// This snapshot excludes permits held by guards or assigned to pending requests.
     ///
     /// # Examples
     ///
@@ -97,11 +105,10 @@ impl Semaphore {
         self.s.available_permits()
     }
 
-    /// Atomically drains up to `up_to` permits that are currently available.
+    /// Atomically removes at most `up_to` available permits and returns the number removed.
     ///
-    /// Returns the number of permits actually drained, which may be less than `up_to`.
-    /// This operation neither creates nor cancels a deficit against future releases and does not
-    /// affect permits that have already been acquired.
+    /// Draining leaves any deficit from [`reduce_permits`](Self::reduce_permits) unchanged
+    /// and never consumes future releases.
     ///
     /// # Examples
     ///
@@ -124,11 +131,11 @@ impl Semaphore {
         self.s.drain_permits(up_to)
     }
 
-    /// Removes exactly `n` permits, consuming future releases if fewer are available.
+    /// Removes exactly `n` permits without waiting.
     ///
-    /// This method returns immediately. If fewer than `n` permits are currently available, future
-    /// releases repay the resulting deficit before ordinary queued acquisitions may proceed.
-    /// Permits that have already been acquired remain valid and are not revoked.
+    /// If fewer than `n` permits are available, future releases repay the deficit before
+    /// queued requests receive more permits. Guards and pending requests keep any permits
+    /// already assigned to them.
     ///
     /// # Examples
     ///
@@ -149,11 +156,18 @@ impl Semaphore {
         self.s.reduce_permits(n);
     }
 
-    /// Adds `permits` new permits to the semaphore.
+    /// Adds `permits` to the semaphore.
+    ///
+    /// Released permits first repay any deficit from [`reduce_permits`](Self::reduce_permits).
+    /// The semaphore then assigns permits to queued requests in order. Only the remainder
+    /// increases [`available_permits`](Self::available_permits).
     ///
     /// # Panics
     ///
-    /// Panics if adding the permits would overflow the total permit count.
+    /// Panics if this release would make more than `usize::MAX` permits available.
+    ///
+    /// Dropping a guard or cancelling an acquisition can also panic if returning
+    /// its permits would exceed this limit.
     ///
     /// # Examples
     ///
@@ -161,39 +175,33 @@ impl Semaphore {
     /// use asyncband::semaphore::Semaphore;
     ///
     /// let sem = Semaphore::new(0);
-    /// sem.release(2); // Adds 2 permits
+    /// sem.release(2);
     /// assert_eq!(sem.available_permits(), 2);
     /// ```
     pub fn release(&self, permits: usize) {
         self.s.release(permits);
     }
 
-    /// Attempts to acquire `permits` permits from the semaphore without blocking.
+    /// Tries to acquire `permits` without waiting, returning a borrowed guard on success.
     ///
-    /// If the permits are successfully acquired, a [`SemaphorePermit`] is returned.
-    /// The permits will be automatically returned to the semaphore when the permit
-    /// is dropped, unless [`forget`] is called.
+    /// If too few permits are available, returns [`None`] without taking any.
+    /// The [`SemaphorePermit`] borrows this semaphore and returns its permits on drop unless
+    /// [`SemaphorePermit::forget`] consumes it first.
     ///
     /// # Examples
     ///
     /// ```
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Semaphore::new(2);
+    /// let quota = Semaphore::new(3);
     ///
-    /// // First acquisition succeeds
-    /// let permit1 = sem.try_acquire(1).unwrap();
-    /// assert_eq!(sem.available_permits(), 1);
+    /// let first = quota.try_acquire(2).unwrap();
+    /// assert_eq!(quota.available_permits(), 1);
+    /// assert!(quota.try_acquire(2).is_none());
     ///
-    /// // Second acquisition succeeds
-    /// let permit2 = sem.try_acquire(1).unwrap();
-    /// assert_eq!(sem.available_permits(), 0);
-    ///
-    /// // Third acquisition fails
-    /// assert!(sem.try_acquire(1).is_none());
+    /// drop(first);
+    /// assert_eq!(quota.available_permits(), 3);
     /// ```
-    ///
-    /// [`forget`]: SemaphorePermit::forget
     pub fn try_acquire(&self, permits: usize) -> Option<SemaphorePermit<'_>> {
         if self.s.try_acquire(permits) {
             Some(SemaphorePermit { sem: self, permits })
@@ -202,14 +210,20 @@ impl Semaphore {
         }
     }
 
-    /// Acquires `permits` permits from the semaphore.
+    /// Waits for `permits` and returns a borrowed [`SemaphorePermit`].
     ///
-    /// If the permits are not immediately available, this method will wait until they become
-    /// available. Returns a [`SemaphorePermit`] that will release the permits when dropped.
+    /// The semaphore assigns permits in queue order. A request can hold some permits while
+    /// waiting for the rest, delaying smaller requests behind it.
+    /// Dropping the guard returns its permits unless you call [`SemaphorePermit::forget`].
     ///
-    /// # Cancel safety
+    /// # Cancellation
     ///
-    /// Pending acquisitions complete in order. Cancelling this call loses its place among them.
+    /// Dropping a pending future removes the request and returns any permits already assigned to
+    /// it. Retrying joins the back of the queue.
+    ///
+    /// # Panics
+    ///
+    /// Cancellation can panic if it would make more than `usize::MAX` permits available.
     ///
     /// # Examples
     ///
@@ -220,20 +234,19 @@ impl Semaphore {
     ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(2));
-    /// let sem2 = sem.clone();
+    /// let quota = Arc::new(Semaphore::new(2));
+    /// let worker_quota = quota.clone();
     ///
-    /// let handle = tokio::spawn(async move {
-    ///     let permit = sem2.acquire(1).await;
-    ///     // Do some work with the permit.
-    ///     // Permit is automatically released when dropped.
+    /// let task = tokio::spawn(async move {
+    ///     let _lease = worker_quota.acquire(1).await;
+    ///     42
     /// });
     ///
-    /// let permit = sem.acquire(1).await;
-    /// // Do some work with the permit
-    /// drop(permit); // Explicitly release the permit
+    /// let lease = quota.acquire(1).await;
+    /// assert_eq!(lease.permits(), 1);
+    /// drop(lease);
     ///
-    /// handle.await.unwrap();
+    /// assert_eq!(task.await.unwrap(), 42);
     /// # }
     /// ```
     pub async fn acquire(&self, permits: usize) -> SemaphorePermit<'_> {
@@ -241,13 +254,11 @@ impl Semaphore {
         SemaphorePermit { sem: self, permits }
     }
 
-    /// Attempts to acquire `permits` permits from the semaphore without blocking.
+    /// Tries to acquire `permits` without waiting, returning an owned guard on success.
     ///
-    /// The semaphore must be wrapped in an [`Arc`] to call this method.
-    ///
-    /// If the permits are successfully acquired, a [`OwnedSemaphorePermit`] is returned.
-    /// The permits will be automatically returned to the semaphore when the permit
-    /// is dropped, unless [`forget`] is called.
+    /// If too few permits are available, returns [`None`] without taking any.
+    /// The [`OwnedSemaphorePermit`] holds an [`Arc`] and returns its permits on drop unless
+    /// [`OwnedSemaphorePermit::forget`] consumes it first.
     ///
     /// # Examples
     ///
@@ -256,19 +267,15 @@ impl Semaphore {
     ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(2));
+    /// let quota = Arc::new(Semaphore::new(4));
     ///
-    /// let p1 = sem.clone().try_acquire_owned(1).unwrap();
-    /// assert_eq!(sem.available_permits(), 1);
+    /// let lease = quota.clone().try_acquire_owned(3).unwrap();
+    /// assert_eq!(quota.available_permits(), 1);
+    /// assert!(quota.clone().try_acquire_owned(2).is_none());
     ///
-    /// let p2 = sem.clone().try_acquire_owned(1).unwrap();
-    /// assert_eq!(sem.available_permits(), 0);
-    ///
-    /// let p3 = sem.try_acquire_owned(1);
-    /// assert!(p3.is_none());
+    /// drop(lease);
+    /// assert_eq!(quota.available_permits(), 4);
     /// ```
-    ///
-    /// [`forget`]: OwnedSemaphorePermit::forget
     pub fn try_acquire_owned(self: Arc<Self>, permits: usize) -> Option<OwnedSemaphorePermit> {
         if self.s.try_acquire(permits) {
             Some(OwnedSemaphorePermit { sem: self, permits })
@@ -277,16 +284,19 @@ impl Semaphore {
         }
     }
 
-    /// Acquires `permits` permits from the semaphore.
+    /// Waits for `permits` and returns an [`OwnedSemaphorePermit`] that owns this [`Arc`].
     ///
-    /// The semaphore must be wrapped in an [`Arc`] to call this method.
+    /// This method shares a queue with [`acquire`](Self::acquire). Dropping the guard returns
+    /// its permits unless you call [`OwnedSemaphorePermit::forget`].
     ///
-    /// If the permits are not immediately available, this method will wait until they become
-    /// available. Returns a [`OwnedSemaphorePermit`] that will release the permits when dropped.
+    /// # Cancellation
     ///
-    /// # Cancel safety
+    /// Dropping a pending future removes the request, returns any permits already assigned to
+    /// it, and drops the future's `Arc`. Retrying joins the back of the queue.
     ///
-    /// Pending acquisitions complete in order. Cancelling this call loses its place among them.
+    /// # Panics
+    ///
+    /// Cancellation can panic if it would make more than `usize::MAX` permits available.
     ///
     /// # Examples
     ///
@@ -297,21 +307,22 @@ impl Semaphore {
     ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(3));
-    /// let mut join_handles = vec![];
+    /// let quota = Arc::new(Semaphore::new(2));
+    /// let mut workers = Vec::new();
     ///
-    /// for _ in 0..5 {
-    ///     let permit = sem.clone().acquire_owned(1).await;
-    ///     join_handles.push(tokio::spawn(async move {
-    ///         // perform task...
-    ///         // explicitly own `permit` in the task
-    ///         drop(permit);
+    /// for job_id in 0..4usize {
+    ///     let lease = quota.clone().acquire_owned(1).await;
+    ///     workers.push(tokio::spawn(async move {
+    ///         let _lease = lease;
+    ///         job_id * 2
     ///     }));
     /// }
     ///
-    /// for handle in join_handles {
-    ///     handle.await.unwrap();
+    /// let mut results = Vec::new();
+    /// for worker in workers {
+    ///     results.push(worker.await.unwrap());
     /// }
+    /// assert_eq!(results, [0, 2, 4, 6]);
     /// # }
     /// ```
     pub async fn acquire_owned(self: Arc<Self>, permits: usize) -> OwnedSemaphorePermit {
@@ -320,88 +331,78 @@ impl Semaphore {
     }
 }
 
-/// A permit from the semaphore.
+/// A guard that borrows a [`Semaphore`] and holds permits acquired from it.
 ///
-/// This type is created by the [`acquire`] and [`try_acquire`] methods on [`Semaphore`].
-/// When the permit is dropped, the permits will be returned to the semaphore unless
-/// [`forget`] is called.
+/// Created by [`Semaphore::acquire`] and [`Semaphore::try_acquire`]. Dropping this guard returns
+/// its permits to the semaphore unless you call [`forget`](Self::forget).
 ///
-/// [`acquire`]: Semaphore::acquire
-/// [`try_acquire`]: Semaphore::try_acquire
-/// [`forget`]: SemaphorePermit::forget
+/// # Panics
+///
+/// Dropping this guard can panic if it would make more than `usize::MAX` permits available.
 #[must_use = "permits are released immediately when dropped"]
-#[derive(Debug)]
 pub struct SemaphorePermit<'a> {
     sem: &'a Semaphore,
     permits: usize,
 }
 
+impl fmt::Debug for SemaphorePermit<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SemaphorePermit")
+            .field("permits", &self.permits)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SemaphorePermit<'_> {
-    /// Forgets the permit **without** releasing it back to the semaphore.
+    /// Consumes this guard without returning its permits to the semaphore.
     ///
-    /// This can be used to permanently reduce the number of permits available
-    /// from a semaphore.
+    /// Forgotten permits do not repay a deficit from [`Semaphore::reduce_permits`].
+    /// Use [`Semaphore::release`] to add permits back later.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(10));
-    /// {
-    ///     let permit = sem.try_acquire(5).unwrap();
-    ///     assert_eq!(sem.available_permits(), 5);
-    ///     permit.forget();
-    /// }
+    /// let quota = Semaphore::new(6);
+    /// let held = quota.try_acquire(4).unwrap();
+    /// held.forget();
     ///
-    /// // Since we forgot the permit, available permits won't go back to
-    /// // its initial value even after the permit is dropped
-    /// assert_eq!(sem.available_permits(), 5);
+    /// assert_eq!(quota.available_permits(), 2);
+    /// quota.release(4);
+    /// assert_eq!(quota.available_permits(), 6);
     /// ```
     pub fn forget(mut self) {
         self.permits = 0;
     }
 
-    /// Merge two [`SemaphorePermit`] instances together, consuming `other`
-    /// without releasing the permits it holds.
-    ///
-    /// Permits held by both `self` and `other` are released when `self` drops.
+    /// Moves all permits from `other` into this guard without returning them to the semaphore.
     ///
     /// # Panics
     ///
-    /// This function panics if permits from different [`Semaphore`] instances are merged or if
-    /// their combined permit count exceeds `usize::MAX`.
+    /// Panics if the guards belong to different semaphores or their combined permit count
+    /// exceeds `usize::MAX`. `self` keeps its permits and `other` is dropped during unwinding.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(10));
-    /// let mut permit = sem.try_acquire(1).unwrap();
+    /// let quota = Semaphore::new(8);
+    /// let mut combined = quota.try_acquire(2).unwrap();
+    /// combined.merge(quota.try_acquire(3).unwrap());
     ///
-    /// for _ in 0..9 {
-    ///     let new_permit = sem.try_acquire(1).unwrap();
-    ///     // Merge individual permits into a single one.
-    ///     permit.merge(new_permit)
-    /// }
+    /// assert_eq!(combined.permits(), 5);
+    /// assert_eq!(quota.available_permits(), 3);
     ///
-    /// assert_eq!(sem.available_permits(), 0);
-    ///
-    /// // Release all permits in a single batch.
-    /// drop(permit);
-    ///
-    /// assert_eq!(sem.available_permits(), 10);
+    /// drop(combined);
+    /// assert_eq!(quota.available_permits(), 8);
     /// ```
     #[track_caller]
     pub fn merge(&mut self, mut other: Self) {
         assert!(
             ptr::eq(self.sem, other.sem),
-            "merging permits from different semaphore instances"
+            "cannot merge permits from different semaphores"
         );
         self.permits = self
             .permits
@@ -410,25 +411,22 @@ impl SemaphorePermit<'_> {
         other.permits = 0;
     }
 
-    /// Splits `n` permits from `self` and returns a new [`SemaphorePermit`] instance that holds `n`
-    /// permits.
+    /// Moves `n` permits from this guard into a new borrowed guard.
     ///
-    /// If there are insufficient permits, and it is impossible to reduce by `n`, returns `None`.
+    /// Returns [`None`] without changing this guard if it holds fewer than `n` permits.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(3));
+    /// let quota = Semaphore::new(5);
+    /// let mut whole = quota.try_acquire(5).unwrap();
+    /// let part = whole.split(2).unwrap();
     ///
-    /// let mut p1 = sem.try_acquire(3).unwrap();
-    /// let p2 = p1.split(1).unwrap();
-    ///
-    /// assert_eq!(p1.permits(), 2);
-    /// assert_eq!(p2.permits(), 1);
+    /// assert_eq!(whole.permits(), 3);
+    /// assert_eq!(part.permits(), 2);
+    /// assert!(whole.split(4).is_none());
     /// ```
     pub fn split(&mut self, n: usize) -> Option<Self> {
         if n > self.permits {
@@ -443,16 +441,16 @@ impl SemaphorePermit<'_> {
         })
     }
 
-    /// Returns the number of permits this permit holds.
+    /// Returns how many permits this guard currently holds.
     ///
     /// # Examples
     ///
     /// ```
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Semaphore::new(5);
-    /// let permit = sem.try_acquire(3).unwrap();
-    /// assert_eq!(permit.permits(), 3);
+    /// let quota = Semaphore::new(7);
+    /// let guard = quota.try_acquire(4).unwrap();
+    /// assert_eq!(guard.permits(), 4);
     /// ```
     pub fn permits(&self) -> usize {
         self.permits
@@ -465,23 +463,33 @@ impl Drop for SemaphorePermit<'_> {
     }
 }
 
-/// An owned permit from the semaphore.
+/// A guard that holds permits and keeps the [`Semaphore`] alive through an [`Arc`].
 ///
-/// This type is created by the [`acquire_owned`] method.
+/// Created by [`Semaphore::acquire_owned`] and [`Semaphore::try_acquire_owned`]. Dropping this
+/// guard returns its permits to the semaphore unless you call [`forget`](Self::forget).
 ///
-/// [`acquire_owned`]: Semaphore::acquire_owned
+/// # Panics
+///
+/// Dropping this guard can panic if it would make more than `usize::MAX` permits available.
 #[must_use = "permits are released immediately when dropped"]
-#[derive(Debug)]
 pub struct OwnedSemaphorePermit {
     sem: Arc<Semaphore>,
     permits: usize,
 }
 
+impl fmt::Debug for OwnedSemaphorePermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedSemaphorePermit")
+            .field("permits", &self.permits)
+            .finish_non_exhaustive()
+    }
+}
+
 impl OwnedSemaphorePermit {
-    /// Forgets the permit **without** releasing it back to the semaphore.
+    /// Consumes this guard and drops its [`Arc`] without returning its permits to the semaphore.
     ///
-    /// This can be used to permanently reduce the number of permits available
-    /// from a semaphore.
+    /// Forgotten permits do not repay a deficit from [`Semaphore::reduce_permits`].
+    /// Use [`Semaphore::release`] to add permits back later.
     ///
     /// # Examples
     ///
@@ -490,30 +498,24 @@ impl OwnedSemaphorePermit {
     ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(10));
-    /// {
-    ///     let permit = sem.clone().try_acquire_owned(5).unwrap();
-    ///     assert_eq!(sem.available_permits(), 5);
-    ///     permit.forget();
-    /// }
+    /// let quota = Arc::new(Semaphore::new(6));
+    /// let held = quota.clone().try_acquire_owned(4).unwrap();
+    /// held.forget();
     ///
-    /// // Since we forgot the permit, available permits won't go back to
-    /// // its initial value even after the permit is dropped
-    /// assert_eq!(sem.available_permits(), 5);
+    /// assert_eq!(quota.available_permits(), 2);
+    /// quota.release(4);
+    /// assert_eq!(quota.available_permits(), 6);
     /// ```
     pub fn forget(mut self) {
         self.permits = 0;
     }
 
-    /// Merge two [`OwnedSemaphorePermit`] instances together, consuming `other`
-    /// without releasing the permits it holds.
-    ///
-    /// Permits held by both `self` and `other` are released when `self` drops.
+    /// Moves all permits from `other` into this guard without returning them to the semaphore.
     ///
     /// # Panics
     ///
-    /// This function panics if permits from different [`Semaphore`] instances are merged or if
-    /// their combined permit count exceeds `usize::MAX`.
+    /// Panics if the guards belong to different semaphores or their combined permit count
+    /// exceeds `usize::MAX`. `self` keeps its permits and `other` is dropped during unwinding.
     ///
     /// # Examples
     ///
@@ -522,27 +524,21 @@ impl OwnedSemaphorePermit {
     ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(10));
-    /// let mut permit = sem.clone().try_acquire_owned(1).unwrap();
+    /// let quota = Arc::new(Semaphore::new(8));
+    /// let mut combined = quota.clone().try_acquire_owned(2).unwrap();
+    /// combined.merge(quota.clone().try_acquire_owned(3).unwrap());
     ///
-    /// for _ in 0..9 {
-    ///     let new_permit = sem.clone().try_acquire_owned(1).unwrap();
-    ///     // Merge individual permits into a single one.
-    ///     permit.merge(new_permit)
-    /// }
+    /// assert_eq!(combined.permits(), 5);
+    /// assert_eq!(quota.available_permits(), 3);
     ///
-    /// assert_eq!(sem.available_permits(), 0);
-    ///
-    /// // Release all permits in a single batch.
-    /// drop(permit);
-    ///
-    /// assert_eq!(sem.available_permits(), 10);
+    /// drop(combined);
+    /// assert_eq!(quota.available_permits(), 8);
     /// ```
     #[track_caller]
     pub fn merge(&mut self, mut other: Self) {
         assert!(
             Arc::ptr_eq(&self.sem, &other.sem),
-            "merging permits from different semaphore instances"
+            "cannot merge permits from different semaphores"
         );
         self.permits = self
             .permits
@@ -551,14 +547,9 @@ impl OwnedSemaphorePermit {
         other.permits = 0;
     }
 
-    /// Splits `n` permits from `self` and returns a new [`OwnedSemaphorePermit`] instance that
-    /// holds `n` permits.
+    /// Moves `n` permits into a new owned guard with a clone of this guard's [`Arc`].
     ///
-    /// If there are insufficient permits, and it is impossible to reduce by `n`, returns `None`.
-    ///
-    /// # Note
-    ///
-    /// It will clone the owned `Arc<Semaphore>` to construct the new instance.
+    /// Returns [`None`] without changing this guard if it holds fewer than `n` permits.
     ///
     /// # Examples
     ///
@@ -567,13 +558,13 @@ impl OwnedSemaphorePermit {
     ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(3));
+    /// let quota = Arc::new(Semaphore::new(5));
+    /// let mut whole = quota.try_acquire_owned(5).unwrap();
+    /// let part = whole.split(2).unwrap();
     ///
-    /// let mut p1 = sem.try_acquire_owned(3).unwrap();
-    /// let p2 = p1.split(1).unwrap();
-    ///
-    /// assert_eq!(p1.permits(), 2);
-    /// assert_eq!(p2.permits(), 1);
+    /// assert_eq!(whole.permits(), 3);
+    /// assert_eq!(part.permits(), 2);
+    /// assert!(whole.split(4).is_none());
     /// ```
     pub fn split(&mut self, n: usize) -> Option<Self> {
         if n > self.permits {
@@ -588,7 +579,7 @@ impl OwnedSemaphorePermit {
         })
     }
 
-    /// Returns the number of permits this permit holds.
+    /// Returns how many permits this guard currently holds.
     ///
     /// # Examples
     ///
@@ -597,9 +588,9 @@ impl OwnedSemaphorePermit {
     ///
     /// use asyncband::semaphore::Semaphore;
     ///
-    /// let sem = Arc::new(Semaphore::new(5));
-    /// let permit = sem.try_acquire_owned(3).unwrap();
-    /// assert_eq!(permit.permits(), 3);
+    /// let quota = Arc::new(Semaphore::new(7));
+    /// let guard = quota.try_acquire_owned(4).unwrap();
+    /// assert_eq!(guard.permits(), 4);
     /// ```
     pub fn permits(&self) -> usize {
         self.permits

@@ -36,7 +36,7 @@ use std::fmt;
 pub struct SendError<T>(T);
 
 impl<T> SendError<T> {
-    /// Gets a reference to the unsent message, or `()` for a failed reservation.
+    /// Returns a reference to the unsent message, or `()` for a failed reservation.
     pub fn as_inner(&self) -> &T {
         &self.0
     }
@@ -47,7 +47,7 @@ impl<T> SendError<T> {
     }
 
     /// Creates a new `SendError` with the given message.
-    pub(super) fn new(msg: T) -> SendError<T> {
+    pub(crate) fn new(msg: T) -> SendError<T> {
         SendError(msg)
     }
 }
@@ -81,7 +81,7 @@ pub enum TrySendError<T> {
 }
 
 impl<T> TrySendError<T> {
-    /// Gets a reference to the unsent message, or `()` for a failed reservation.
+    /// Returns a reference to the unsent message, or `()` for a failed reservation.
     pub fn as_inner(&self) -> &T {
         match self {
             TrySendError::Full(msg) | TrySendError::Disconnected(msg) => msg,

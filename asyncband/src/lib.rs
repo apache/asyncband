@@ -20,9 +20,10 @@
 
 //! Composable, runtime-agnostic concurrency building blocks for async Rust.
 //!
-//! `asyncband` provides synchronization, initialization, task coordination, channels, resource
-//! reuse, and workload control without choosing an executor for the application. Its async APIs use
-//! standard futures and wakers, so they can run on Tokio, async-std, smol, or a custom executor.
+//! Apache Asyncband™ provides synchronization, initialization, task coordination,
+//! channels, resource reuse, and workload control without choosing an executor for the
+//! application. Its async APIs use standard futures and wakers, so they can run on Tokio,
+//! async-std, smol, or a custom executor.
 //!
 //! # Getting started
 //!
@@ -30,7 +31,7 @@
 //! Enable the APIs your application needs:
 //!
 //! ```toml
-//! asyncband = { version = "0.7", features = ["mutex", "oneshot"] }
+//! asyncband = { version = "0.8", features = ["mutex", "oneshot"] }
 //! ```
 //!
 //! Then use the selected APIs directly:
@@ -54,33 +55,34 @@
 //!
 //! # API map
 //!
-//! | Area                 | API                                           | Feature        | Use                                                                                                             |
-//! |----------------------|-----------------------------------------------|----------------|-----------------------------------------------------------------------------------------------------------------|
-//! | Locks and conditions | [`Mutex`](mutex::Mutex)                       | `mutex`        | Protect shared data with asynchronous mutual exclusion.                                                         |
-//! |                      | [`RwLock`](rwlock::RwLock)                    | `rwlock`       | Allow multiple readers or one writer.                                                                           |
-//! |                      | [`Condvar`](condvar::Condvar)                 | `condvar`      | Wait for notifications while releasing a mutex.                                                                 |
-//! | Coordination         | [`Semaphore`](semaphore::Semaphore)           | `semaphore`    | Limit concurrent work by acquiring permits.                                                                     |
-//! |                      | [`Barrier`](barrier::Barrier)                 | `barrier`      | Synchronize a fixed number of participants at a reusable rendezvous.                                            |
-//! |                      | [`ManualResetEvent`](event::ManualResetEvent) | `event`        | Signal current and future waits until explicitly reset.                                                         |
-//! |                      | [`AutoResetEvent`](event::AutoResetEvent)     | `event`        | Retain one signal and release one waiter per consumed signal.                                                   |
-//! |                      | [`Latch`](latch::Latch)                       | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                              |
-//! |                      | [`Phaser`](phaser::Phaser)                    | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                      |
-//! |                      | [`WaitGroup`](waitgroup::WaitGroup)           | `waitgroup`    | Dynamically register participants and wait until all have completed.                                            |
-//! |                      | [`Shutdown`](shutdown::Shutdown)              | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                              |
-//! | Work coalescing      | [`Once`](once::Once)                          | `once`         | Complete one asynchronous initialization; cancelled or panicked attempts may be retried.                        |
-//! |                      | [`OnceCell`](once::OnceCell)                  | `once-cell`    | Store one value from an access-time initializer; failed, cancelled, or panicked attempts may be retried.        |
-//! |                      | [`LazyCell`](once::LazyCell)                  | `lazy-cell`    | Initialize one value with a stored function and resume the same in-flight future after caller cancellation.     |
-//! |                      | [`OnceMap`](once::OnceMap)                    | `once-map`     | Coalesce work per key and retain each successful value until explicitly removed.                                |
-//! |                      | [`Group`](singleflight::Group)                | `singleflight` | Coalesce overlapping work per key without retaining completed values.                                           |
-//! | Communication        | [`Completion`](completion::Completion)        | `completion`   | Publish one shared result to any number of current and future observers.                                        |
-//! |                      | [`oneshot`]                                   | `oneshot`      | Send one value from one sender to one receiver.                                                                 |
-//! |                      | [`mpmc`]                                      | `mpmc`         | Distribute each value to exactly one of multiple competing receivers.                                           |
-//! |                      | [`mpsc`]                                      | `mpsc`         | Send each value from multiple producers to one receiver with bounded backpressure or an unbounded queue.        |
-//! |                      | [`spmc`]                                      | `spmc`         | Distribute work from one exclusive sender to multiple competing receivers, with bounded or unbounded storage.   |
-//! |                      | [`broadcast`]                                 | `broadcast`    | Deliver every value to active receivers with bounded backpressure or unbounded retention.                       |
-//! |                      | [`watch`]                                     | `watch`        | Publish cloneable latest state from one or more senders; receivers independently coalesce intermediate updates. |
-//! | Object reuse         | [`pool`]                                      | `pool`         | Reuse objects through bounded or unbounded pool variants.                                                       |
-//! | Sync interop         | [`FutureExt`](blocking::FutureExt)            | `blocking`     | Drive one runtime-agnostic future from a blocking thread.                                                       |
+//! | Area                 | API                                            | Feature        | Use                                                                                                             |
+//! |----------------------|------------------------------------------------|----------------|-----------------------------------------------------------------------------------------------------------------|
+//! | Locks and conditions | [`Mutex`](mutex::Mutex)                        | `mutex`        | Protect shared data with asynchronous mutual exclusion.                                                         |
+//! |                      | [`RwLock`](rwlock::RwLock)                     | `rwlock`       | Allow multiple readers or one writer.                                                                           |
+//! |                      | [`UpgradableRwLock`](rwlock::UpgradableRwLock) | `rwlock`       | Allow multiple readers or one writer, with one upgradable reader.                                               |
+//! |                      | [`Condvar`](condvar::Condvar)                  | `condvar`      | Wait for notifications while releasing a mutex.                                                                 |
+//! | Coordination         | [`Semaphore`](semaphore::Semaphore)            | `semaphore`    | Limit concurrent work by acquiring permits.                                                                     |
+//! |                      | [`Barrier`](barrier::Barrier)                  | `barrier`      | Synchronize a fixed number of participants at a reusable rendezvous.                                            |
+//! |                      | [`ManualResetEvent`](event::ManualResetEvent)  | `event`        | Signal current and future waits until explicitly reset.                                                         |
+//! |                      | [`AutoResetEvent`](event::AutoResetEvent)      | `event`        | Retain one signal and release one waiter per consumed signal.                                                   |
+//! |                      | [`Latch`](latch::Latch)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                              |
+//! |                      | [`Phaser`](phaser::Phaser)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                      |
+//! |                      | [`WaitGroup`](waitgroup::WaitGroup)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                            |
+//! |                      | [`Shutdown`](shutdown::Shutdown)               | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                              |
+//! | Work coalescing      | [`Once`](once::Once)                           | `once`         | Complete one asynchronous initialization; cancelled or panicked attempts may be retried.                        |
+//! |                      | [`OnceCell`](once::OnceCell)                   | `once-cell`    | Store one value from an access-time initializer; failed, cancelled, or panicked attempts may be retried.        |
+//! |                      | [`LazyCell`](once::LazyCell)                   | `lazy-cell`    | Initialize one value with a stored function and resume the same in-flight future after caller cancellation.     |
+//! |                      | [`OnceMap`](once::OnceMap)                     | `once-map`     | Coalesce work per key and retain each successful value until explicitly removed.                                |
+//! |                      | [`Group`](singleflight::Group)                 | `singleflight` | Coalesce overlapping work per key without retaining completed values.                                           |
+//! | Communication        | [`Completion`](completion::Completion)         | `completion`   | Publish one shared result to any number of current and future observers.                                        |
+//! |                      | [`oneshot`]                                    | `oneshot`      | Send one value from one sender to one receiver.                                                                 |
+//! |                      | [`mpmc`]                                       | `mpmc`         | Distribute each value to exactly one of multiple competing receivers.                                           |
+//! |                      | [`mpsc`]                                       | `mpsc`         | Send each value from multiple producers to one receiver with bounded backpressure or an unbounded queue.        |
+//! |                      | [`spmc`]                                       | `spmc`         | Distribute work from one exclusive sender to multiple competing receivers, with bounded or unbounded storage.   |
+//! |                      | [`broadcast`]                                  | `broadcast`    | Deliver every value to active receivers with bounded backpressure or unbounded retention.                       |
+//! |                      | [`watch`]                                      | `watch`        | Publish cloneable latest state from one or more senders; receivers independently coalesce intermediate updates. |
+//! | Object reuse         | [`pool`]                                       | `pool`         | Reuse objects through bounded or unbounded pool variants.                                                       |
+//! | Sync interop         | [`FutureExt`](blocking::FutureExt)             | `blocking`     | Drive one runtime-agnostic future from a blocking thread.                                                       |
 //!
 //! # Scope and runtime model
 //!
@@ -112,18 +114,16 @@
 //! Asyncband types implement `Send` and `Sync` only when their protected, transferred, or managed
 //! values satisfy the required bounds. Consult each API's documentation for its exact contract.
 //!
-//! # Disclaimer
+//! # Branding and Trademarks
 //!
-//! Apache Asyncband (Incubating) is an effort undergoing incubation at the Apache Software
-//! Foundation (ASF), sponsored by the Apache Incubator PMC.
+//! Licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 //!
-//! Incubation is required of all newly accepted projects until a further review indicates that the
-//! infrastructure, communications, and decision-making process have stabilized in a manner
-//! consistent with other successful ASF projects.
-//!
-//! While incubation status is not necessarily a reflection of the completeness or stability of the
-//! code, it does indicate that the project has yet to be fully endorsed by the ASF.
-mod internal;
+//! Apache Asyncband, Asyncband, Apache, the Apache logo, and the Apache Asyncband project logo are
+//! either registered trademarks or trademarks of The Apache Software Foundation in the United
+//! States and/or other countries. The first and most prominent mentions must use the full form
+//! **Apache Asyncband™**; see the [Apache Product Name Usage
+//! Guide](https://www.apache.org/foundation/marks/guide) and the [ASF Trademark
+//! Policy](https://www.apache.org/foundation/marks/).
 
 #[cfg(feature = "barrier")]
 pub mod barrier;
@@ -173,8 +173,21 @@ pub mod waitgroup;
 #[cfg(feature = "watch")]
 pub mod watch;
 
+mod internal;
 #[cfg(all(
     test,
-    any(feature = "once-map", feature = "phaser", feature = "singleflight")
+    any(
+        feature = "barrier",
+        feature = "broadcast",
+        feature = "lazy-cell",
+        feature = "mpsc",
+        feature = "once",
+        feature = "once-cell",
+        feature = "once-map",
+        feature = "phaser",
+        feature = "singleflight",
+        feature = "spmc"
+    )
 ))]
+#[allow(dead_code)] // Single-feature builds use a subset of shared test helpers.
 mod test_support;

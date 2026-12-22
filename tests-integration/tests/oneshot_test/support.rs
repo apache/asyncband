@@ -24,22 +24,19 @@
 
 use std::hint::spin_loop;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Wake;
-use std::task::Waker;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-pub(super) struct DropProbe<T> {
+pub struct DropProbe<T> {
     drop_count: Arc<AtomicUsize>,
     value: T,
 }
 
 impl<T> DropProbe<T> {
-    pub(super) fn new(value: T) -> (Self, Arc<AtomicUsize>) {
+    pub fn new(value: T) -> (Self, Arc<AtomicUsize>) {
         let drop_count = Arc::new(AtomicUsize::new(0));
         (
             Self {
@@ -50,7 +47,7 @@ impl<T> DropProbe<T> {
         )
     }
 
-    pub(super) fn value(&self) -> &T {
+    pub fn value(&self) -> &T {
         &self.value
     }
 }
@@ -61,39 +58,7 @@ impl<T> Drop for DropProbe<T> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct WakerProbe {
-    wake_count: AtomicU32,
-}
-
-impl WakerProbe {
-    pub(super) fn new() -> (Waker, Arc<Self>) {
-        let probe = Arc::new(Self::default());
-        (Waker::from(probe.clone()), probe)
-    }
-
-    pub(super) fn live_waker_count(this: &Arc<Self>) -> usize {
-        // The returned probe owns one strong reference; every other reference belongs to a live
-        // Waker created from it.
-        Arc::strong_count(this) - 1
-    }
-
-    pub(super) fn wake_count(&self) -> u32 {
-        self.wake_count.load(Ordering::Relaxed)
-    }
-}
-
-impl Wake for WakerProbe {
-    fn wake(self: Arc<Self>) {
-        self.wake_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.wake_count.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-pub(super) fn spawn_named<F, T>(name: &str, f: F) -> thread::JoinHandle<T>
+pub fn spawn_named<F, T>(name: &str, f: F) -> thread::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -104,7 +69,7 @@ where
         .unwrap()
 }
 
-pub(super) fn spin_until<F>(label: &str, mut f: F)
+pub fn spin_until<F>(label: &str, mut f: F)
 where
     F: FnMut() -> bool,
 {

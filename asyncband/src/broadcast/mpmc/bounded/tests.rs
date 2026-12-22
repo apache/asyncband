@@ -18,68 +18,103 @@
 // These run under Miri via `cargo x miri`, so they stay single-threaded and small. Behavior
 // reachable from the public API is covered in `tests-integration/tests/broadcast_test/bounded.rs`.
 
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::pin::pin;
 use std::task::Waker;
 
 use super::*;
-
-#[test]
-#[should_panic(expected = "broadcast bounded channel requires capacity > 0")]
-fn bounded_panics_on_zero_capacity() {
-    let _ = bounded::<()>(0);
-}
+use crate::test_support::WakeCounter;
 
 #[test]
 #[should_panic(expected = "broadcast channel version counter overflowed")]
 fn send_panics_on_version_overflow() {
-    // The receiver is dropped right away: the doctored counter would make its own drop overflow.
     let (tx, _) = bounded(1);
     tx.shared.inner.lock().log.set_tail(u64::MAX);
     let _ = tx.try_send(());
 }
 
 #[test]
-fn buffer_is_preallocated_and_never_shrinks() {
-    let capacity = 128;
-    let (tx, mut rx) = bounded(capacity);
-    let allocated = tx.shared.inner.lock().log.buffer_capacity();
-    assert!(allocated >= capacity);
-
-    // Fill to capacity, drain completely, and repeat with a much smaller cycle. An elastic backlog
-    // would hand the allocation back after the small cycle; a fixed one must not.
-    for i in 0..capacity {
-        tx.try_send(i).unwrap();
+fn overflow_drops_payload_outside_the_channel_lock() {
+    for has_receiver in [false, true] {
+        let (tx, _) = bounded(1);
+        tx.shared.inner.lock().log.set_tail(u64::MAX);
+        let _receiver = has_receiver.then(|| tx.subscribe());
+        let shared = tx.shared.clone();
+        common::tests::assert_overflow_drops_unlocked(
+            move || shared.inner.try_lock().map(|inner| inner.log.retained()),
+            |value| {
+                let _ = tx.try_send(value);
+            },
+        );
     }
-    for i in 0..capacity {
-        assert_eq!(rx.try_recv(), Ok(i));
-    }
-    tx.try_send(0).unwrap();
-    assert_eq!(rx.try_recv(), Ok(0));
-
-    assert_eq!(tx.retained_message_count(), 0);
-    assert_eq!(tx.shared.inner.lock().log.buffer_capacity(), allocated);
 }
 
 #[test]
-fn a_large_reclaim_leaves_no_permit_slack() {
-    // Dropping a lagging subscription frees the whole backlog in one step, far more slots than the
-    // single parked producer can use. Permits beyond that producer would sit in the semaphore, and
-    // the next producer to wait would burn each one on a publication attempt that cannot succeed.
-    let capacity = 64;
-    let (tx, mut fast) = bounded(capacity);
-    let lagging = tx.subscribe();
-    for value in 0..capacity {
-        tx.try_send(value).unwrap();
-    }
-    for _ in 0..capacity {
-        fast.try_recv().unwrap();
-    }
+fn full_channel_rejects_the_value_at_the_last_version() {
+    let (tx, _) = bounded(1);
+    tx.shared.inner.lock().log.set_tail(u64::MAX - 1);
+    let _receiver = tx.subscribe();
+    tx.try_send(1).unwrap();
+    assert!(matches!(tx.try_send(2), Err(TrySendError::Full(2))));
+}
 
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut send = pin!(tx.send(capacity));
-    assert!(send.as_mut().poll(&mut cx).is_pending());
+#[test]
+fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
+    let (tx, rx) = bounded(1);
+    drop(rx);
+    tx.shared.inner.lock().log.set_tail(u64::MAX);
+    let _receiver = tx.subscribe();
 
-    drop(lagging);
-    assert!(send.as_mut().poll(&mut cx).is_ready());
-    assert_eq!(tx.shared.tx_permits.available_permits(), 0);
+    let permit = tx.try_reserve().unwrap();
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let mut send = pin!(tx.send(None));
+    assert!(send.as_mut().poll(&mut noop_cx).is_pending());
+
+    let (waker, wakes) = WakeCounter::new();
+    let mut cx = Context::from_waker(&waker);
+    let mut waiting = pin!(tx.reserve());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+
+    let shared = tx.shared.clone();
+    common::tests::assert_overflow_drops_unlocked(
+        move || {
+            shared
+                .inner
+                .try_lock()
+                .map(|inner| inner.log.retained() + inner.send_waiters.reserved)
+        },
+        |value| permit.send(Some(value)),
+    );
+
+    assert_eq!(wakes.count(), 0);
+    assert!(catch_unwind(AssertUnwindSafe(|| send.as_mut().poll(&mut noop_cx))).is_err());
+    assert!(wakes.count() > 0);
+    assert!(waiting.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn permit_send_after_forgotten_recv_wakes_producer_and_releases_stale_waker() {
+    let (tx, mut rx) = bounded(1);
+    let (recv_waker, tracker) = WakeCounter::new();
+    let baseline = Arc::strong_count(&tracker);
+    let mut recv_cx = Context::from_waker(&recv_waker);
+
+    // Forget the stack-allocated wait to leave its registration behind without leaking a box.
+    let mut recv = rx.wait_next();
+    assert!(Pin::new(&mut recv).poll(&mut recv_cx).is_pending());
+    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    mem::forget(recv);
+    drop(rx);
+
+    let permit = tx.try_reserve().unwrap();
+    let (producer_waker, producer_wakes) = WakeCounter::new();
+    let mut producer_cx = Context::from_waker(&producer_waker);
+    let mut reserve = pin!(tx.reserve());
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_pending());
+
+    permit.send(1);
+    assert_eq!(producer_wakes.count(), 1);
+    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert!(reserve.as_mut().poll(&mut producer_cx).is_ready());
 }

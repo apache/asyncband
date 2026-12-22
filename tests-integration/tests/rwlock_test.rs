@@ -18,13 +18,14 @@
 use std::future::pending;
 use std::num::NonZeroUsize;
 use std::pin::pin;
+use std::sync;
 use std::sync::Arc;
 
 use asyncband::rwlock::*;
+use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tokio::sync::Barrier;
-use tokio_test::assert_pending;
-use tokio_test::assert_ready;
+use tokio::sync::oneshot;
 
 #[test]
 fn try_methods_respect_held_guards() {
@@ -65,6 +66,7 @@ fn max_readers_limits_concurrent_readers() {
     assert!(rwlock.try_write().is_some());
 }
 
+#[cfg_attr(miri, ignore = "requires an OS-backed Tokio runtime")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_readers_and_writers_preserve_values() {
     const READERS: usize = 50;
@@ -120,6 +122,68 @@ async fn zero_sized_values_follow_locking_rules() {
     assert!(rwlock.try_write().is_some());
 }
 
+#[test]
+fn mapped_rwlock_guards_preserve_lock_ownership() {
+    let lock = RwLock::new((vec![1, 2], "borrowed".to_owned()));
+    let write = lock.try_write().unwrap();
+    let mapped = RwLockWriteGuard::map(write, |data| &mut data.0);
+    let mut mapped = MappedRwLockWriteGuard::map(mapped, |values| &mut values[1]);
+    *mapped = 3;
+    assert_eq!(*mapped, 3);
+    assert!(lock.try_read().is_none());
+    assert!(lock.try_write().is_none());
+    drop(mapped);
+
+    let read = lock.try_read().unwrap();
+    let mapped = RwLockReadGuard::map(read, |data| &data.1);
+    let mapped =
+        MappedRwLockReadGuard::filter_map(mapped, |label| label.strip_prefix("bor")).unwrap();
+    assert_eq!(&*mapped, "rowed");
+    assert!(lock.try_write().is_none());
+    drop(mapped);
+    assert_eq!(lock.try_write().unwrap().0, [1, 3]);
+}
+
+#[test]
+fn downgraded_shared_projection_preserves_interior_mutability() {
+    let lock = RwLock::new(Some(sync::Mutex::new(0u8)));
+    let mut write = lock.try_write().unwrap();
+    *write.as_mut().unwrap().get_mut().unwrap() = 1;
+    let read = RwLockReadGuard::map(write.downgrade(), |value| value.as_ref().unwrap());
+
+    // The shared projection retains the mutex, so access to its contents remains synchronized.
+    let shared = &*read;
+    let outer = lock.try_read().unwrap();
+    *outer.as_ref().unwrap().lock().unwrap() = 2;
+    assert_eq!(*shared.lock().unwrap(), 2);
+    assert!(lock.try_write().is_none());
+
+    drop(outer);
+    drop(read);
+    assert!(lock.try_write().is_some());
+}
+
+#[test]
+fn owned_downgraded_shared_projection_preserves_interior_mutability() {
+    let lock = Arc::new(RwLock::new(Some(sync::Mutex::new(0u8))));
+    let weak = Arc::downgrade(&lock);
+    let mut write = lock.clone().try_write_owned().unwrap();
+    *write.as_mut().unwrap().get_mut().unwrap() = 1;
+    let read = OwnedRwLockReadGuard::filter_map(write.downgrade(), Option::as_ref).unwrap();
+
+    let shared = &*read;
+    let outer = lock.try_read().unwrap();
+    *outer.as_ref().unwrap().lock().unwrap() = 2;
+    assert_eq!(*shared.lock().unwrap(), 2);
+    assert!(lock.try_write().is_none());
+
+    drop(outer);
+    drop(lock);
+    assert_eq!(*shared.lock().unwrap(), 2);
+    drop(read);
+    assert!(weak.upgrade().is_none());
+}
+
 #[tokio::test]
 async fn owned_write_mappings_preserve_lock_ownership() {
     let rwlock = Arc::new(RwLock::new(Some(vec![1, 2, 3])));
@@ -144,7 +208,6 @@ async fn owned_write_mappings_preserve_lock_ownership() {
     let mut value =
         OwnedMappedRwLockWriteGuard::filter_map(value, |value| value.first_mut()).unwrap();
     *value = 100;
-    let value = value.downgrade();
 
     drop(rwlock);
     assert!(weak.upgrade().is_some());
@@ -184,7 +247,7 @@ async fn owned_read_mappings_preserve_lock_ownership() {
 }
 
 #[tokio::test]
-async fn every_write_guard_type_can_downgrade() {
+async fn write_guards_downgrade_before_mapping() {
     let rwlock = Arc::new(RwLock::new((42, "test".to_string())));
 
     {
@@ -213,23 +276,22 @@ async fn every_write_guard_type_can_downgrade() {
     }
 
     {
-        let write_guard = rwlock.write().await;
-        let mut mapped_write = RwLockWriteGuard::map(write_guard, |data| &mut data.0);
-        *mapped_write = 200;
+        let mut write_guard = rwlock.write().await;
+        write_guard.0 = 200;
 
-        let mapped_read = mapped_write.downgrade();
+        let mapped_read = RwLockReadGuard::map(write_guard.downgrade(), |data| &data.0);
         assert_eq!(*mapped_read, 200);
 
         assert!(rwlock.try_write().is_none());
+        assert_eq!(rwlock.try_read().unwrap().0, 200);
         drop(mapped_read);
     }
 
     {
-        let owned_write = rwlock.clone().write_owned().await;
-        let mut owned_mapped = OwnedRwLockWriteGuard::map(owned_write, |data| &mut data.1);
-        *owned_mapped = "final".to_string();
+        let mut owned_write = rwlock.clone().write_owned().await;
+        owned_write.1 = "final".to_string();
 
-        let owned_mapped_read = owned_mapped.downgrade();
+        let owned_mapped_read = OwnedRwLockReadGuard::map(owned_write.downgrade(), |data| &data.1);
         assert_eq!(*owned_mapped_read, "final");
 
         let moved_task = tokio::spawn(async move {
@@ -277,16 +339,16 @@ async fn queued_writer_precedes_a_later_reader() {
     let mut writer = pin!(rwlock.write());
     let mut later_reader = pin!(rwlock.read());
 
-    assert_pending!(poll_once(writer.as_mut()));
-    assert_pending!(poll_once(later_reader.as_mut()));
+    assert!(poll_once(writer.as_mut()).is_pending());
+    assert!(poll_once(later_reader.as_mut()).is_pending());
 
     drop(first_reader);
-    let mut writer_guard = assert_ready!(poll_once(writer.as_mut()));
-    assert_pending!(poll_once(later_reader.as_mut()));
+    let mut writer_guard = expect_ready(poll_once(writer.as_mut()));
+    assert!(poll_once(later_reader.as_mut()).is_pending());
 
     *writer_guard = 100;
     drop(writer_guard);
-    let reader_guard = assert_ready!(poll_once(later_reader.as_mut()));
+    let reader_guard = expect_ready(poll_once(later_reader.as_mut()));
     assert_eq!(*reader_guard, 100);
 }
 
@@ -297,19 +359,19 @@ fn downgrade_preserves_queue_order_at_reader_limits() {
         let writer = lock.try_write().unwrap();
         let mut next_writer = pin!(lock.write());
         let mut reader = pin!(lock.read());
-        assert_pending!(poll_once(next_writer.as_mut()));
-        assert_pending!(poll_once(reader.as_mut()));
+        assert!(poll_once(next_writer.as_mut()).is_pending());
+        assert!(poll_once(reader.as_mut()).is_pending());
 
         let held_reader = writer.downgrade();
-        assert_pending!(poll_once(next_writer.as_mut()));
-        assert_pending!(poll_once(reader.as_mut()));
+        assert!(poll_once(next_writer.as_mut()).is_pending());
+        assert!(poll_once(reader.as_mut()).is_pending());
         assert!(lock.try_read().is_none());
         drop(held_reader);
 
-        let next_writer = assert_ready!(poll_once(next_writer.as_mut()));
-        assert_pending!(poll_once(reader.as_mut()));
+        let next_writer = expect_ready(poll_once(next_writer.as_mut()));
+        assert!(poll_once(reader.as_mut()).is_pending());
         drop(next_writer);
-        drop(assert_ready!(poll_once(reader.as_mut())));
+        drop(expect_ready(poll_once(reader.as_mut())));
         assert!(lock.try_write().is_some());
     }
 }
@@ -319,7 +381,7 @@ fn cancelling_granted_owned_requests_releases_access_and_ownership() {
     let lock = Arc::new(RwLock::new(0));
     let writer = lock.try_write().unwrap();
     let mut reader = Box::pin(lock.clone().read_owned());
-    assert_pending!(poll_once(reader.as_mut()));
+    assert!(poll_once(reader.as_mut()).is_pending());
     drop(writer);
     // The semaphore has granted the permit, but the future has not built a guard yet.
     drop(reader);
@@ -327,7 +389,7 @@ fn cancelling_granted_owned_requests_releases_access_and_ownership() {
 
     let reader = lock.try_read().unwrap();
     let mut writer = Box::pin(lock.clone().write_owned());
-    assert_pending!(poll_once(writer.as_mut()));
+    assert!(poll_once(writer.as_mut()).is_pending());
     drop(reader);
     drop(writer);
     assert_eq!(Arc::strong_count(&lock), 1);
@@ -366,12 +428,12 @@ fn cancelled_mapped_reader_admits_a_queued_writer() {
         let _mapped = RwLockReadGuard::map(rwlock.read().await, |values| &values[0]);
         pending::<()>().await;
     });
-    assert_pending!(poll_once(reader.as_mut()));
+    assert!(poll_once(reader.as_mut()).is_pending());
     let mut writer = pin!(rwlock.write());
-    assert_pending!(poll_once(writer.as_mut()));
+    assert!(poll_once(writer.as_mut()).is_pending());
 
     drop(reader);
-    let write_guard = assert_ready!(poll_once(writer.as_mut()));
+    let write_guard = expect_ready(poll_once(writer.as_mut()));
     assert_eq!(*write_guard, [1, 2]);
 }
 
@@ -384,12 +446,12 @@ fn cancelled_mapped_writer_admits_a_queued_reader() {
         *mapped = 10;
         pending::<()>().await;
     });
-    assert_pending!(poll_once(writer.as_mut()));
+    assert!(poll_once(writer.as_mut()).is_pending());
     let mut reader = pin!(rwlock.read());
-    assert_pending!(poll_once(reader.as_mut()));
+    assert!(poll_once(reader.as_mut()).is_pending());
 
     drop(writer);
-    let read_guard = assert_ready!(poll_once(reader.as_mut()));
+    let read_guard = expect_ready(poll_once(reader.as_mut()));
     assert_eq!(*read_guard, [10, 2]);
 }
 
@@ -418,13 +480,15 @@ async fn aborted_task_releases_its_owned_mapped_rwlock_guard() {
     let write_guard = rwlock.clone().write_owned().await;
     let mut mapped = OwnedRwLockWriteGuard::map(write_guard, |values| &mut values[0]);
     *mapped = 10;
+    let (entered_tx, entered_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let _mapped = mapped;
+        entered_tx.send(()).unwrap();
         pending::<()>().await;
     });
     assert!(rwlock.try_read().is_none());
 
-    tokio::task::yield_now().await;
+    entered_rx.await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert_eq!(*rwlock.try_read().unwrap(), [10, 2]);

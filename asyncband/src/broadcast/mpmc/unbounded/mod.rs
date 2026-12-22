@@ -46,9 +46,9 @@
 //! let mut late = publisher.subscribe();
 //! publisher.send("after subscription");
 //!
-//! assert_eq!(early.try_recv(), Ok("before subscription"));
-//! assert_eq!(early.try_recv(), Ok("after subscription"));
-//! assert_eq!(late.try_recv(), Ok("after subscription"));
+//! assert_eq!(*early.try_recv().unwrap(), "before subscription");
+//! assert_eq!(*early.try_recv().unwrap(), "after subscription");
+//! assert_eq!(*late.try_recv().unwrap(), "after subscription");
 //! assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
 //! ```
 //!
@@ -58,19 +58,17 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
 use crate::broadcast::mpmc::common;
-use crate::broadcast::mpmc::common::Backlog;
-use crate::broadcast::mpmc::common::Inner;
 use crate::broadcast::mpmc::error::RecvError;
 use crate::broadcast::mpmc::error::TryRecvError;
-use crate::internal::arena::SlotId;
-use crate::internal::mutex::Mutex;
-use crate::internal::wakerset::WakerToken;
+use crate::broadcast::mpmc::unbounded::queue::Shared;
+use crate::broadcast::mpmc::unbounded::queue::Subscription;
+
+mod queue;
+mod waiters;
 
 #[cfg(test)]
 mod tests;
@@ -87,25 +85,17 @@ mod tests;
 ///
 /// let (publisher, mut receiver) = unbounded();
 /// publisher.send("ready");
-/// assert_eq!(receiver.try_recv(), Ok("ready"));
+/// assert_eq!(*receiver.try_recv().unwrap(), "ready");
 /// ```
-pub fn unbounded<T: Clone>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
-    let (inner, key) = Inner::with_first_subscription(Backlog::elastic());
-    let shared = Arc::new(Shared {
-        inner,
-        senders: AtomicUsize::new(1),
-    });
-    let sender = UnboundedSender {
-        shared: shared.clone(),
-    };
-    let receiver = UnboundedReceiver { shared, key };
-    (sender, receiver)
-}
-
-struct Shared<T> {
-    inner: Mutex<Inner<T>>,
-    /// Number of active senders.
-    senders: AtomicUsize,
+pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
+    let (shared, sub) = Shared::channel();
+    (
+        UnboundedSender {
+            shared: shared.clone(),
+            shard: 0,
+        },
+        UnboundedReceiver { shared, sub },
+    )
 }
 
 /// A publishing handle for an unbounded broadcast channel.
@@ -114,17 +104,15 @@ struct Shared<T> {
 /// drain the values already published for it and then observes disconnection.
 pub struct UnboundedSender<T> {
     shared: Arc<Shared<T>>,
+    shard: usize,
 }
 
 impl<T> Clone for UnboundedSender<T> {
+    #[inline]
     fn clone(&self) -> Self {
-        // Relaxed is enough because this count publishes nothing on its own: receivers read it
-        // only to decide whether any sender remains, and every message it could hide is published
-        // under `inner`, which a receiver holds before it observes the count.
-        self.shared.senders.fetch_add(1, Ordering::Relaxed);
-        Self {
-            shared: self.shared.clone(),
-        }
+        let shared = self.shared.clone();
+        let shard = shared.clone_sender();
+        Self { shared, shard }
     }
 }
 
@@ -135,10 +123,9 @@ impl<T> fmt::Debug for UnboundedSender<T> {
 }
 
 impl<T> Drop for UnboundedSender<T> {
+    #[inline]
     fn drop(&mut self) {
-        if self.shared.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            common::disconnect(&self.shared.inner);
-        }
+        self.shared.drop_sender();
     }
 }
 
@@ -163,20 +150,12 @@ impl<T> UnboundedSender<T> {
     /// let mut second = publisher.subscribe();
     /// publisher.send("update");
     ///
-    /// assert_eq!(first.try_recv(), Ok("update"));
-    /// assert_eq!(second.try_recv(), Ok("update"));
+    /// assert_eq!(*first.try_recv().unwrap(), "update");
+    /// assert_eq!(*second.try_recv().unwrap(), "update");
     /// ```
+    #[inline(always)]
     pub fn send(&self, msg: T) {
-        let msg = Arc::new(msg);
-
-        let mut inner = self.shared.inner.lock();
-        let unretained = inner.log.publish(msg);
-        let mut wakers = inner.waiters.take_all();
-        drop(inner);
-
-        // Wake callbacks and payload destruction may reenter the channel.
-        wakers.wake_all();
-        drop(unretained);
+        self.shared.send(self.shard, msg);
     }
 
     /// Returns the number of values in the shared backlog.
@@ -184,8 +163,9 @@ impl<T> UnboundedSender<T> {
     /// This is not an unread count for any particular receiver. A value remains included until the
     /// last receiver eligible for it advances or is dropped.
     ///
-    /// The result is an instantaneous observation and may become stale as other tasks send or
-    /// receive.
+    /// The result is an approximate observation that includes claimed publications still in flight,
+    /// may briefly overcount while concurrent receives reclaim slots, and may become stale as other
+    /// tasks send or receive.
     ///
     /// # Examples
     ///
@@ -197,13 +177,13 @@ impl<T> UnboundedSender<T> {
     /// publisher.send("update");
     /// assert_eq!(publisher.retained_message_count(), 1);
     ///
-    /// assert_eq!(fast.try_recv(), Ok("update"));
+    /// assert_eq!(*fast.try_recv().unwrap(), "update");
     /// assert_eq!(publisher.retained_message_count(), 1);
-    /// assert_eq!(slow.try_recv(), Ok("update"));
+    /// assert_eq!(*slow.try_recv().unwrap(), "update");
     /// assert_eq!(publisher.retained_message_count(), 0);
     /// ```
     pub fn retained_message_count(&self) -> usize {
-        self.shared.inner.lock().log.retained()
+        self.shared.retained_message_count()
     }
 
     /// Subscribes a new receiver for values published from this point forward.
@@ -222,14 +202,14 @@ impl<T> UnboundedSender<T> {
     /// let mut receiver = publisher.subscribe();
     /// assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     /// publisher.send("later");
-    /// assert_eq!(receiver.try_recv(), Ok("later"));
+    /// assert_eq!(*receiver.try_recv().unwrap(), "later");
     /// ```
     #[must_use = "the receiver is dropped immediately if it is not retained"]
     pub fn subscribe(&self) -> UnboundedReceiver<T> {
-        let key = self.shared.inner.lock().log.subscribe();
+        let sub = self.shared.subscribe();
         UnboundedReceiver {
             shared: self.shared.clone(),
-            key,
+            sub,
         }
     }
 }
@@ -240,8 +220,13 @@ impl<T> UnboundedSender<T> {
 /// position in the shared backlog.
 pub struct UnboundedReceiver<T> {
     shared: Arc<Shared<T>>,
-    key: SlotId,
+    sub: Subscription<T>,
 }
+
+// SAFETY: `UnboundedReceiver<T>` synchronizes shared access to `Segment<T>` through `Shared<T>`
+// and requires `T: Send + Sync` because payloads are shared via `Arc<T>`.
+unsafe impl<T: Send + Sync> Send for UnboundedReceiver<T> {}
+unsafe impl<T: Send + Sync> Sync for UnboundedReceiver<T> {}
 
 impl<T> fmt::Debug for UnboundedReceiver<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -250,27 +235,32 @@ impl<T> fmt::Debug for UnboundedReceiver<T> {
 }
 
 impl<T> Drop for UnboundedReceiver<T> {
+    #[inline]
     fn drop(&mut self) {
-        let reclaimed = {
-            let mut inner = self.shared.inner.lock();
-            inner.log.remove_receiver(self.key)
-        };
-        drop(reclaimed);
+        self.shared.drop_receiver(&mut self.sub);
     }
 }
 
-impl<T: Clone> UnboundedReceiver<T> {
-    /// Waits for this receiver's next value.
+impl<T> UnboundedReceiver<T> {
+    /// Waits for this receiver's next value and returns the channel's shared `Arc<T>`.
     ///
-    /// Values already published for this receiver are returned before disconnection.
-    /// [`RecvError::Disconnected`] is returned only when no sender remains and this receiver's
-    /// backlog is empty.
+    /// Receiving never clones `T`. The `Arc` outlives the value's stay in the backlog, so a
+    /// caller that keeps it keeps the payload alive. Use
+    /// [`recv_cloned`](UnboundedReceiver::recv_cloned) to take an owned value instead.
     ///
-    /// # Cancel safety
+    /// # Errors
     ///
-    /// Dropping a pending `recv` future leaves this receiver's cursor unchanged. A subsequent
-    /// `recv` future can still return the same next value, so these futures may safely be raced
-    /// with other futures in a selection construct.
+    /// Returns [`RecvError::Disconnected`] once all senders have been dropped and this
+    /// receiver has consumed its remaining messages.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future leaves this receiver's cursor unchanged, so a subsequent receive
+    /// observes the same next value.
+    ///
+    /// # Panics
+    ///
+    /// Polling the returned future after it has returned [`Poll::Ready`] panics.
     ///
     /// # Examples
     ///
@@ -284,23 +274,78 @@ impl<T: Clone> UnboundedReceiver<T> {
     /// publisher.send("final update");
     /// drop(publisher);
     ///
-    /// assert_eq!(receiver.recv().await, Ok("final update"));
+    /// assert_eq!(*receiver.recv().await.unwrap(), "final update");
     /// assert_eq!(receiver.recv().await, Err(RecvError::Disconnected));
     /// # }
     /// ```
-    pub async fn recv(&mut self) -> Result<T, RecvError> {
-        Recv {
-            receiver: self,
-            token: None,
+    #[inline(always)]
+    pub fn recv(&mut self) -> impl Future<Output = Result<Arc<T>, RecvError>> {
+        RecvShared {
+            inner: Recv {
+                receiver: Some(self),
+            },
         }
-        .await
     }
 
-    /// Attempts to take this receiver's next value without waiting.
+    /// Waits for this receiver's next value and returns it as an owned `T`.
     ///
-    /// [`TryRecvError::Empty`] means this receiver is currently caught up while a sender remains.
-    /// [`TryRecvError::Disconnected`] means no sender remains and this receiver has drained its
-    /// backlog.
+    /// The payload is moved out of the channel without cloning when this read reclaims the message
+    /// and nothing else still refers to it, such as an `Arc` kept from a shared receive or another
+    /// receiver's clone still in progress. Otherwise it is cloned with the channel unlocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvError::Disconnected`] once all senders have been dropped and this
+    /// receiver has consumed its remaining messages.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future leaves this receiver's cursor unchanged, so a subsequent receive
+    /// observes the same next value.
+    ///
+    /// # Panics
+    ///
+    /// If `T::clone` panics, this receiver has already advanced past the message. Retrying
+    /// receives a later message rather than the one whose clone panicked. Polling the returned
+    /// future after it has returned [`Poll::Ready`] also panics.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::broadcast::mpmc::unbounded;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// let (publisher, mut receiver) = unbounded();
+    /// publisher.send(String::from("owned"));
+    /// assert_eq!(receiver.recv_cloned().await, Ok(String::from("owned")));
+    /// # }
+    /// ```
+    #[inline(always)]
+    pub fn recv_cloned(&mut self) -> impl Future<Output = Result<T, RecvError>>
+    where
+        T: Clone,
+    {
+        RecvCloned {
+            inner: Recv {
+                receiver: Some(self),
+            },
+        }
+    }
+
+    /// Attempts to take this receiver's next value without waiting for new messages, as the
+    /// channel's shared `Arc<T>`.
+    ///
+    /// If a concurrent sender has already claimed the next message version and is still writing
+    /// its slot, this call waits for that in-flight publication to finish before returning it.
+    /// See [`recv`](UnboundedReceiver::recv) for what keeping the `Arc` means, and
+    /// [`try_recv_cloned`](UnboundedReceiver::try_recv_cloned) to take an owned value instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] when no message is available but a sender remains.
+    /// Returns [`TryRecvError::Disconnected`] once all senders have been dropped and this
+    /// receiver has consumed its remaining messages.
     ///
     /// # Examples
     ///
@@ -312,20 +357,54 @@ impl<T: Clone> UnboundedReceiver<T> {
     /// assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     ///
     /// publisher.send("update");
-    /// assert_eq!(receiver.try_recv(), Ok("update"));
+    /// assert_eq!(*receiver.try_recv().unwrap(), "update");
     /// drop(publisher);
     /// assert_eq!(receiver.try_recv(), Err(TryRecvError::Disconnected));
     /// ```
-    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
-        let (msg, reclaimed) =
-            common::try_receive(&self.shared.inner, &self.shared.senders, self.key)?;
-        Ok(common::take_msg(msg, reclaimed))
+    #[inline(always)]
+    pub fn try_recv(&mut self) -> Result<Arc<T>, TryRecvError> {
+        let received = self.shared.try_recv(&mut self.sub)?;
+        Ok(received.msg)
     }
-}
 
-impl<T> UnboundedReceiver<T> {
-    /// Re-subscribes to the channel, returning a new receiver that starts receiving messages from
-    /// the *current* tail of the channel.
+    /// Attempts to take this receiver's next value without waiting for new messages and returns it
+    /// as an owned `T`.
+    ///
+    /// If a concurrent sender has already claimed the next message version and is still writing
+    /// its slot, this call waits for that in-flight publication to finish. See
+    /// [`recv_cloned`](UnboundedReceiver::recv_cloned) for when the payload is moved out rather
+    /// than cloned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] when no message is available but a sender remains.
+    /// Returns [`TryRecvError::Disconnected`] once all senders have been dropped and this
+    /// receiver has consumed its remaining messages.
+    ///
+    /// # Panics
+    ///
+    /// If `T::clone` panics, this receiver has already advanced past the message. Retrying
+    /// receives a later message rather than the one whose clone panicked.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::broadcast::mpmc::unbounded;
+    ///
+    /// let (publisher, mut receiver) = unbounded();
+    /// publisher.send(String::from("owned"));
+    /// assert_eq!(receiver.try_recv_cloned(), Ok(String::from("owned")));
+    /// ```
+    #[inline(always)]
+    pub fn try_recv_cloned(&mut self) -> Result<T, TryRecvError>
+    where
+        T: Clone,
+    {
+        let received = self.shared.try_recv(&mut self.sub)?;
+        Ok(common::take_msg(received))
+    }
+
+    /// Creates a new subscription positioned after all values already published to the channel.
     ///
     /// The new receiver skips this receiver's unread backlog. The original receiver remains at its
     /// current position and continues retaining those values until it consumes them or is dropped.
@@ -343,26 +422,26 @@ impl<T> UnboundedReceiver<T> {
     /// assert_eq!(fresh.try_recv(), Err(TryRecvError::Empty));
     /// publisher.send("visible to both");
     ///
-    /// assert_eq!(original.try_recv(), Ok("pending for original"));
-    /// assert_eq!(original.try_recv(), Ok("visible to both"));
-    /// assert_eq!(fresh.try_recv(), Ok("visible to both"));
+    /// assert_eq!(*original.try_recv().unwrap(), "pending for original");
+    /// assert_eq!(*original.try_recv().unwrap(), "visible to both");
+    /// assert_eq!(*fresh.try_recv().unwrap(), "visible to both");
     /// ```
     #[must_use = "the receiver is dropped immediately if it is not retained"]
     pub fn resubscribe(&self) -> Self {
-        let key = self.shared.inner.lock().log.subscribe();
+        let sub = self.shared.subscribe();
         Self {
             shared: self.shared.clone(),
-            key,
+            sub,
         }
     }
 
     /// Returns this receiver's unread value count.
     ///
     /// Unlike [`UnboundedSender::retained_message_count`], this excludes values retained only for
-    /// other receivers.
+    /// other receivers. Claimed versions whose slot writes are still in flight are included, so a
+    /// non-zero result matches `!`[`is_empty`](Self::is_empty).
     ///
-    /// The result is an instantaneous observation and may become stale as other tasks publish
-    /// values.
+    /// The result is an observation that may become stale as other tasks publish values.
     ///
     /// # Examples
     ///
@@ -374,53 +453,125 @@ impl<T> UnboundedReceiver<T> {
     /// publisher.send("second");
     /// assert_eq!(receiver.unread_message_count(), 2);
     ///
-    /// assert_eq!(receiver.try_recv(), Ok("first"));
+    /// assert_eq!(*receiver.try_recv().unwrap(), "first");
     /// assert_eq!(receiver.unread_message_count(), 1);
     /// ```
+    #[inline]
     pub fn unread_message_count(&self) -> usize {
-        self.shared.inner.lock().log.unread(self.key)
+        self.shared.unread_from(self.sub.cursor)
+    }
+
+    /// Returns `true` if all senders have been dropped.
+    ///
+    /// Unread values buffered for this receiver remain available after disconnection, so
+    /// [`recv`](Self::recv) and [`try_recv`](Self::try_recv) report disconnection only once this
+    /// receiver has drained its remaining backlog. A `false` result can become outdated immediately
+    /// if the last sender is dropped concurrently.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::broadcast::mpmc::unbounded;
+    ///
+    /// let (publisher, mut receiver) = unbounded();
+    /// publisher.send("final");
+    /// assert!(!receiver.is_disconnected());
+    ///
+    /// drop(publisher);
+    /// assert!(receiver.is_disconnected());
+    /// assert_eq!(*receiver.try_recv().unwrap(), "final");
+    /// ```
+    #[inline]
+    pub fn is_disconnected(&self) -> bool {
+        self.shared.is_disconnected()
+    }
+
+    /// Returns `true` if no unread value has been claimed for delivery to this receiver.
+    ///
+    /// Values already consumed by this receiver that remain retained for slower receivers do not
+    /// count. The result is an instantaneous observation and may become stale as other tasks
+    /// publish values. A `false` result means the next receive on this receiver will observe a
+    /// value, though [`recv`](Self::recv) may briefly suspend and [`try_recv`](Self::try_recv) may
+    /// wait if the sender that claimed the next version is still writing its slot.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::broadcast::mpmc::unbounded;
+    ///
+    /// let (publisher, mut fast) = unbounded();
+    /// let _slow = publisher.subscribe();
+    /// assert!(fast.is_empty());
+    ///
+    /// publisher.send("first");
+    /// assert!(!fast.is_empty());
+    ///
+    /// assert_eq!(*fast.try_recv().unwrap(), "first");
+    /// assert!(fast.is_empty());
+    /// ```
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.unread_message_count() == 0
     }
 }
 
 struct Recv<'a, T> {
-    receiver: &'a mut UnboundedReceiver<T>,
-    token: Option<WakerToken>,
+    receiver: Option<&'a mut UnboundedReceiver<T>>,
 }
 
-impl<T> Drop for Recv<'_, T> {
-    fn drop(&mut self) {
-        // Ready paths clear the token, so only dropping a pending `Recv` future takes this lock.
-        if self.token.is_none() {
-            return;
+impl<T> Recv<'_, T> {
+    #[inline(always)]
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<common::Received<T>, RecvError>> {
+        let Some(receiver) = self.receiver.as_deref_mut() else {
+            panic!("unbounded broadcast recv polled after completion");
+        };
+        let poll = receiver.shared.poll_recv(&mut receiver.sub, cx);
+        if poll.is_ready() {
+            self.receiver = None;
         }
-
-        common::unregister(
-            &self.receiver.shared.inner,
-            &self.receiver.shared.senders,
-            self.receiver.key,
-            &mut self.token,
-        );
+        poll
     }
 }
 
-impl<T: Clone> Future for Recv<'_, T> {
+impl<T> Drop for Recv<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(receiver) = self.receiver.take() {
+            receiver.shared.cancel_recv(&mut receiver.sub);
+        }
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct RecvShared<'a, T> {
+    inner: Recv<'a, T>,
+}
+
+impl<T> Future for RecvShared<'_, T> {
+    type Output = Result<Arc<T>, RecvError>;
+
+    #[inline(always)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut()
+            .inner
+            .poll_next(cx)
+            .map(|res| res.map(|received| received.msg))
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct RecvCloned<'a, T> {
+    inner: Recv<'a, T>,
+}
+
+impl<T: Clone> Future for RecvCloned<'_, T> {
     type Output = Result<T, RecvError>;
 
+    #[inline(always)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Self { receiver, token } = self.get_mut();
-
-        let (msg, reclaimed) = match common::poll_receive(
-            &receiver.shared.inner,
-            &receiver.shared.senders,
-            receiver.key,
-            token,
-            cx,
-        ) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-            Poll::Ready(Ok(received)) => received,
-        };
-
-        Poll::Ready(Ok(common::take_msg(msg, reclaimed)))
+        self.get_mut()
+            .inner
+            .poll_next(cx)
+            .map(|res| res.map(common::take_msg))
     }
 }

@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::pin;
+use std::ptr;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -87,8 +89,6 @@ fn test_guard_prevents_concurrent_access() {
 
 #[test]
 fn test_lock_panic_safety() {
-    use std::panic::AssertUnwindSafe;
-
     let mutex = Arc::new(Mutex::new(0));
     let mutex_clone = mutex.clone();
 
@@ -102,39 +102,57 @@ fn test_lock_panic_safety() {
     assert!(mutex.try_lock().is_some());
 }
 
-#[tokio::test]
-async fn test_owned_guard_panic_safety() {
+#[test]
+fn test_owned_guard_panic_safety() {
     let mutex = Arc::new(Mutex::new(0));
     let mutex_clone = mutex.clone();
 
-    let handle = tokio::spawn(async move {
-        let _guard = mutex_clone.clone().lock_owned().await;
+    let result = catch_unwind(AssertUnwindSafe(move || {
+        let _guard = mutex_clone.try_lock_owned().unwrap();
         panic!("owned guard panic");
-    });
+    }));
 
-    assert!(handle.await.is_err());
-
-    // Lock should be available after the panicked task
-    let guard = mutex.try_lock();
-    assert!(guard.is_some());
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 }
 
-#[tokio::test]
-async fn test_mapped_guard_panic_safety() {
-    // Test panic safety with mapped guards
-    let mutex = Arc::new(Mutex::new((66, vec![1, 2, 3])));
-    let mutex_clone = mutex.clone();
+#[test]
+fn test_mapped_guard_panic_safety() {
+    let mutex = Mutex::new((66, vec![1, 2, 3]));
 
-    let handle = tokio::spawn(async move {
-        let guard = mutex_clone.lock().await;
-        let _mapped = MutexGuard::map(guard, |data| &mut data.0);
-        panic!("mapped guard panic");
-    });
+    let guard = mutex.try_lock().unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MutexGuard::map(guard, |_| -> &mut i32 { panic!("guard projection panic") });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 
-    assert!(handle.await.is_err());
+    let guard = mutex.try_lock().unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MutexGuard::filter_map(guard, |_| -> Option<&mut i32> {
+            panic!("guard projection panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 
-    let guard = mutex.try_lock();
-    assert!(guard.is_some());
+    let mapped = MutexGuard::map(mutex.try_lock().unwrap(), |data| &mut data.1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MappedMutexGuard::map(mapped, |_| -> &mut i32 {
+            panic!("mapped projection panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
+
+    let mapped = MutexGuard::map(mutex.try_lock().unwrap(), |data| &mut data.1);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = MappedMutexGuard::filter_map(mapped, |_| -> Option<&mut i32> {
+            panic!("mapped projection panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(mutex.try_lock().is_some());
 }
 
 #[tokio::test]
@@ -165,12 +183,13 @@ async fn test_mapped_mutex_guard_send() {
     #[derive(Debug)]
     struct TestStruct {
         field1: i32,
-        _field2: String,
+        #[expect(dead_code, reason = "exercises multi-field struct projection")]
+        field2: String,
     }
 
     let mutex = Arc::new(Mutex::new(TestStruct {
         field1: 2,
-        _field2: "oh".to_owned(),
+        field2: "oh".to_owned(),
     }));
 
     let mutex_clone = mutex.clone();
@@ -184,4 +203,75 @@ async fn test_mapped_mutex_guard_send() {
 
     let result = handle.await.unwrap();
     assert_eq!(result, 2);
+}
+
+#[test]
+fn guard_mutex_returns_underlying_lock_without_shadowing_deref() {
+    struct HasMutexMethod(i32);
+
+    impl HasMutexMethod {
+        fn mutex(&self) -> i32 {
+            self.0
+        }
+    }
+
+    let lock = Mutex::new(HasMutexMethod(7));
+    let guard = lock.try_lock().unwrap();
+    assert_eq!(guard.mutex(), 7);
+    let recovered = MutexGuard::mutex(&guard);
+    assert!(ptr::eq(recovered, &lock));
+    drop(guard);
+    assert_eq!(recovered.try_lock().unwrap().0, 7);
+
+    let slice_lock: Arc<Mutex<[i32]>> = Arc::new(Mutex::new([1, 2, 3]));
+    let borrowed = slice_lock.try_lock().unwrap();
+    let borrowed_lock = MutexGuard::mutex(&borrowed);
+    assert!(ptr::eq(borrowed_lock, &*slice_lock));
+    drop(borrowed);
+
+    let owned = slice_lock.clone().try_lock_owned().unwrap();
+    let owned_lock = OwnedMutexGuard::mutex(&owned).clone();
+    assert!(Arc::ptr_eq(&owned_lock, &slice_lock));
+    drop(owned);
+    assert_eq!(&*owned_lock.try_lock().unwrap(), &[1, 2, 3]);
+}
+
+#[test]
+fn mapped_mutex_guards_preserve_lock_ownership() {
+    let mutex = Mutex::new((vec![1, 2], 3));
+    let guard = mutex.try_lock().unwrap();
+    let mapped = MutexGuard::map(guard, |value| &mut value.0);
+    let mut mapped = MappedMutexGuard::map(mapped, |values| &mut values[1]);
+    assert!(mutex.try_lock().is_none());
+    *mapped = 4;
+    drop(mapped);
+    assert_eq!(mutex.into_inner(), (vec![1, 4], 3));
+
+    for fallible_projection in [false, true] {
+        let mutex = Arc::new(Mutex::new(Some(vec![5, 6])));
+        let weak = Arc::downgrade(&mutex);
+        let guard = mutex.clone().try_lock_owned().unwrap();
+        let mapped = if fallible_projection {
+            OwnedMutexGuard::filter_map(guard, Option::as_mut).unwrap()
+        } else {
+            OwnedMutexGuard::map(guard, |value| value.as_mut().unwrap())
+        };
+        let mut mapped = if fallible_projection {
+            let mapped =
+                OwnedMappedMutexGuard::filter_map(mapped, |values| values.get_mut(2)).unwrap_err();
+            assert!(mutex.try_lock().is_none());
+            OwnedMappedMutexGuard::filter_map(mapped, |values| values.first_mut()).unwrap()
+        } else {
+            OwnedMappedMutexGuard::map(mapped, |values| &mut values[0])
+        };
+        assert!(mutex.try_lock().is_none());
+        *mapped = 7;
+        drop(mapped);
+        let guard = mutex.try_lock().unwrap();
+        assert_eq!(guard.as_deref(), Some([7, 6].as_slice()));
+        drop(guard);
+
+        drop(mutex);
+        assert!(weak.upgrade().is_none());
+    }
 }

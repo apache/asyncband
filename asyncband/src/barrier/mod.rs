@@ -27,23 +27,33 @@
 //! # #[tokio::main]
 //! # async fn main() {
 //! use std::sync::Arc;
+//! use std::sync::atomic::AtomicUsize;
+//! use std::sync::atomic::Ordering;
 //!
 //! use asyncband::barrier::Barrier;
 //!
 //! let barrier = Arc::new(Barrier::new(3));
-//! let mut tasks = vec![];
+//! let arrived = Arc::new(AtomicUsize::new(0));
+//! let mut workers = Vec::with_capacity(3);
 //!
 //! for _ in 0..3 {
 //!     let barrier = barrier.clone();
-//!     let task = tokio::spawn(async move { barrier.wait().await.is_leader() });
-//!     tasks.push(task);
+//!     let arrived = arrived.clone();
+//!     workers.push(tokio::spawn(async move {
+//!         arrived.fetch_add(1, Ordering::Relaxed);
+//!         let result = barrier.wait().await;
+//!         assert_eq!(arrived.load(Ordering::Relaxed), 3);
+//!         result.is_leader()
+//!     }));
 //! }
 //!
-//! let mut leaders = 0;
-//! for task in tasks {
-//!     leaders += usize::from(task.await.unwrap());
+//! let mut leader_count = 0;
+//! for worker in workers {
+//!     if worker.await.unwrap() {
+//!         leader_count += 1;
+//!     }
 //! }
-//! assert_eq!(leaders, 1);
+//! assert_eq!(leader_count, 1);
 //! # }
 //! ```
 
@@ -57,28 +67,38 @@ use crate::internal::mutex::Mutex;
 use crate::internal::wakerset::WakerSet;
 use crate::internal::wakerset::WakerToken;
 
-/// A synchronization primitive for multiple tasks that need to wait for each other.
+#[cfg(test)]
+mod tests;
+
+/// A reusable rendezvous point that releases tasks in fixed-size generations.
 ///
 /// See the [module level documentation](self) for more.
-#[derive(Debug)]
 pub struct Barrier {
     n: u32,
     state: Mutex<BarrierState>,
 }
 
-struct BarrierState {
-    arrived: u32,
-    generation: usize,
-    waiters: WakerSet,
-}
-
-impl fmt::Debug for BarrierState {
+impl fmt::Debug for Barrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BarrierState")
-            .field("arrived", &self.arrived)
-            .field("generation", &self.generation)
+        let (arrived, generation) = {
+            let state = self.state.lock();
+            (state.arrived, state.generation)
+        };
+        f.debug_struct("Barrier")
+            .field("n", &self.n)
+            .field("arrived", &arrived)
+            .field("generation", &generation)
             .finish_non_exhaustive()
     }
+}
+
+struct BarrierState {
+    arrived: u32,
+    // Identifies the generation collecting arrivals. Compare identity, not order: the counter
+    // wraps, and woken waiters may remain unpolled while later generations complete. Using u64
+    // keeps an old waiter from matching again unless it survives a full 2^64-generation cycle.
+    generation: u64,
+    waiters: WakerSet,
 }
 
 /// The result of participating in one [`Barrier`] generation.
@@ -129,7 +149,7 @@ impl Barrier {
     ///
     /// let barrier = Barrier::new(3);
     /// ```
-    pub fn new(n: u32) -> Self {
+    pub const fn new(n: u32) -> Self {
         // Normalize an empty group to one participant so every wait completes its own generation.
         let n = if n > 0 { n } else { 1 };
 
@@ -138,32 +158,34 @@ impl Barrier {
             state: Mutex::new(BarrierState {
                 arrived: 0,
                 generation: 0,
-                // The final participant completes the generation without parking.
-                waiters: WakerSet::with_capacity((n - 1) as usize),
+                waiters: WakerSet::new(),
             }),
         }
     }
 
-    /// Waits for all tasks to reach this point.
+    /// Arrives at the barrier and waits until all `n` participants in the current generation have
+    /// arrived.
     ///
-    /// The barrier holds the current task until all `n` participants have arrived. The final
-    /// participant is designated as the leader for this generation.
+    /// The final participant to arrive completes the generation, wakes the waiting participants,
+    /// and is designated as that generation's leader.
     ///
-    /// # Cancel safety
+    /// # Returns
     ///
-    /// This method is not cancellation safe.
+    /// Returns a [`BarrierWaitResult`] identifying whether this call completed the generation
+    /// and was selected as its leader.
+    ///
+    /// # Cancellation
     ///
     /// An arrival is recorded when the future returned by `wait` is first polled. Once recorded,
     /// the arrival is not retracted if that future is dropped before the barrier completes.
     /// Cancellation therefore stops that caller from observing completion, but it does not make the
     /// caller leave the current barrier generation.
     ///
-    /// Calling `wait` again after canceling a pending call records another arrival. Repeatedly
-    /// canceling and retrying can therefore cause a generation to complete with fewer than `n` live
-    /// wait futures. Callers that need to keep waiting after another operation completes first
-    /// should retain and continue polling the same `wait` future instead of creating a new one.
-    ///
-    /// Returns a [`BarrierWaitResult`] that identifies whether this participant is the leader.
+    /// Calling `wait` again after cancelling a pending call records another arrival. Repeatedly
+    /// cancelling and retrying can therefore cause a generation to complete with fewer than `n`
+    /// live wait futures. Callers that need to keep waiting after another operation completes
+    /// first should retain and continue polling the same `wait` future instead of creating a
+    /// new one.
     ///
     /// # Examples
     ///
@@ -177,93 +199,75 @@ impl Barrier {
     /// # }
     /// ```
     pub async fn wait(&self) -> BarrierWaitResult {
-        let generation = {
-            let mut state = self.state.lock();
-            let generation = state.generation;
-            state.arrived += 1;
-
-            // The final arrival completes this generation. Advance the generation while holding
-            // the state lock, then wake the detached followers after releasing it.
-            if state.arrived == self.n {
-                state.arrived = 0;
-                state.generation += 1;
-                let mut wakers = state.waiters.take_all();
-                drop(state);
-                wakers.wake_all();
-                return BarrierWaitResult(true);
-            }
-
-            generation
-        };
-
-        let fut = BarrierWait {
-            token: None,
-            generation,
+        BarrierWait {
             barrier: self,
-        };
-        fut.await;
-        BarrierWaitResult(false)
+            registration: None,
+        }
+        .await
     }
 }
 
-/// A future returned by [`Barrier::wait()`].
-///
-/// This future will complete when all tasks have reached the barrier point.
+/// The future awaited by [`Barrier::wait()`]. Its first poll records the arrival.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 struct BarrierWait<'a> {
-    token: Option<WakerToken>,
-    generation: usize,
     barrier: &'a Barrier,
+    registration: Option<Registration>,
 }
 
-impl fmt::Debug for BarrierWait<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BarrierWait")
-            .field("generation", &self.generation)
-            .finish_non_exhaustive()
-    }
+struct Registration {
+    generation: u64,
+    token: WakerToken,
 }
 
 impl Future for BarrierWait<'_> {
-    type Output = ();
+    type Output = BarrierWaitResult;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Self {
-            token,
-            generation,
-            barrier,
-        } = self.get_mut();
+        let this = self.get_mut();
+        let mut state = this.barrier.state.lock();
 
-        let mut state = barrier.state.lock();
-        if *generation < state.generation {
-            // Completion advances the generation and detaches its old waiters under this same lock,
-            // so no registration represented by this token remains in the waker set.
-            *token = None;
-            return Poll::Ready(());
+        if let Some(registration) = &this.registration {
+            if state.generation != registration.generation {
+                // Completing this generation detached all of its registrations.
+                this.registration = None;
+                return Poll::Ready(BarrierWaitResult(false));
+            }
+            let retired_waker = state.waiters.update(&registration.token, cx.waker());
+            drop(state);
+            drop(retired_waker);
+            return Poll::Pending;
         }
 
-        let retired_waker = state.waiters.register(token, cx.waker());
-        drop(state);
-        drop(retired_waker);
+        state.arrived += 1;
+        if state.arrived == this.barrier.n {
+            state.arrived = 0;
+            state.generation = state.generation.wrapping_add(1);
+            let mut wakers = state.waiters.take_all();
+            drop(state);
+            wakers.wake_all();
+            return Poll::Ready(BarrierWaitResult(true));
+        }
+        this.registration = Some(Registration {
+            generation: state.generation,
+            token: state.waiters.insert(cx.waker()),
+        });
         Poll::Pending
     }
 }
 
 impl Drop for BarrierWait<'_> {
     fn drop(&mut self) {
-        if self.token.is_none() {
+        let Some(registration) = self.registration.take() else {
             return;
-        }
+        };
 
         let mut state = self.barrier.state.lock();
-        if self.generation != state.generation {
-            // Advancing the generation detached this registration before making the new generation
-            // visible under the same lock.
-            self.token = None;
+        if state.generation != registration.generation {
+            // The current generation may already have reused this slot.
             return;
         }
 
-        let removed_waker = state.waiters.unregister(&mut self.token);
+        let removed_waker = state.waiters.remove(registration.token);
         drop(state);
         drop(removed_waker);
     }

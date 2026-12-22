@@ -28,6 +28,9 @@ use crate::mpmc::queue::Shared;
 ///
 /// Sends are synchronous and values may be buffered until available memory is exhausted.
 ///
+/// Storage is reclaimed incrementally as values are received. A bounded amount of empty storage may
+/// be retained for reuse, independently of the queue's previous peak occupancy.
+///
 /// Sending and trying to receive never wait for capacity or new messages, but may briefly block
 /// on an internal mutex.
 pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
@@ -69,15 +72,41 @@ impl<T> Drop for UnboundedSender<T> {
 }
 
 impl<T> UnboundedSender<T> {
-    /// Sends a value without waiting for capacity.
+    /// Enqueues a value without waiting for capacity.
     ///
-    /// If all receivers have been dropped, the value is returned in [`SendError`].
+    /// Success does not guarantee that a receiver will consume the value before being dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError`] containing the unsent value if all receivers have been dropped.
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
         match self.shared.try_send(value) {
             Ok(()) => Ok(()),
             Err(TrySendError::Disconnected(value)) => Err(SendError::new(value)),
             Err(TrySendError::Full(_)) => unreachable!("unbounded queue cannot be full"),
         }
+    }
+
+    /// Returns `true` if every receiver has been dropped.
+    ///
+    /// Once this returns `true`, every later [`send`](Self::send) fails with a disconnection
+    /// error. A `false` result can be outdated as soon as it is returned, because the last
+    /// receiver may be dropped concurrently.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::unbounded::<u8>();
+    /// let competing = receiver.clone();
+    /// drop(receiver);
+    /// assert!(!sender.is_disconnected());
+    /// drop(competing);
+    /// assert!(sender.is_disconnected());
+    /// ```
+    pub fn is_disconnected(&self) -> bool {
+        !self.shared.has_receivers()
     }
 }
 
@@ -111,24 +140,75 @@ impl<T> Drop for UnboundedReceiver<T> {
 }
 
 impl<T> UnboundedReceiver<T> {
-    /// Receives the next available value.
+    /// Waits for and receives the next queued value.
     ///
-    /// Buffered values remain available after the final sender is dropped. Once they are drained,
-    /// this method returns [`RecvError::Disconnected`].
+    /// Queued values remain receivable after disconnection.
     ///
-    /// # Cancel safety
+    /// # Errors
     ///
-    /// Dropping a pending `recv` future does not consume a value or prevent other receivers from
-    /// receiving it.
+    /// Returns [`RecvError::Disconnected`] once all senders have been dropped and the queue is
+    /// empty.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future does not remove a value from the queue or prevent another receiver
+    /// from receiving it.
     pub async fn recv(&self) -> Result<T, RecvError> {
         self.shared.recv().await
     }
 
-    /// Attempts to receive the next available value without waiting for a message.
+    /// Receives the next queued value without waiting for a message.
     ///
-    /// Returns [`TryRecvError::Empty`] while the queue is empty and a sender remains, or
-    /// [`TryRecvError::Disconnected`] once the queue is empty and all senders have been dropped.
+    /// # Errors
+    ///
+    /// Returns [`TryRecvError::Empty`] when the queue is empty but a sender remains.
+    /// Returns [`TryRecvError::Disconnected`] once all senders have been dropped and the queue is
+    /// empty.
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         self.shared.try_recv()
+    }
+
+    /// Returns `true` if every sender has been dropped.
+    ///
+    /// Buffered values stay receivable after disconnection, so [`recv`](Self::recv) and
+    /// [`try_recv`](Self::try_recv) report disconnection only once the queue has been drained. A
+    /// `false` result can be outdated as soon as it is returned, because the last sender may be
+    /// dropped concurrently.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::unbounded();
+    /// sender.send(1).unwrap();
+    /// assert!(!receiver.is_disconnected());
+    /// drop(sender);
+    /// assert!(receiver.is_disconnected());
+    /// assert_eq!(receiver.try_recv(), Ok(1));
+    /// ```
+    pub fn is_disconnected(&self) -> bool {
+        !self.shared.has_senders()
+    }
+
+    /// Returns `true` if no queued value is waiting to be received.
+    ///
+    /// The result is an instantaneous observation and may become stale as other tasks send or
+    /// receive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::unbounded();
+    /// assert!(receiver.is_empty());
+    /// sender.send(1).unwrap();
+    /// assert!(!receiver.is_empty());
+    /// assert_eq!(receiver.try_recv(), Ok(1));
+    /// assert!(receiver.is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.shared.is_empty()
     }
 }

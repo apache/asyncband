@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::pin::Pin;
 use std::pin::pin;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use asyncband::mpsc;
@@ -53,7 +56,7 @@ fn unbounded_try_recv_preserves_order_and_reports_state() {
 
 #[test]
 fn bounded_try_send_respects_capacity_and_order() {
-    for capacity in [1, 3, 4, 16] {
+    for capacity in [1, 3, 4, 8, 16, 64, 65, 128] {
         let (tx, mut rx) = mpsc::bounded(capacity);
 
         for i in 0..capacity {
@@ -62,7 +65,16 @@ fn bounded_try_send_respects_capacity_and_order() {
 
         assert_eq!(tx.try_send(capacity), Err(TrySendError::Full(capacity)));
 
-        for i in 0..capacity {
+        // Consuming a single slot from a full channel must immediately make room for one send
+        // even when receiver capacity credits are batched internally.
+        assert_eq!(rx.try_recv(), Ok(0));
+        tx.try_send(capacity).unwrap();
+        assert_eq!(
+            tx.try_send(capacity + 1),
+            Err(TrySendError::Full(capacity + 1))
+        );
+
+        for i in 1..=capacity {
             assert_eq!(rx.try_recv(), Ok(i));
         }
 
@@ -89,6 +101,105 @@ fn buffered_messages_are_drained_before_disconnection() {
     assert_eq!(bounded_rx.try_recv(), Ok(3));
     assert_eq!(bounded_rx.try_recv(), Ok(4));
     assert_eq!(bounded_rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn senders_report_disconnection_once_the_receiver_drops() {
+    let (tx, rx) = mpsc::bounded(1);
+    let other = tx.clone();
+    let permit = tx.try_reserve().unwrap();
+    assert!(!tx.is_disconnected());
+    assert!(!other.is_disconnected());
+    drop(rx);
+    assert!(tx.is_disconnected());
+    assert!(other.is_disconnected());
+    assert_eq!(permit.send(1).unwrap_err().into_inner(), 1);
+    assert_eq!(tx.try_send(2), Err(TrySendError::Disconnected(2)));
+
+    let (tx, rx) = mpsc::unbounded();
+    let other = tx.clone();
+    assert!(!tx.is_disconnected());
+    drop(rx);
+    assert!(tx.is_disconnected());
+    assert!(other.is_disconnected());
+    assert_eq!(tx.send(3).unwrap_err().into_inner(), 3);
+}
+
+#[test]
+fn receivers_report_disconnection_once_the_last_sender_drops() {
+    let (tx, mut rx) = mpsc::bounded(1);
+    let other = tx.clone();
+    tx.try_send(1).unwrap();
+    drop(tx);
+    assert!(!rx.is_disconnected());
+    drop(other);
+    assert!(rx.is_disconnected());
+    assert_eq!(rx.try_recv(), Ok(1));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+
+    let (tx, mut rx) = mpsc::unbounded();
+    let other = tx.clone();
+    for value in 1..4 {
+        tx.send(value).unwrap();
+    }
+    // The first receive moves every queued message into the receiver's local batch.
+    assert_eq!(rx.try_recv(), Ok(1));
+    drop(tx);
+    assert!(!rx.is_disconnected());
+    drop(other);
+    assert!(rx.is_disconnected());
+    assert_eq!(rx.try_recv(), Ok(2));
+    assert_eq!(rx.try_recv(), Ok(3));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn bounded_is_empty_ignores_reservations_and_blocked_sends() {
+    let (tx, mut rx) = mpsc::bounded(1);
+    assert!(rx.is_empty());
+
+    let permit = tx.try_reserve().unwrap();
+    assert!(rx.is_empty());
+    permit.send(1).unwrap();
+    assert!(!rx.is_empty());
+
+    {
+        let mut blocked = pin!(tx.send(2));
+        assert!(poll_once(blocked.as_mut()).is_pending());
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert!(rx.is_empty());
+        assert_eq!(expect_ready(poll_once(blocked.as_mut())), Ok(()));
+        assert!(!rx.is_empty());
+    }
+    drop(tx);
+    assert!(!rx.is_empty());
+    assert_eq!(rx.try_recv(), Ok(2));
+    assert!(rx.is_empty());
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn unbounded_is_empty_sees_batched_and_queued_messages() {
+    let (tx, mut rx) = mpsc::unbounded();
+    assert!(rx.is_empty());
+
+    for value in 0..3 {
+        tx.send(value).unwrap();
+    }
+    // The first receive moves the remaining queued messages into the receiver's local batch.
+    assert_eq!(rx.try_recv(), Ok(0));
+    assert!(!rx.is_empty());
+    assert_eq!(rx.try_recv(), Ok(1));
+    assert_eq!(rx.try_recv(), Ok(2));
+    assert!(rx.is_empty());
+    tx.send(3).unwrap();
+    assert!(!rx.is_empty());
+
+    drop(tx);
+    assert!(!rx.is_empty());
+    assert_eq!(rx.try_recv(), Ok(3));
+    assert!(rx.is_empty());
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
 }
 
 #[test]
@@ -189,4 +300,118 @@ fn bounded_supports_full_usize_capacity_for_zero_sized_messages() {
     tx.try_reserve().unwrap().send(()).unwrap();
     assert_eq!(rx.try_recv(), Ok(()));
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[test]
+fn bounded_zero_sized_messages_wake_a_pending_receive() {
+    let (tx, mut rx) = mpsc::bounded::<()>(1);
+    let (waker, wakes) = WakeCounter::new();
+    for received in 1..=2 {
+        let mut recv = pin!(rx.recv());
+        assert!(poll_with(recv.as_mut(), &waker).is_pending());
+        tx.try_send(()).unwrap();
+        assert_eq!(wakes.count(), received);
+        assert_eq!(poll_with(recv.as_mut(), &waker), Poll::Ready(Ok(())));
+    }
+}
+
+#[test]
+#[should_panic(expected = "polled after completion")]
+fn bounded_send_future_panics_if_polled_after_completion() {
+    let (tx, _rx) = mpsc::bounded(2);
+    let mut send = pin!(tx.send(1));
+    assert_eq!(expect_ready(poll_once(send.as_mut())), Ok(()));
+    let _ = poll_once(send.as_mut());
+}
+
+#[test]
+#[should_panic(expected = "polled after completion")]
+fn bounded_reserve_future_panics_if_polled_after_completion() {
+    let (tx, _rx) = mpsc::bounded::<usize>(2);
+    let mut reserve = pin!(tx.reserve());
+    let _permit = expect_ready(poll_once(reserve.as_mut())).unwrap();
+    let _ = poll_once(reserve.as_mut());
+}
+
+#[test]
+#[should_panic(expected = "polled after completion")]
+fn bounded_recv_future_panics_if_polled_after_completion() {
+    let (tx, mut rx) = mpsc::bounded(2);
+    tx.try_send(1).unwrap();
+    tx.try_send(2).unwrap();
+    let mut recv = pin!(rx.recv());
+    assert_eq!(expect_ready(poll_once(recv.as_mut())), Ok(1));
+    let _ = poll_once(recv.as_mut());
+}
+
+#[test]
+fn zero_sized_payloads_run_destructors_once_across_all_paths() {
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct TrackedZst;
+
+    impl Drop for TrackedZst {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    assert_eq!(size_of::<TrackedZst>(), 0);
+    DROPS.store(0, Ordering::Relaxed);
+
+    let (tx, mut rx) = mpsc::bounded(4);
+    for _ in 0..4 {
+        tx.try_send(TrackedZst).unwrap();
+    }
+    assert!(rx.try_recv().is_ok());
+    assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+
+    tx.try_send(TrackedZst).unwrap();
+    let mut cancelled = Box::pin(tx.send(TrackedZst));
+    assert!(poll_once(cancelled.as_mut()).is_pending());
+    drop(cancelled);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 2);
+
+    let mut blocked = pin!(tx.send(TrackedZst));
+    assert!(poll_once(blocked.as_mut()).is_pending());
+
+    drop(rx);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 6);
+
+    drop(expect_ready(poll_once(blocked.as_mut())).unwrap_err());
+    assert_eq!(DROPS.load(Ordering::Relaxed), 7);
+
+    let Err(TrySendError::Disconnected(unsent)) = tx.try_send(TrackedZst) else {
+        panic!("expected disconnected send");
+    };
+    assert!(tx.is_disconnected());
+    assert!(matches!(
+        tx.try_reserve(),
+        Err(TrySendError::Disconnected(()))
+    ));
+    drop(unsent);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 8);
+}
+
+#[test]
+fn completed_send_future_can_move_by_value_after_payload_is_consumed() {
+    let (tx, mut rx) = mpsc::bounded(2);
+    let mut boxed_send = tx.send(Box::new(42usize));
+    assert_eq!(expect_ready(poll_once(Pin::new(&mut boxed_send))), Ok(()));
+    assert_eq!(*rx.try_recv().unwrap(), 42);
+    let moved_boxed_send = boxed_send;
+    drop(moved_boxed_send);
+
+    let mut target = 7usize;
+    {
+        let (ref_tx, mut ref_rx) = mpsc::bounded(2);
+        let mut ref_send = ref_tx.send(&mut target);
+        assert_eq!(expect_ready(poll_once(Pin::new(&mut ref_send))), Ok(()));
+        let received = ref_rx.try_recv().unwrap();
+        *received = 99;
+        let moved_ref_send = ref_send;
+        drop(moved_ref_send);
+    }
+    assert_eq!(target, 99);
 }

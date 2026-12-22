@@ -18,6 +18,7 @@
 use std::fmt;
 use std::future::Future;
 use std::mem;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
@@ -25,6 +26,8 @@ use std::task::Poll;
 use std::task::Waker;
 
 use crate::internal::mutex::Mutex;
+use crate::internal::retry_waiter::RetryWaiter;
+use crate::internal::update_waker;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 
@@ -163,7 +166,7 @@ impl AutoResetEvent {
     /// Merely creating this future neither reserves a signal nor registers the wait.
     /// Signals assigned to other waits cannot be consumed by this wait.
     ///
-    /// # Cancel safety
+    /// # Cancellation
     ///
     /// Dropping this future before it returns `Ready` removes its registration. If a signal was
     /// assigned to it, that signal is passed to another registered wait or stored for a future
@@ -177,10 +180,14 @@ impl AutoResetEvent {
         .await
     }
 
-    /// Waits without borrowing the event.
+    /// Waits for and consumes one signal while owning this [`Arc`].
     ///
-    /// The future owns the [`Arc`], making it suitable for spawned tasks. Its waiting and
-    /// cancellation semantics match [`wait`](Self::wait).
+    /// The future keeps the event alive without borrowing the caller's handle.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancellation has the same signal semantics as [`wait`](Self::wait) and releases the
+    /// future's `Arc`.
     ///
     /// # Examples
     ///
@@ -198,7 +205,11 @@ impl AutoResetEvent {
     /// # }
     /// ```
     pub async fn wait_owned(self: Arc<Self>) {
-        self.wait().await;
+        Wait {
+            event: self,
+            waiter: None,
+        }
+        .await
     }
 
     fn poll_wait(&self, waiter_id: &mut Option<WaiterId>, cx: &mut Context<'_>) -> Poll<()> {
@@ -206,23 +217,23 @@ impl AutoResetEvent {
             let mut state = self.state.lock();
             match *waiter_id {
                 Some(id) => match state.waiters.waiter_mut(id) {
-                    Waiter::Notified => {
+                    RetryWaiter::Notified => {
                         state.waiters.remove_unlinked_waiter(id);
                         *waiter_id = None;
                         (Poll::Ready(()), None)
                     }
-                    Waiter::Waiting(waker) => {
-                        let retired = (!waker.will_wake(cx.waker()))
-                            .then(|| mem::replace(waker, cx.waker().clone()));
-                        (Poll::Pending, retired)
-                    }
+                    RetryWaiter::Waiting(waker) => (Poll::Pending, update_waker(waker, cx.waker())),
                 },
                 None if state.is_set => {
                     state.is_set = false;
                     (Poll::Ready(()), None)
                 }
                 None => {
-                    *waiter_id = Some(state.waiters.push_back(Waiter::Waiting(cx.waker().clone())));
+                    *waiter_id = Some(
+                        state
+                            .waiters
+                            .push_back(RetryWaiter::Waiting(cx.waker().clone())),
+                    );
                     (Poll::Pending, None)
                 }
             }
@@ -235,11 +246,10 @@ impl AutoResetEvent {
         let (waiter, waker) = {
             let mut state = self.state.lock();
             // A selected waiter is already detached, but still owns its signal until removal.
-            state.waiters.unlink_waiter(id, |_| true);
-            let waiter = state.waiters.remove_unlinked_waiter(id);
+            let waiter = state.waiters.remove(id);
             let waker = match &waiter {
-                Waiter::Notified => state.signal(),
-                Waiter::Waiting(_) => None,
+                RetryWaiter::Notified => state.signal(),
+                RetryWaiter::Waiting(_) => None,
             };
             (waiter, waker)
         };
@@ -269,35 +279,26 @@ struct State {
     // A stored signal and queued (unselected) waits never coexist. Detached, selected waits can
     // coexist with either: their signals are reserved until consumption or cancellation.
     is_set: bool,
-    waiters: WaitList<Waiter>,
+    waiters: WaitList<RetryWaiter>,
 }
 
 impl State {
     fn signal(&mut self) -> Option<Waker> {
-        if let Some((_, waiter)) = self.waiters.unlink_first_waiter(|_| true) {
-            let Waiter::Waiting(waker) = mem::replace(waiter, Waiter::Notified) else {
-                unreachable!("only unselected waits remain queued")
-            };
-            Some(waker)
-        } else {
-            self.is_set = true;
-            None
+        if let Some(waker) = self.waiters.notify_one() {
+            return Some(waker);
         }
+        self.is_set = true;
+        None
     }
 }
 
-enum Waiter {
-    Waiting(Waker),
-    Notified,
-}
-
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-struct Wait<'a> {
-    event: &'a AutoResetEvent,
+struct Wait<E: Deref<Target = AutoResetEvent>> {
+    event: E,
     waiter: Option<WaiterId>,
 }
 
-impl Future for Wait<'_> {
+impl<E: Deref<Target = AutoResetEvent> + Unpin> Future for Wait<E> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -306,7 +307,7 @@ impl Future for Wait<'_> {
     }
 }
 
-impl Drop for Wait<'_> {
+impl<E: Deref<Target = AutoResetEvent>> Drop for Wait<E> {
     fn drop(&mut self) {
         if let Some(id) = self.waiter.take() {
             self.event.unregister_waiter(id);

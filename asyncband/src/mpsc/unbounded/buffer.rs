@@ -18,9 +18,9 @@
 use std::collections::VecDeque;
 use std::mem;
 
-// Bound the inline storage retained by a partial batch. Boxed payloads belong to individual
-// messages, not these backing allocations. Empty buffers are reused without retaining peak size.
-pub const SEGMENT_BYTES: usize = 32 * 1024;
+use crate::internal::segmented_queue::SEGMENT_BYTES;
+use crate::internal::segmented_queue::segment_capacity;
+
 const RETAINED_DIRECTORY_BYTES: usize = 1024;
 
 pub struct Buffer<T> {
@@ -29,15 +29,7 @@ pub struct Buffer<T> {
 }
 
 impl<T> Buffer<T> {
-    const SEGMENT_CAPACITY: usize = if size_of::<T>() == 0 {
-        usize::MAX
-    } else if size_of::<T>() > SEGMENT_BYTES {
-        1
-    } else {
-        let limit = SEGMENT_BYTES / size_of::<T>();
-        // Power-of-two limits keep ordinary VecDeque growth within the segment byte budget.
-        1 << (usize::BITS - 1 - limit.leading_zeros())
-    };
+    const SEGMENT_CAPACITY: usize = segment_capacity::<T>();
 
     // The empty directory retains segment headers, not message storage.
     const RETAINED_DIRECTORY_SLOTS: usize = RETAINED_DIRECTORY_BYTES / size_of::<VecDeque<T>>();
@@ -47,6 +39,11 @@ impl<T> Buffer<T> {
             writable: VecDeque::new(),
             sealed: VecDeque::new(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        // Sealed segments are never empty.
+        self.writable.is_empty() && self.sealed.is_empty()
     }
 
     pub fn push(&mut self, value: T) {
@@ -123,10 +120,12 @@ mod tests {
         for value in 0..1024usize {
             buffer.push([value; 128]);
         }
+        assert!(!buffer.is_empty());
         let peak = allocated_bytes(&buffer, &batch);
         for value in 0..512 {
             assert_eq!(receive(&mut buffer, &mut batch), [value; 128]);
         }
+        assert!(!buffer.is_empty());
         assert!(allocated_bytes(&buffer, &batch) <= peak * 3 / 4);
         // This value must stay behind both the current batch and the sealed segments.
         buffer.push([1024; 128]);
@@ -136,6 +135,7 @@ mod tests {
         assert!(allocated_bytes(&buffer, &batch) <= 2 * SEGMENT_BYTES);
         drop(buffer.refill(&mut batch));
         assert!(batch.is_empty());
+        assert!(buffer.is_empty());
     }
 
     #[test]
@@ -172,7 +172,9 @@ mod tests {
         let mut buffer = Buffer::new();
         let mut batch = VecDeque::new();
         buffer.push([7u8; SEGMENT_BYTES + 1]);
+        assert!(!buffer.is_empty());
         assert_eq!(receive(&mut buffer, &mut batch), [7u8; SEGMENT_BYTES + 1]);
+        assert!(buffer.is_empty());
         assert_eq!(allocated_bytes(&buffer, &batch), 0);
     }
 }

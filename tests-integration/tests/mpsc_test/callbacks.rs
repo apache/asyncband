@@ -38,11 +38,18 @@ use tests_integration::waker_on_drop;
 use tests_integration::waker_on_wake;
 
 struct HoldSender<S> {
-    _sender: S,
+    #[expect(
+        dead_code,
+        reason = "retains the sender inside the waker to form an ownership cycle"
+    )]
+    sender: S,
 }
 
 // This waker must own the sender so its final drop can break the tested reference cycle.
-#[allow(clippy::manual_noop_waker)]
+#[expect(
+    clippy::manual_noop_waker,
+    reason = "waker must own HoldSender to test cycle release on drop"
+)]
 impl<S: Send + Sync> Wake for HoldSender<S> {
     fn wake(self: Arc<Self>) {}
 }
@@ -50,7 +57,7 @@ impl<S: Send + Sync> Wake for HoldSender<S> {
 #[test]
 fn bounded_receiver_drop_releases_registered_waker() {
     let (tx, mut rx) = mpsc::bounded::<()>(1);
-    let holder = Arc::new(HoldSender { _sender: tx });
+    let holder = Arc::new(HoldSender { sender: tx });
     let retained = Arc::downgrade(&holder);
     let waker = Waker::from(holder);
     assert!(
@@ -66,7 +73,7 @@ fn bounded_receiver_drop_releases_registered_waker() {
 #[test]
 fn unbounded_receiver_drop_releases_registered_waker() {
     let (tx, mut rx) = mpsc::unbounded::<()>();
-    let holder = Arc::new(HoldSender { _sender: tx });
+    let holder = Arc::new(HoldSender { sender: tx });
     let retained = Arc::downgrade(&holder);
     let waker = Waker::from(holder);
     assert!(
@@ -85,11 +92,19 @@ fn wake_callbacks_can_send_into_the_same_channel() {
         let (tx, mut rx) = mpsc::bounded(2);
         let waker = waker_on_wake({
             let tx = tx.clone();
-            move || tx.try_send(2).unwrap()
+            move || {
+                tx.try_send(2).unwrap();
+                // Polling `reserve` on a now-full channel enters the control lock, deadlocking if
+                // waking the receiver still held that lock.
+                assert!(poll_once(pin!(tx.reserve())).is_pending());
+            }
         });
-        assert!(poll_with(pin!(rx.recv()), &waker).is_pending());
-        tx.try_send(1).unwrap();
-        assert_eq!(rx.try_recv(), Ok(1));
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &waker).is_pending());
+            tx.try_send(1).unwrap();
+            assert_eq!(poll_once(recv.as_mut()), Poll::Ready(Ok(1)));
+        }
         assert_eq!(rx.try_recv(), Ok(2));
 
         let (tx, mut rx) = mpsc::unbounded();
@@ -97,9 +112,12 @@ fn wake_callbacks_can_send_into_the_same_channel() {
             let tx = tx.clone();
             move || tx.send(2).unwrap()
         });
-        assert!(poll_with(pin!(rx.recv()), &waker).is_pending());
-        tx.send(1).unwrap();
-        assert_eq!(rx.try_recv(), Ok(1));
+        {
+            let mut recv = pin!(rx.recv());
+            assert!(poll_with(recv.as_mut(), &waker).is_pending());
+            tx.send(1).unwrap();
+            assert_eq!(poll_once(recv.as_mut()), Poll::Ready(Ok(1)));
+        }
         assert_eq!(rx.try_recv(), Ok(2));
     });
 }
@@ -115,13 +133,16 @@ fn bounded_waiter_waker_replacement_and_cancellation_can_reenter() {
                 let tx = tx.clone();
                 let drops = drops.clone();
                 move || {
-                    assert_eq!(tx.try_send(9), Err(mpsc::TrySendError::Full(9)));
+                    // Polling `reserve` on a full channel enters the control lock to register and
+                    // cancel a waiter, deadlocking if waker destruction ran under that lock.
+                    assert!(poll_once(pin!(tx.reserve())).is_pending());
                     drops.fetch_add(1, Ordering::Relaxed);
                 }
             });
             let mut send = Box::pin(tx.send(1));
             assert!(poll_with(send.as_mut(), &waker).is_pending());
             drop(waker);
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
             if replace {
                 assert!(poll_once(send.as_mut()).is_pending());
                 assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -235,7 +256,11 @@ fn bounded_disconnect_finishes_cleanup_when_a_value_destructor_panics() {
         id: usize,
         drops: Arc<[AtomicUsize; 5]>,
         panic_on_drop: bool,
-        _sender: Option<mpsc::BoundedSender<Value>>,
+        #[expect(
+            dead_code,
+            reason = "retains a sender clone to test cycle cleanup during unwind"
+        )]
+        sender: Option<mpsc::BoundedSender<Value>>,
     }
     impl Drop for Value {
         fn drop(&mut self) {
@@ -252,7 +277,7 @@ fn bounded_disconnect_finishes_cleanup_when_a_value_destructor_panics() {
                 id,
                 drops: drops.clone(),
                 panic_on_drop: id == 0,
-                _sender: Some(tx.clone()),
+                sender: Some(tx.clone()),
             })
             .is_ok()
         );
@@ -264,7 +289,7 @@ fn bounded_disconnect_finishes_cleanup_when_a_value_destructor_panics() {
                 id,
                 drops: drops.clone(),
                 panic_on_drop: false,
-                _sender: None,
+                sender: None,
             }))
         })
         .collect::<Vec<_>>();

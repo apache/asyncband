@@ -15,23 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::mem;
 use std::task::Waker;
-
-/// Retains the current task waker, returning any replaced registration for unlocked destruction.
-#[inline]
-#[must_use = "drop the replaced waker after releasing the state lock"]
-// Some feature subsets have no primitive that registers a single waker slot.
-#[allow(dead_code)]
-pub fn register_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
-    if slot
-        .as_ref()
-        .is_some_and(|current| current.will_wake(waker))
-    {
-        None
-    } else {
-        slot.replace(waker.clone())
-    }
-}
 
 #[cfg(any(
     feature = "barrier",
@@ -39,11 +24,15 @@ pub fn register_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> 
     feature = "event",
     feature = "completion",
     feature = "latch",
+    feature = "lazy-cell",
     feature = "mpmc",
     feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
+    feature = "once",
+    feature = "once-cell",
     feature = "phaser",
+    feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
     feature = "waitgroup",
@@ -52,63 +41,106 @@ pub fn register_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> 
 // `WaitList` and `WakerSet` use different `Arena` operations. A single-primitive build therefore
 // leaves part of this shared API unused, while the all-feature build uses it.
 #[allow(dead_code)]
-pub(crate) mod arena;
+pub mod arena;
 
-#[cfg(any(feature = "latch", feature = "once"))]
-pub(crate) mod countdown;
+#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+pub mod cache_padded;
 
-#[cfg(any(feature = "lazy-cell", feature = "once-cell"))]
-// `LazyCell` and `OnceCell` use different subsets of `ValueCell`, so single-feature builds leave
-// some operations in the shared implementation unused.
+#[cfg(any(feature = "once-map", feature = "singleflight"))]
+// `OnceMap` caches completed entries while `singleflight` detaches them on completion, so single-
+// feature builds leave the other primitive's table helpers unused.
 #[allow(dead_code)]
-pub(crate) mod value_cell;
+pub mod coalesce;
+
+#[cfg(any(feature = "mpmc", feature = "mpsc"))]
+pub mod grant_waiter;
 
 #[cfg(any(
     feature = "barrier",
+    feature = "blocking",
     feature = "broadcast",
     feature = "event",
     feature = "completion",
     feature = "latch",
+    feature = "lazy-cell",
     feature = "mpmc",
     feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
+    feature = "once",
+    feature = "once-cell",
     feature = "phaser",
+    feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
     feature = "waitgroup",
     feature = "watch",
 ))]
-// Some primitives use only shared access, leaving `Mutex::get_mut` unused.
+// Not every primitive uses `Mutex::try_lock` or `Mutex::get_mut`.
 #[allow(dead_code)]
-pub(crate) mod mutex;
+pub mod mutex;
 
-#[cfg(any(
-    feature = "broadcast",
-    feature = "mutex",
-    feature = "rwlock",
-    feature = "semaphore",
-))]
-// Broadcast uses waiter notifications; mutexes and rwlocks use acquire/release operations; the
-// public semaphore also exposes permit accounting. Single-primitive builds leave part of this API
-// unused.
+#[cfg(any(feature = "lazy-cell", feature = "once", feature = "once-cell"))]
+// `Once` does not reset or complete via `&mut self`, and `LazyCell` does not register pure
+// observers, so single-feature builds leave parts of `OnceState` unused.
 #[allow(dead_code)]
-pub(crate) mod semaphore;
+pub mod once_state;
 
 #[cfg(any(
     feature = "broadcast",
     feature = "event",
     feature = "mpmc",
     feature = "spmc",
+))]
+// Channel families and AutoResetEvent use different subsets of single- and batch-wakeup helpers.
+#[allow(dead_code)]
+pub mod retry_waiter;
+
+#[cfg(any(feature = "mpmc", feature = "spmc"))]
+// Only SPMC tests for a full ring using the cursor opposite the producer.
+#[allow(dead_code)]
+pub mod ring;
+
+#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+// MPSC shares only the segment sizing, and only SPMC counts queued values.
+#[allow(dead_code)]
+pub mod segmented_queue;
+
+#[cfg(any(
+    feature = "mutex",
+    feature = "pool",
+    feature = "rwlock",
+    feature = "semaphore",
+))]
+// Mutexes, pools, and rwlocks use acquire/release operations; the public semaphore also exposes
+// permit accounting. Single-primitive builds leave part of this API unused.
+#[allow(dead_code)]
+pub mod semaphore;
+
+#[cfg(any(feature = "lazy-cell", feature = "once-cell"))]
+// `LazyCell` and `OnceCell` use different subsets of `ValueCell`, so single-feature builds leave
+// some operations in the shared implementation unused.
+#[allow(dead_code)]
+pub mod value_cell;
+
+#[cfg(any(
+    feature = "broadcast",
+    feature = "event",
+    feature = "lazy-cell",
+    feature = "mpmc",
+    feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
+    feature = "once",
+    feature = "once-cell",
+    feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
 ))]
 // The event and semaphore-backed primitives use different queue operations. A single-feature
 // build therefore leaves part of this shared API unused, while the all-feature build uses it.
 #[allow(dead_code)]
-pub(crate) mod waitlist;
+pub mod waitlist;
 
 #[cfg(any(
     feature = "barrier",
@@ -116,28 +148,59 @@ pub(crate) mod waitlist;
     feature = "completion",
     feature = "event",
     feature = "latch",
+    feature = "lazy-cell",
+    feature = "mpmc",
     feature = "mutex",
     feature = "once",
+    feature = "once-cell",
     feature = "phaser",
+    feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
 ))]
 // Terminal-only primitives wake WakerSet directly, leaving WakerBatch::wake_all unused.
 #[allow(dead_code)]
-pub(crate) mod waker_batch;
+pub mod waker_batch;
 
 #[cfg(any(
     feature = "barrier",
     feature = "broadcast",
     feature = "completion",
+    feature = "event",
     feature = "latch",
+    feature = "lazy-cell",
     feature = "once",
+    feature = "once-cell",
     feature = "phaser",
     feature = "waitgroup",
     feature = "watch",
 ))]
 // Some feature subsets use only one constructor or one of the two notification paths.
 #[allow(dead_code)]
-pub(crate) mod wakerset;
+pub mod wakerset;
+
+/// Refreshes an occupied registration unless both wakers are known to wake the same task.
+#[inline]
+#[must_use = "drop the replaced waker after releasing the state lock"]
+pub fn update_waker(current: &mut Waker, waker: &Waker) -> Option<Waker> {
+    if current.will_wake(waker) {
+        None
+    } else {
+        Some(mem::replace(current, waker.clone()))
+    }
+}
+
+/// Retains the current task waker, returning any replaced registration for unlocked destruction.
+#[inline]
+#[must_use = "drop the replaced waker after releasing the state lock"]
+// Some feature subsets have no primitive that registers a single waker slot.
+#[allow(dead_code)]
+pub fn register_waker(slot: &mut Option<Waker>, waker: &Waker) -> Option<Waker> {
+    match slot {
+        Some(current) => update_waker(current, waker),
+        None => slot.replace(waker.clone()),
+    }
+}

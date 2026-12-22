@@ -16,6 +16,7 @@
 # under the License.
 
 [package]
+autobenches = false
 name = "benchmarks"
 publish = false
 
@@ -23,6 +24,15 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+clap = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = [
+  "parking_lot",
+  "rt-multi-thread",
+  "sync",
+] }
+
+[dev-dependencies]
+async-broadcast = { workspace = true }
 async-channel = { workspace = true }
 asyncband = { workspace = true, features = [
   "barrier",
@@ -32,6 +42,7 @@ asyncband = { workspace = true, features = [
   "condvar",
   "event",
   "latch",
+  "lazy-cell",
   "mpmc",
   "mpsc",
   "mutex",
@@ -49,28 +60,19 @@ asyncband = { workspace = true, features = [
   "waitgroup",
   "watch",
 ] }
-divan = { workspace = true }
+crossfire = { workspace = true }
 flume = { workspace = true, features = ["async"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
-
-[dev-dependencies]
-async-broadcast = { workspace = true }
-waitgroup = { workspace = true }
+kanal = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 
 [lib]
 bench = false
 doctest = false
-test = false
 
 [[bench]]
 harness = false
-name = "primitives"
-path = "benches/primitives/main.rs"
-
-[[bench]]
-harness = false
-name = "ecosystem"
-path = "benches/ecosystem/main.rs"
+name = "benchmarks"
+path = "benches/main.rs"
 
 [lints]
 workspace = true

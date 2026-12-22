@@ -86,8 +86,7 @@
 //! [`sync.Pool`](https://pkg.go.dev/sync#Pool).
 //!
 //! To configure a factory for creating objects when the pool is empty, like `sync.Pool`'s `New`,
-//! you can create the unbounded pool via [`Pool::new`](unbounded::Pool::new) with an
-//! implementation of [`ManageObject`].
+//! pass a [`ManageObject`] implementation to [`Pool::new`](unbounded::Pool::new).
 //!
 //! ## Examples
 //!
@@ -222,14 +221,14 @@
 //! The [pool recycling example](https://github.com/apache/asyncband/blob/main/examples/src/pool_recycling.rs)
 //! demonstrates diagnostics and cleanup using the existing manager and object APIs.
 
-mod common;
-mod state;
-
 pub mod bounded;
 pub mod unbounded;
 
+mod common;
 pub use self::common::ManageObject;
 pub use self::common::ObjectStatus;
 pub use self::common::QueueStrategy;
 pub use self::common::RecycleCancelledStrategy;
 pub use self::common::RetainResult;
+
+mod state;

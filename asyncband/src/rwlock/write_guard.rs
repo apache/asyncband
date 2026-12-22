@@ -32,29 +32,27 @@ use crate::rwlock::RwLock;
 use crate::rwlock::RwLockReadGuard;
 use crate::rwlock::access::WriteAccess;
 
+/// Transfers an already acquired exclusive access token into a borrowed write guard.
+pub fn from_access<T: ?Sized>(access: WriteAccess<&RwLock<T>>) -> RwLockWriteGuard<'_, T> {
+    RwLockWriteGuard { access }
+}
+
 impl<T: ?Sized> RwLock<T> {
     /// Waits for exclusive access and returns a guard borrowing this lock.
     ///
-    /// # Cancel safety
+    /// # Cancellation
     ///
-    /// Pending lock requests complete in order. Cancelling this future loses its place among them
-    /// and releases any reserved permits.
+    /// Dropping a pending future removes the request and returns any permits already assigned to
+    /// it. Retrying joins the back of the queue.
     pub async fn write(&self) -> RwLockWriteGuard<'_, T> {
-        self.s.acquire(self.max_readers).await;
-        RwLockWriteGuard {
-            access: WriteAccess::new(self, self.max_readers),
-        }
+        let access = WriteAccess::acquire(self).await;
+        RwLockWriteGuard { access }
     }
 
     /// Returns a write guard immediately, or `None` when exclusive access is unavailable.
     pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
-        if self.s.try_acquire(self.max_readers) {
-            Some(RwLockWriteGuard {
-                access: WriteAccess::new(self, self.max_readers),
-            })
-        } else {
-            None
-        }
+        let access = WriteAccess::try_acquire(self)?;
+        Some(RwLockWriteGuard { access })
     }
 }
 
@@ -98,23 +96,36 @@ impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
 impl<'a, T: ?Sized> RwLockWriteGuard<'a, T> {
     /// Selects a component while retaining the same lock access.
     ///
-    /// The closure runs while the original guard is held. If it panics, that guard is released.
+    /// The closure runs while the original guard is held.
     /// Call this as `RwLockWriteGuard::map(guard, f)` to avoid shadowing methods of the
     /// value.
+    ///
+    /// # Panics
+    ///
+    /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
+    /// already made through the guard are not rolled back.
     pub fn map<U, F>(mut orig: Self, f: F) -> MappedRwLockWriteGuard<'a, U>
     where
         F: FnOnce(&mut T) -> &mut U,
         U: ?Sized,
     {
         let d = NonNull::from(f(&mut *orig));
-        MappedRwLockWriteGuard::new(d, orig.access.into_semaphore())
+        MappedRwLockWriteGuard::new(d, orig.access.into_state())
     }
 
-    /// Selects a component, or returns the still-held original guard when the closure returns
-    /// `None`.
+    /// Attempts to select a component while retaining the same lock access.
     ///
-    /// A panic in the closure releases the guard. Call this as
-    /// `RwLockWriteGuard::filter_map(guard, f)`.
+    /// Call this as `RwLockWriteGuard::filter_map(guard, f)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(orig)` if `f` returns `None`. The original guard still holds its lock access;
+    /// no unlock occurs on this path.
+    ///
+    /// # Panics
+    ///
+    /// If `f` panics, unwinding drops the consumed guard and releases its lock access. Changes
+    /// already made through the guard are not rolled back.
     pub fn filter_map<U, F>(mut orig: Self, f: F) -> Result<MappedRwLockWriteGuard<'a, U>, Self>
     where
         F: FnOnce(&mut T) -> Option<&mut U>,
@@ -123,7 +134,7 @@ impl<'a, T: ?Sized> RwLockWriteGuard<'a, T> {
         match f(&mut *orig) {
             Some(d) => {
                 let d = NonNull::from(d);
-                Ok(MappedRwLockWriteGuard::new(d, orig.access.into_semaphore()))
+                Ok(MappedRwLockWriteGuard::new(d, orig.access.into_state()))
             }
             None => Err(orig),
         }
@@ -133,6 +144,9 @@ impl<'a, T: ?Sized> RwLockWriteGuard<'a, T> {
     ///
     /// There is no unlocked interval in which another writer can modify the value. Queued
     /// requests retain their order, so a waiting writer can prevent later readers from joining.
+    ///
+    /// To keep shared access to a component, call this before [`RwLockReadGuard::map`] or
+    /// [`RwLockReadGuard::filter_map`]. Mapped write guards cannot be downgraded.
     pub fn downgrade(self) -> RwLockReadGuard<'a, T> {
         RwLockReadGuard {
             access: self.access.downgrade(),

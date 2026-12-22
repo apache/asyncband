@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cell::UnsafeCell;
+use std::hint;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::pin;
@@ -30,21 +32,27 @@ use std::thread;
 
 use asyncband::blocking::FutureExt;
 use asyncband::semaphore::Semaphore;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::expect_ready;
+use tests_integration::poll_once;
 use tests_integration::poll_with;
 
 #[test]
-fn try_acquire() {
-    let sem = Semaphore::new(1);
-    {
-        let p1 = sem.try_acquire(1);
-        assert!(p1.is_some());
-        let p2 = sem.try_acquire(1);
-        assert!(p2.is_none());
-    }
-    let p3 = sem.try_acquire(1);
-    assert!(p3.is_some());
+fn try_acquire_tracks_held_and_dropped_permits() {
+    let semaphore = Semaphore::new(2);
+    let first = semaphore.try_acquire(1).unwrap();
+    assert_eq!(semaphore.available_permits(), 1);
+    assert!(semaphore.try_acquire(2).is_none());
+
+    let second = semaphore.try_acquire(1).unwrap();
+    assert_eq!(semaphore.available_permits(), 0);
+    assert!(semaphore.try_acquire(1).is_none());
+
+    drop(first);
+    assert_eq!(semaphore.available_permits(), 1);
+    drop(second);
+    assert_eq!(semaphore.available_permits(), 2);
 }
 
 #[test]
@@ -64,16 +72,39 @@ fn released_permit_wakes_a_pending_acquire() {
 }
 
 #[test]
-fn forget() {
-    let sem = Arc::new(Semaphore::new(1));
-    {
-        let p = sem.try_acquire(1).unwrap();
-        assert_eq!(sem.available_permits(), 0);
-        p.forget();
-        assert_eq!(sem.available_permits(), 0);
+fn release_distributes_permits_across_multiple_batches() {
+    const WAITER_COUNT: usize = 65;
+
+    let semaphore = Semaphore::new(0);
+    let mut waiters = Vec::new();
+    for _ in 0..WAITER_COUNT {
+        let (waker, wakes) = WakeCounter::new();
+        let mut acquire = Box::pin(semaphore.acquire(1));
+        assert!(poll_with(acquire.as_mut(), &waker).is_pending());
+        waiters.push((acquire, wakes));
     }
-    assert_eq!(sem.available_permits(), 0);
-    assert!(sem.try_acquire(1).is_none());
+
+    semaphore.release(WAITER_COUNT + 2);
+    assert_eq!(semaphore.available_permits(), 2);
+    for (mut acquire, wakes) in waiters {
+        assert_eq!(wakes.count(), 1);
+        expect_ready(poll_with(acquire.as_mut(), Waker::noop())).forget();
+    }
+    assert_eq!(semaphore.available_permits(), 2);
+}
+
+#[test]
+fn forgetting_a_permit_permanently_consumes_capacity() {
+    let semaphore = Semaphore::new(2);
+    let held = semaphore.try_acquire(2).unwrap();
+    assert_eq!(semaphore.available_permits(), 0);
+
+    held.forget();
+    assert_eq!(semaphore.available_permits(), 0);
+    assert!(semaphore.try_acquire(1).is_none());
+
+    semaphore.release(1);
+    assert_eq!(semaphore.available_permits(), 1);
 }
 
 #[test]
@@ -135,40 +166,40 @@ fn merge_overflow_panics_without_losing_owned_permits() {
 }
 
 #[test]
-fn acquire_then_drop() {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
+fn dropping_pending_acquire_preserves_subsequent_releases() {
+    let semaphore = Semaphore::new(1);
+    let held = semaphore.try_acquire(1).unwrap();
+    let (waker, wakes) = WakeCounter::new();
 
-    let s = Semaphore::new(1);
-    let p1 = s.try_acquire(1).unwrap();
     {
-        let p2 = s.acquire(1);
-        let poll = pin!(p2).poll(&mut context);
-        assert!(poll.is_pending());
+        let mut waiter = pin!(semaphore.acquire(1));
+        assert!(poll_with(waiter.as_mut(), &waker).is_pending());
     }
-    drop(p1);
-    assert_eq!(s.available_permits(), 1);
+
+    drop(held);
+    assert_eq!(wakes.count(), 0);
+    assert_eq!(semaphore.available_permits(), 1);
 }
 
 #[test]
-fn wake_then_drop() {
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
+fn dropping_notified_waiters_returns_assigned_permits() {
+    let semaphore = Semaphore::new(2);
+    let held = semaphore.try_acquire(2).unwrap();
+    let (waker1, wakes1) = WakeCounter::new();
+    let (waker2, wakes2) = WakeCounter::new();
 
-    let s = Semaphore::new(2);
-    let p1 = s.try_acquire(2).unwrap();
-    {
-        let p2 = s.acquire(1);
-        let p2 = pin!(p2);
-        assert!(p2.poll(&mut context).is_pending());
-        {
-            let p3 = s.acquire(1);
-            let p3 = pin!(p3);
-            assert!(p3.poll(&mut context).is_pending());
-            drop(p1);
-        }
-    }
-    assert_eq!(s.available_permits(), 2);
+    let mut first = Box::pin(semaphore.acquire(1));
+    let mut second = Box::pin(semaphore.acquire(1));
+    assert!(poll_with(first.as_mut(), &waker1).is_pending());
+    assert!(poll_with(second.as_mut(), &waker2).is_pending());
+
+    drop(held);
+    assert_eq!(wakes1.count(), 1);
+    assert_eq!(wakes2.count(), 1);
+
+    drop(second);
+    drop(first);
+    assert_eq!(semaphore.available_permits(), 2);
 }
 
 #[test]
@@ -209,22 +240,24 @@ fn cancellation_restores_permits_before_dropping_waker() {
 #[test]
 fn reduce_permits_takes_priority_over_pending_acquires() {
     let s = Semaphore::new(0);
-    let mut acquire = pin!(s.acquire(1));
-    let waker = Waker::noop();
-    let mut context = Context::from_waker(waker);
-
-    assert!(acquire.as_mut().poll(&mut context).is_pending());
-
+    let mut acquire = TestTask::new(s.acquire(1));
+    assert!(acquire.poll().is_pending());
     s.reduce_permits(1);
-    s.release(1);
-    assert!(acquire.as_mut().poll(&mut context).is_pending());
+
+    // Zero-permit requests bypass both the debt and the queued acquisition.
+    assert_eq!(s.try_acquire(0).unwrap().permits(), 0);
+    assert_eq!(expect_ready(poll_once(pin!(s.acquire(0)))).permits(), 0);
+    s.reduce_permits(0);
+    assert!(!acquire.is_woken());
 
     s.release(1);
-    let Poll::Ready(permit) = acquire.as_mut().poll(&mut context) else {
-        panic!("acquire should complete after the reduction debt is repaid");
-    };
+    assert!(!acquire.is_woken());
+    assert!(acquire.poll().is_pending());
+
+    s.release(1);
+    assert!(acquire.is_woken());
+    let permit = expect_ready(acquire.poll());
     assert_eq!(s.available_permits(), 0);
-
     drop(permit);
     assert_eq!(s.available_permits(), 1);
 }
@@ -235,7 +268,7 @@ fn reduce_permits_takes_priority_over_pending_acquires() {
 fn concurrent_releases_conserve_permits() {
     const PERMITS: usize = 3;
     const THREADS: usize = 8;
-    const ITERATIONS: usize = 4_000;
+    const ITERATIONS: usize = if cfg!(miri) { 64 } else { 4_000 };
 
     fn next(state: &mut u64) -> usize {
         *state = state
@@ -259,7 +292,7 @@ fn concurrent_releases_conserve_permits() {
                     let now = held.fetch_add(n, Ordering::AcqRel) + n;
                     assert!(now <= PERMITS, "{now} permits held at once");
                     for _ in 0..next(state) % 8 {
-                        std::hint::spin_loop();
+                        hint::spin_loop();
                     }
                     held.fetch_sub(n, Ordering::AcqRel);
                 };
@@ -331,4 +364,91 @@ fn concurrent_releases_at_the_limit_panic_exactly_once() {
         .count();
     assert_eq!(succeeded, 1);
     assert_eq!(semaphore.available_permits(), usize::MAX);
+}
+
+#[test]
+fn acquire_synchronizes_with_every_earlier_release() {
+    struct Data(UnsafeCell<u64>);
+
+    // SAFETY: accesses are ordered only through the semaphore, which is the property under test.
+    unsafe impl Sync for Data {}
+
+    /// Sequences the steps in time without adding a happens-before edge.
+    fn wait_for(step: &AtomicUsize, value: usize) {
+        while step.load(Ordering::Relaxed) < value {
+            thread::yield_now();
+        }
+    }
+
+    fn run_once() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let data = Arc::new(Data(UnsafeCell::new(0)));
+        let step = Arc::new(AtomicUsize::new(0));
+
+        // Writes, then releases while a permit is still available.
+        let writer = {
+            let (semaphore, data, step) = (semaphore.clone(), data.clone(), step.clone());
+            thread::spawn(move || {
+                // SAFETY: the reader is ordered after this write by the semaphore.
+                unsafe { *data.0.get() = 42 };
+                semaphore.release(1);
+                step.store(1, Ordering::Relaxed);
+            })
+        };
+
+        // Takes every available permit.
+        let drainer = {
+            let (semaphore, step) = (semaphore.clone(), step.clone());
+            thread::spawn(move || {
+                wait_for(&step, 1);
+                loop {
+                    if let Some(permit) = semaphore.try_acquire(2) {
+                        permit.forget();
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                step.store(2, Ordering::Relaxed);
+            })
+        };
+
+        // Releases when no permits are available, without any synchronization with the writer.
+        let releaser = {
+            let (semaphore, step) = (semaphore.clone(), step.clone());
+            thread::spawn(move || {
+                wait_for(&step, 2);
+                semaphore.release(1);
+                step.store(3, Ordering::Relaxed);
+            })
+        };
+
+        // Acquires the releaser's permit and reads the data.
+        let reader = {
+            let (semaphore, data, step) = (semaphore.clone(), data.clone(), step.clone());
+            thread::spawn(move || {
+                wait_for(&step, 3);
+                let permit = loop {
+                    if let Some(permit) = semaphore.try_acquire(1) {
+                        break permit;
+                    }
+                    thread::yield_now();
+                };
+                // SAFETY: every release before this acquire happens-before it.
+                let value = unsafe { *data.0.get() };
+                drop(permit);
+                value
+            })
+        };
+
+        writer.join().unwrap();
+        drainer.join().unwrap();
+        releaser.join().unwrap();
+        assert_eq!(reader.join().unwrap(), 42);
+    }
+
+    // A plain store would break the release sequence. Repeat so Miri can explore schedules
+    // where the final acquire observes the latest permit count and exposes the race.
+    for _ in 0..16 {
+        run_once();
+    }
 }

@@ -17,175 +17,39 @@
 
 //! Coalesce concurrent work that uses the same key.
 //!
-//! While work for a key is in flight, later callers wait and clone its successful value. A
-//! completed value is not cached: the entry is removed when the work succeeds, so a non-overlapping
-//! later call executes its own function.
+//! While work for a key is in flight, later callers wait for its successful value. Each caller
+//! moves the value out without cloning when no other caller still holds a reference to the
+//! completed entry. Otherwise, it returns a clone of the completed value.
+//!
+//! The entry is removed when the work succeeds, so a non-overlapping later call executes its
+//! own function.
 //!
 //! If the active call is cancelled or panics, a waiting caller may run its own function. `try_work`
 //! also lets a waiter retry after the active function returns an error. Use `OnceMap` instead when
 //! successful values should remain cached by key.
 
 use std::borrow::Borrow;
+use std::convert::Infallible;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::RandomState;
-use std::sync::Arc;
 
-use hashbrown::HashTable;
-
-use crate::internal::mutex::Mutex;
-use crate::once::OnceCell;
-
-#[cfg(test)]
-mod tests;
-
-struct Entry<K, V> {
-    hash: u64,
-    key: K,
-    cell: OnceCell<V>,
-}
+use crate::internal::coalesce::EntryTable;
 
 /// A namespace that coalesces concurrent work by key.
 ///
 /// Different keys run independently. A group neither caches completed results nor limits overall
 /// concurrency.
 pub struct Group<K, V, S = RandomState> {
-    // This lock protects only entry lookup, insertion, and removal.
-    // User work is always run after releasing it.
-    entries: Mutex<HashTable<Arc<Entry<K, V>>>>,
-    hasher: S,
+    table: EntryTable<K, V, S>,
 }
 
 impl<K, V, S> fmt::Debug for Group<K, V, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let in_flight = self.entries.lock().len();
         f.debug_struct("Group")
-            .field("in_flight", &in_flight)
+            .field("in_flight", &self.table.len())
             .finish()
-    }
-}
-
-impl<K, V, S> Group<K, V, S>
-where
-    K: Eq + Hash,
-    S: BuildHasher,
-{
-    fn get_or_insert(&self, key: K) -> Arc<Entry<K, V>> {
-        let hash = self.hasher.hash_one(&key);
-        let mut entries = self.entries.lock();
-        // Drop duplicate keys after unlocking: their destructors may reenter the group.
-        if let Some(entry) = entries.find(hash, |entry| entry.key.eq(&key)) {
-            return entry.clone();
-        }
-
-        let entry = Arc::new(Entry {
-            hash,
-            key,
-            cell: OnceCell::new(),
-        });
-        entries.insert_unique(hash, entry.clone(), |entry| entry.hash);
-        entry
-    }
-
-    fn remove<Q>(&self, key: &Q)
-    where
-        K: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
-    {
-        let hash = self.hasher.hash_one(key);
-        let removed = {
-            let mut entries = self.entries.lock();
-            let Ok(occupied) = entries.find_entry(hash, |entry| entry.key.borrow() == key) else {
-                return;
-            };
-            occupied.remove().0
-        };
-        drop(removed);
-    }
-
-    fn remove_if_current(&self, entry: &Arc<Entry<K, V>>) {
-        let removed = {
-            let mut entries = self.entries.lock();
-            let Ok(occupied) = entries.find_entry(entry.hash, |stored| Arc::ptr_eq(stored, entry))
-            else {
-                return;
-            };
-            occupied.remove().0
-        };
-        drop(removed);
-    }
-
-    fn cleanup_abandoned_entry(&self, entry: Arc<Entry<K, V>>) {
-        let mut entries = self.entries.lock();
-        let Ok(occupied) = entries.find_entry(entry.hash, |stored| Arc::ptr_eq(stored, &entry))
-        else {
-            // `forget` detached the entry. It may be the final owner, so release it after
-            // unlocking rather than running user destructors under the table lock.
-            drop(entries);
-            drop(entry);
-            return;
-        };
-
-        // With group ownership confirmed and the table locked against new callers, two owners
-        // means the group and this cleanup guard are the only remaining references.
-        if Arc::strong_count(&entry) == 2 && !entry.cell.initialized() {
-            let (stored, _) = occupied.remove();
-            drop(entries);
-            drop(entry);
-            drop(stored);
-        } else {
-            // A waiting cleanup must observe this call's reference being released while no new
-            // caller can clone the group's reference.
-            drop(entry);
-        }
-    }
-}
-
-// Holds one call's entry so Drop can clean it up if the work is abandoned.
-struct WorkCleanupGuard<'a, K, V, S>
-where
-    K: Eq + Hash,
-    S: BuildHasher,
-{
-    group: &'a Group<K, V, S>,
-    entry: Option<Arc<Entry<K, V>>>,
-}
-
-impl<'a, K, V, S> WorkCleanupGuard<'a, K, V, S>
-where
-    K: Eq + Hash,
-    S: BuildHasher,
-{
-    fn new(group: &'a Group<K, V, S>, key: K) -> Self {
-        let entry = group.get_or_insert(key);
-
-        Self {
-            group,
-            entry: Some(entry),
-        }
-    }
-
-    fn entry(&self) -> &Arc<Entry<K, V>> {
-        self.entry.as_ref().unwrap()
-    }
-
-    fn dismiss(mut self) {
-        drop(self.entry.take());
-    }
-}
-
-impl<K, V, S> Drop for WorkCleanupGuard<'_, K, V, S>
-where
-    K: Eq + Hash,
-    S: BuildHasher,
-{
-    fn drop(&mut self) {
-        let Some(entry) = self.entry.take() else {
-            return;
-        };
-
-        self.group.cleanup_abandoned_entry(entry);
     }
 }
 
@@ -220,165 +84,156 @@ where
     /// Creates a new Group with the given hasher.
     pub fn with_hasher(hasher: S) -> Self {
         Self {
-            entries: Mutex::new(HashTable::new()),
-            hasher,
+            table: EntryTable::with_hasher(hasher),
         }
     }
 
-    /// Executes and returns the results of the given function, making sure that only one execution
-    /// is in-flight for a given key at a time.
+    /// Returns the shared computation's value for `key`.
     ///
-    /// If a duplicate comes in, the duplicate caller waits for the original to complete and
-    /// receives the same results.
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// completed entry. Otherwise, returns a clone of the completed value.
     ///
-    /// If the computation is cancelled or panics, another caller waiting for the same key may retry
-    /// it.
+    /// Callers that join the same in-flight entry share its successful result. Once `func`
+    /// completes successfully, the entry is removed so later calls can start new work.
+    /// [`forget`](Self::forget) lets new calls start independently of an existing entry.
     ///
-    /// Once the function completes, the key, if not [`forgotten`], is removed from the group,
-    /// allowing future calls with the same key to execute the function again.
+    /// # Cancellation
     ///
-    /// [`forgotten`]: Self::forget
+    /// Dropping a caller that is waiting for a result does not cancel the active computation.
+    /// Dropping the caller executing `func` drops that attempt; another caller on the entry may
+    /// run its own `func`. Effects already performed by the cancelled attempt are not rolled back.
+    ///
+    /// # Panics
+    ///
+    /// A panic in `func` propagates to its caller without publishing a value. Another caller may
+    /// retry the computation.
     ///
     /// # Deadlocks
     ///
-    /// The function must not recursively call `work` or `try_work` for the same current key because
-    /// it would wait for its own result. Work for other keys remains independent.
+    /// The computation must not await `work` or `try_work` for an equivalent key on
+    /// the same current entry, because it would wait for its own result. Other keys are
+    /// independent.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    /// use std::sync::atomic::AtomicUsize;
-    /// use std::sync::atomic::Ordering;
-    /// use std::time::Duration;
-    ///
     /// use asyncband::singleflight::Group;
+    /// use tokio::sync::oneshot;
     ///
-    /// # #[tokio::main]
+    /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
     /// let group = Group::new();
-    /// let counter = Arc::new(AtomicUsize::new(0));
+    /// let (publish, value) = oneshot::channel();
     ///
-    /// let c1 = counter.clone();
-    /// let fut1 = group.work("key", || async move {
-    ///     c1.fetch_add(1, Ordering::SeqCst);
-    ///     // simulate heavy work to avoid immediate completion
-    ///     tokio::time::sleep(Duration::from_millis(100)).await;
-    ///     "result"
-    /// });
+    /// // Poll both calls before publishing so the second joins the first.
+    /// let (first, second, ()) = tokio::join!(
+    ///     biased;
+    ///     group.work("manifest", async || value.await.unwrap()),
+    ///     group.work("manifest", async || "unused"),
+    ///     async { publish.send("v1").unwrap() },
+    /// );
+    /// assert_eq!(first, "v1");
+    /// assert_eq!(second, "v1");
     ///
-    /// let c2 = counter.clone();
-    /// let fut2 = group.work("key", || async move {
-    ///     c2.fetch_add(1, Ordering::SeqCst);
-    ///     // simulate heavy work to avoid immediate completion
-    ///     tokio::time::sleep(Duration::from_millis(100)).await;
-    ///     "result"
-    /// });
-    ///
-    /// let (r1, r2) = tokio::join!(fut1, fut2);
-    ///
-    /// assert_eq!(r1, r2);
-    /// assert_eq!(counter.load(Ordering::SeqCst), 1);
+    /// assert_eq!(group.work("manifest", async || "v2").await, "v2");
     /// # }
     /// ```
     pub async fn work<F>(&self, key: K, func: F) -> V
     where
         F: AsyncFnOnce() -> V,
     {
-        let guard = WorkCleanupGuard::new(self, key);
-        let entry = guard.entry();
-        let result = entry
-            .cell
-            .get_or_init(async || {
-                let result = func().await;
-                self.remove_if_current(entry);
-                result
-            })
+        match self
+            .try_work(key, async || Ok::<V, Infallible>(func().await))
             .await
-            .clone();
-        guard.dismiss();
-        result
+        {
+            Ok(value) => value,
+        }
     }
 
-    /// Executes and returns the results of the given function, making sure that only one execution
-    /// is in-flight for a given key at a time.
+    /// Returns the shared computation's value for `key`.
     ///
-    /// If a duplicate comes in, the duplicate caller waits for the original to complete and
-    /// receives the same results.
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// completed entry. Otherwise, returns a clone of the completed value.
     ///
-    /// If the computation returns an error, it is returned to that caller. After an error,
-    /// cancellation, or panic, another caller may retry the computation.
+    /// Callers that join the same in-flight entry share its successful result. Once `func`
+    /// completes successfully, the entry is removed so later calls can start new work.
+    /// [`forget`](Self::forget) lets new calls start independently of an existing entry.
     ///
-    /// Once the function completes successfully, the key, if not [`forgotten`], is removed from
-    /// the group, allowing future calls with the same key to execute the function again.
+    /// # Errors
     ///
-    /// [`forgotten`]: Self::forget
+    /// Returns an error from this call's `func` only to this caller. Errors are not stored or
+    /// shared; another caller waiting on the entry may run its own `func`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a caller that is waiting for a result does not cancel the active computation.
+    /// Dropping the caller executing `func` drops that attempt; another caller on the entry may
+    /// run its own `func`. Effects already performed by the cancelled attempt are not rolled back.
+    ///
+    /// # Panics
+    ///
+    /// A panic in `func` propagates to its caller without publishing a value. Another caller may
+    /// retry the computation.
     ///
     /// # Deadlocks
     ///
-    /// The function must not recursively call `work` or `try_work` for the same current key because
-    /// it would wait for its own result. Work for other keys remains independent.
+    /// The computation must not await `work` or `try_work` for an equivalent key on
+    /// the same current entry, because it would wait for its own result. Other keys are
+    /// independent.
     ///
     /// # Examples
     ///
     /// ```
-    /// use std::sync::Arc;
-    /// use std::sync::atomic::AtomicUsize;
-    /// use std::sync::atomic::Ordering;
-    /// use std::time::Duration;
-    ///
     /// use asyncband::singleflight::Group;
+    /// use tokio::sync::oneshot;
     ///
-    /// # #[tokio::main]
+    /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
     /// let group = Group::new();
+    /// let (finish, result) = oneshot::channel();
     ///
-    /// let fut1 = group.try_work("key", || async move {
-    ///     // simulate heavy work to avoid immediate completion
-    ///     tokio::time::sleep(Duration::from_millis(100)).await;
-    ///     Err::<_, &'static str>("fut1")
-    /// });
-    ///
-    /// let fut2 = group.try_work("key", || async move {
-    ///     // simulate heavy work to avoid immediate completion
-    ///     tokio::time::sleep(Duration::from_millis(200)).await;
-    ///     Ok::<_, &'static str>("fut2")
-    /// });
-    ///
-    /// let (r1, r2) = tokio::join!(fut1, fut2);
-    ///
-    /// assert_eq!(r1, Err("fut1"));
-    /// assert_eq!(r2, Ok("fut2"));
+    /// // Let the second call join before the first returns an error.
+    /// let (first, second, ()) = tokio::join!(
+    ///     biased;
+    ///     group.try_work("manifest", async || result.await.unwrap()),
+    ///     group.try_work("manifest", async || Ok::<_, &str>("recovered")),
+    ///     async { finish.send(Err("transient")).unwrap() },
+    /// );
+    /// assert_eq!(first, Err("transient"));
+    /// assert_eq!(second, Ok("recovered"));
     /// # }
     /// ```
     pub async fn try_work<E, F>(&self, key: K, func: F) -> Result<V, E>
     where
         F: AsyncFnOnce() -> Result<V, E>,
     {
-        let guard = WorkCleanupGuard::new(self, key);
-        let entry = guard.entry();
-        let result = entry
+        let guard = self.table.get_or_insert(key);
+        guard
+            .entry()
             .cell
             .get_or_try_init(async || {
                 let result = func().await?;
-                self.remove_if_current(entry);
+                self.table.remove_if_current(guard.entry());
                 Ok(result)
             })
-            .await?
-            .clone();
-        guard.dismiss();
-        Ok(result)
+            .await?;
+
+        Ok(guard
+            .into_entry()
+            .into_value()
+            .expect("completed singleflight entry must contain a value"))
     }
 
-    /// Forgets about the given key.
+    /// Detaches any in-flight entry for `key` from the group.
     ///
-    /// Future calls to `work` for this key will call the function rather than waiting for an
-    /// earlier call to complete. Existing calls to `work` for this key are not affected.
+    /// Callers that already joined the detached entry continue waiting for its outcome, while later
+    /// calls to [`work`](Self::work) or [`try_work`](Self::try_work) for an equivalent key start a
+    /// separate entry immediately. Has no effect if `key` has no active entry.
     pub fn forget<Q>(&self, key: &Q)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.remove(key);
+        drop(self.table.remove(key));
     }
 }
