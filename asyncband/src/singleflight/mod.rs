@@ -17,16 +17,18 @@
 
 //! Coalesce concurrent work that uses the same key.
 //!
-//! While work for a key is in flight, later callers wait for its successful value. Each caller
-//! moves the value out without cloning when no other caller still holds a reference to the
-//! completed entry. Otherwise, it returns a clone of the completed value.
+//! Calls that join the same entry share a successful result. If the active call is cancelled
+//! or panics, a waiting caller may run its own function. Success removes the entry so later
+//! calls can start new work.
 //!
-//! The entry is removed when the work succeeds, so a non-overlapping later call executes its
-//! own function.
+//! # Sharing errors
 //!
-//! If the active call is cancelled or panics, a waiting caller may run its own function. `try_work`
-//! also lets a waiter retry after the active function returns an error. Use `OnceMap` instead when
-//! successful values should remain cached by key.
+//! - [`Group::try_work`] returns an error only to the caller whose function produced it. A waiting
+//!   caller may then run its own function.
+//! - [`Group::work`] on a `Group<K, Result<T, E>>` shares either `Ok` or `Err` with callers on the
+//!   same entry. Both `T` and `E` must implement `Clone`.
+//! - To keep either outcome for later calls, use
+//!   [`OnceMap::compute`](crate::once::OnceMap::compute) on a `OnceMap<K, Result<T, E>>`.
 
 use std::borrow::Borrow;
 use std::convert::Infallible;
@@ -129,13 +131,13 @@ where
     /// let (first, second, ()) = tokio::join!(
     ///     biased;
     ///     group.work("manifest", async || value.await.unwrap()),
-    ///     group.work("manifest", async || "unused"),
-    ///     async { publish.send("v1").unwrap() },
+    ///     group.work("manifest", async || Ok("unused")),
+    ///     async { publish.send(Err("transient")).unwrap() },
     /// );
-    /// assert_eq!(first, "v1");
-    /// assert_eq!(second, "v1");
+    /// assert_eq!(first, Err("transient"));
+    /// assert_eq!(second, Err("transient"));
     ///
-    /// assert_eq!(group.work("manifest", async || "v2").await, "v2");
+    /// assert_eq!(group.work("manifest", async || Ok("v2")).await, Ok("v2"));
     /// # }
     /// ```
     pub async fn work<F>(&self, key: K, func: F) -> V
@@ -161,8 +163,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error from this call's `func` only to this caller. Errors are not stored or
-    /// shared; another caller waiting on the entry may run its own `func`.
+    /// Only the caller whose `func` returns an error receives it. Another caller waiting on the
+    /// entry may run its own `func`. To share errors as well, use [`work`](Self::work) with
+    /// `Result<T, E>` as the value.
     ///
     /// # Cancellation
     ///
