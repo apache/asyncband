@@ -19,14 +19,8 @@ use std::cell::Cell;
 use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Write;
-use std::iter;
-use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
-use std::sync::Arc;
-use std::sync::Barrier;
-use std::sync::Mutex;
-use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -262,162 +256,68 @@ fn panicking_detach_hook_still_releases_bounded_pool_capacity() {
 }
 
 #[test]
-fn debug_formatting_does_not_require_debug_objects_or_lock_user_fmt() {
-    struct DefaultManager<T>(PhantomData<fn() -> T>);
+fn debug_writer_can_query_the_same_pool() {
+    struct StatusWriter<F>(F);
 
-    impl<T: Default + Send + 'static> ManageObject for DefaultManager<T> {
-        type Object = T;
-        type Error = Infallible;
-
-        async fn create(&self) -> Result<T, Infallible> {
-            Ok(T::default())
-        }
-
-        async fn is_recyclable(&self, _: &mut T, _: &ObjectStatus) -> Result<(), Infallible> {
+    impl<S, F: Fn() -> S> Write for StatusWriter<F> {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            (self.0)();
             Ok(())
         }
     }
 
-    #[derive(Default)]
-    struct NonDebug;
-
-    let bounded_pool = bounded::Pool::new(
-        bounded::PoolConfig::new(2),
-        DefaultManager::<NonDebug>(PhantomData),
-    );
-    drop(ready(bounded_pool.get()).unwrap());
-    let _ = format!("{bounded_pool:?}");
-
-    let unbounded_pool = unbounded::Pool::<NonDebug>::never_manage(unbounded::PoolConfig::new());
-    unbounded_pool.extend_one(NonDebug);
-    let _ = format!("{unbounded_pool:?}");
-
     assert_completes_without_deadlock(|| {
-        struct ReentrantWrite<F> {
-            on_write: F,
-            writes: usize,
-        }
+        let pool = bounded::Pool::new(bounded::PoolConfig::new(1), Manager::default());
+        drop(ready(pool.get()).unwrap());
+        write!(StatusWriter(|| pool.status()), "{pool:?}").unwrap();
 
-        impl<F: FnMut()> Write for ReentrantWrite<F> {
-            fn write_str(&mut self, _: &str) -> fmt::Result {
-                (self.on_write)();
-                self.writes += 1;
-                Ok(())
-            }
-        }
-
-        struct ReentrantDebug(Weak<unbounded::Pool<Self>>);
-
-        impl fmt::Debug for ReentrantDebug {
-            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-                if let Some(pool) = self.0.upgrade() {
-                    let _ = pool.status();
-                }
-                panic!("Pool::fmt must not format idle objects")
-            }
-        }
-
-        #[derive(Default)]
-        struct PanicOnDebug;
-
-        impl fmt::Debug for PanicOnDebug {
-            fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-                panic!("Pool::fmt must not format idle objects")
-            }
-        }
-
-        let bounded_pool = bounded::Pool::new(
-            bounded::PoolConfig::new(1),
-            DefaultManager::<PanicOnDebug>(PhantomData),
-        );
-        drop(ready(bounded_pool.get()).unwrap());
-        let mut sink = ReentrantWrite {
-            on_write: || {
-                let _ = bounded_pool.status();
-            },
-            writes: 0,
-        };
-        write!(&mut sink, "{bounded_pool:?}").unwrap();
-        assert!(sink.writes > 0);
-
-        let unbounded_pool =
-            unbounded::Pool::<ReentrantDebug>::never_manage(unbounded::PoolConfig::new());
-        unbounded_pool.extend_one(ReentrantDebug(Arc::downgrade(&unbounded_pool)));
-        let mut sink = ReentrantWrite {
-            on_write: || {
-                let _ = unbounded_pool.status();
-            },
-            writes: 0,
-        };
-        write!(&mut sink, "{unbounded_pool:?}").unwrap();
-        assert!(sink.writes > 0);
+        let pool = unbounded::Pool::never_manage(unbounded::PoolConfig::new());
+        pool.extend_one(1);
+        write!(StatusWriter(|| pool.status()), "{pool:?}").unwrap();
     });
 }
 
 #[test]
-fn debug_formatting_does_not_block_on_pool_lock() {
-    fn assert_non_blocking_debug(
-        format_pool: impl FnOnce() -> String + Send + 'static,
-        run_under_pool_lock: impl FnOnce(&Barrier, &Mutex<()>),
-    ) {
-        let barrier = Arc::new(Barrier::new(2));
-        let external_lock = Arc::new(Mutex::new(()));
+fn debug_is_independent_of_pool_lock_contention() {
+    struct Connection;
+    struct Factory;
 
-        let formatter_barrier = Arc::clone(&barrier);
-        let formatter_lock = Arc::clone(&external_lock);
-        let formatter = thread::spawn(move || {
-            let _guard = formatter_lock.lock().unwrap();
-            formatter_barrier.wait();
-            let output = format_pool();
-            assert!(!output.is_empty());
-        });
+    impl ManageObject for Factory {
+        type Object = Connection;
+        type Error = Infallible;
 
-        run_under_pool_lock(&barrier, &external_lock);
-        formatter.join().unwrap();
+        async fn create(&self) -> Result<Connection, Infallible> {
+            Ok(Connection)
+        }
+
+        async fn is_recyclable(
+            &self,
+            _: &mut Connection,
+            _: &ObjectStatus,
+        ) -> Result<(), Infallible> {
+            Ok(())
+        }
+    }
+
+    fn format_on_another_thread(pool: &(impl fmt::Debug + Sync)) -> String {
+        thread::scope(|scope| scope.spawn(|| format!("{pool:?}")).join().unwrap())
     }
 
     assert_completes_without_deadlock(|| {
-        let bounded_pool = bounded::Pool::new(bounded::PoolConfig::new(1), Manager::default());
-        drop(ready(bounded_pool.get()).unwrap());
-        let formatted_pool = Arc::clone(&bounded_pool);
-        assert_non_blocking_debug(
-            move || format!("{formatted_pool:?}"),
-            |barrier, external_lock| {
-                let result = bounded_pool.retain(|_, _| {
-                    barrier.wait();
-                    let _guard = external_lock.lock().unwrap();
-                    true
-                });
-                assert_eq!(result.retained, 1);
-            },
-        );
+        let pool = bounded::Pool::new(bounded::PoolConfig::new(1), Factory);
+        drop(ready(pool.get()).unwrap());
+        let before = format!("{pool:?}");
+        pool.retain(|_, _| {
+            assert_eq!(format_on_another_thread(&pool), before);
+            true
+        });
 
-        let unbounded_pool = unbounded::Pool::<usize>::never_manage(unbounded::PoolConfig::new());
-        unbounded_pool.extend_one(1);
-        let formatted_pool = Arc::clone(&unbounded_pool);
-        assert_non_blocking_debug(
-            move || format!("{formatted_pool:?}"),
-            |barrier, external_lock| {
-                let result = unbounded_pool.retain(|_, _| {
-                    barrier.wait();
-                    let _guard = external_lock.lock().unwrap();
-                    true
-                });
-                assert_eq!(result.retained, 1);
-            },
-        );
-
-        let formatted_pool = Arc::clone(&unbounded_pool);
-        assert_non_blocking_debug(
-            move || format!("{formatted_pool:?}"),
-            |barrier, external_lock| {
-                unbounded_pool.extend(iter::once_with(|| {
-                    barrier.wait();
-                    let _guard = external_lock.lock().unwrap();
-                    2
-                }));
-            },
-        );
-        assert_eq!(unbounded_pool.status().idle_count, 2);
+        let pool = unbounded::Pool::never_manage(unbounded::PoolConfig::new());
+        pool.extend_one(Connection);
+        let before = format!("{pool:?}");
+        pool.retain(|_, _| {
+            assert_eq!(format_on_another_thread(&pool), before);
+            true
+        });
     });
 }

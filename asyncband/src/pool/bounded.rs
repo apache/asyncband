@@ -157,6 +157,9 @@ pub struct PoolStatus {
 
 /// Generic runtime-agnostic object pool with a maximum size.
 ///
+/// `Debug` shows the configuration and available permits. Use [`Pool::status`] for a
+/// consistent snapshot of the total and idle object counts.
+///
 /// See the [module level documentation](self) for more.
 pub struct Pool<M: ManageObject> {
     max_size: usize,
@@ -172,18 +175,8 @@ impl<M: ManageObject> fmt::Debug for Pool<M> {
             queue_strategy: self.core.queue_strategy,
             recycle_cancelled_strategy: self.core.recycle_cancelled_strategy,
         };
-        let status = self.core.slots.try_lock().map(|slots| PoolStatus {
-            max_size: self.max_size,
-            current_size: slots.current_size(),
-            idle_count: slots.idle_count(),
-        });
-        let mut debug = f.debug_struct("Pool");
-        debug.field("config", &config);
-        match status {
-            Some(status) => debug.field("status", &status),
-            None => debug.field("status", &format_args!("<locked>")),
-        };
-        debug
+        f.debug_struct("Pool")
+            .field("config", &config)
             .field("available_permits", &self.permits.available_permits())
             .finish_non_exhaustive()
     }
