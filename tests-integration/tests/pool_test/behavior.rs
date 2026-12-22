@@ -124,17 +124,18 @@ fn manual_pool_accepts_a_local_factory_and_reuses_its_object() {
 }
 
 #[test]
-fn manual_pool_honors_fifo_and_lifo_order() {
+fn retain_preserves_fifo_and_lifo_order() {
     fn drain(strategy: QueueStrategy) -> Vec<usize> {
         let config = unbounded::PoolConfig::new().with_queue_strategy(strategy);
         let pool = unbounded::Pool::<usize>::never_manage(config);
-        pool.extend([1, 2, 3]);
+        pool.extend(0..6);
+        pool.retain(|object, _| *object % 2 != 0);
 
         (0..3).map(|_| pool.try_get().unwrap().detach()).collect()
     }
 
-    assert_eq!(drain(QueueStrategy::Fifo), [1, 2, 3]);
-    assert_eq!(drain(QueueStrategy::Lifo), [3, 2, 1]);
+    assert_eq!(drain(QueueStrategy::Fifo), [1, 3, 5]);
+    assert_eq!(drain(QueueStrategy::Lifo), [5, 3, 1]);
 }
 
 #[test]
