@@ -47,6 +47,7 @@ All significant changes to this project will be documented in this file.
 * Prevent deadlocks when a custom output writer reenters the same `Barrier`, `Latch`, `Phaser`, or `Semaphore` during `Debug` formatting.
 * Preserve cached `OnceMap` entries when a cancelled waiter cleans up concurrently with publication on weakly ordered architectures.
 * Prevent deadlocks when formatting `pool::bounded::Pool` and `pool::unbounded::Pool` with `Debug`. Pooled objects no longer need to implement `Debug`. Use `Pool::status` for object counts.
+* Prevent deadlocks when a predicate passed to `pool::bounded::Pool::retain` or `pool::unbounded::Pool::retain` reenters the pool on drop, including during panic unwinding.
 
 ## v0.8.1 (2026-11-30)
 

@@ -16,11 +16,13 @@
 // under the License.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt;
 use std::fmt::Write;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -136,25 +138,71 @@ fn manual_pool_honors_fifo_and_lifo_order() {
 }
 
 #[test]
+fn retain_drops_the_predicate_outside_the_lock_even_when_no_objects_are_idle() {
+    assert_completes_without_deadlock(|| {
+        let pool = bounded::Pool::new(bounded::PoolConfig::new(1), Manager::default());
+        let held = ready(pool.get()).unwrap();
+        let id = *held;
+
+        pool.retain(move |object, _| *object != *held);
+
+        assert_eq!(*ready(pool.get()).unwrap(), id);
+    });
+}
+
+#[test]
 fn retain_predicate_panic_preserves_pool_ownership() {
-    let pool = unbounded::Pool::<usize>::never_manage(unbounded::PoolConfig::default());
-    pool.extend([1, 2, 3, 4]);
+    assert_completes_without_deadlock(|| {
+        let pool = unbounded::Pool::never_manage(unbounded::PoolConfig::default());
+        pool.extend(0..=4);
+        let held = pool.try_get().unwrap();
 
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        pool.retain(|object, _status| {
-            assert_ne!(*object, 3, "predicate panic");
-            *object % 2 == 0
-        });
-    }));
-    assert!(result.is_err());
-    assert_eq!(pool.status().current_size, 4);
-    assert_eq!(pool.status().idle_count, 4);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.retain(move |object, _| {
+                assert_ne!(*object, 3, "predicate panic");
+                *object % 2 == *held % 2
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(pool.status().current_size, 5);
+        assert_eq!(pool.status().idle_count, 5);
 
-    let mut objects = (0..4)
-        .map(|_| pool.try_get().unwrap().detach())
-        .collect::<Vec<_>>();
-    objects.sort_unstable();
-    assert_eq!(objects, [1, 2, 3, 4]);
+        let mut objects = (0..5)
+            .map(|_| pool.try_get().unwrap().detach())
+            .collect::<Vec<_>>();
+        objects.sort_unstable();
+        assert_eq!(objects, [0, 1, 2, 3, 4]);
+    });
+}
+
+#[test]
+fn retain_drops_the_predicate_before_detachment_hooks() {
+    struct Registry<'a>(&'a Mutex<HashSet<usize>>);
+
+    impl ManageObject for Registry<'_> {
+        type Object = usize;
+        type Error = Infallible;
+
+        async fn create(&self) -> Result<usize, Infallible> {
+            Ok(7)
+        }
+
+        async fn is_recyclable(&self, _: &mut usize, _: &ObjectStatus) -> Result<(), Infallible> {
+            Ok(())
+        }
+
+        fn on_detached(&self, object: &mut usize) {
+            self.0.try_lock().unwrap().remove(object);
+        }
+    }
+
+    let expired = Mutex::new(HashSet::from([7]));
+    let pool = bounded::Pool::new(bounded::PoolConfig::new(1), Registry(&expired));
+    drop(ready(pool.get()).unwrap());
+
+    let ids = expired.lock().unwrap();
+    pool.retain(move |object, _| !ids.contains(object));
+    assert!(expired.lock().unwrap().is_empty());
 }
 
 #[test]

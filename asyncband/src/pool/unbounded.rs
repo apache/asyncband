@@ -395,8 +395,8 @@ impl<T, M: ManageObject<Object = T>> Pool<T, M> {
 
     /// Retains idle objects for which `f` returns `true`.
     ///
-    /// Checked-out objects are skipped and may return to the pool later. Detachment hooks run
-    /// after the lock is released.
+    /// Checked-out objects are skipped and may return to the pool later. The pool releases its
+    /// lock before dropping `f`, even if `f` panics. Detachment hooks run after `f` is dropped.
     ///
     /// # Returns
     ///
