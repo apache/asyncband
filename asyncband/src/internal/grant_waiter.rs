@@ -31,6 +31,18 @@ pub enum GrantWaiter {
 }
 
 impl WaitList<GrantWaiter> {
+    /// Consumes a detached grant and clears the reservation's waiter ID.
+    #[inline]
+    pub fn claim_grant(&mut self, id: &mut Option<WaiterId>) -> bool {
+        let Some(queued) = *id else { return false };
+        if matches!(self.waiter_mut(queued), GrantWaiter::Granted) {
+            self.remove_unlinked_waiter(queued);
+            *id = None;
+            return true;
+        }
+        false
+    }
+
     /// Registers an operation waiting for capacity or refreshes its waker without losing its place.
     #[inline]
     #[must_use = "drop the replaced waker after releasing the queue lock"]

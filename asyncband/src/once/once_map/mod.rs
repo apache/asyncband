@@ -21,7 +21,6 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::RandomState;
-use std::sync::Arc;
 
 use crate::internal::coalesce::EntryTable;
 
@@ -205,10 +204,6 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let mut entry = self.table.remove(key)?;
-        match Arc::get_mut(&mut entry) {
-            Some(unique) => unique.cell.take(),
-            None => entry.cell.get().cloned(),
-        }
+        self.table.remove(key)?.into_value()
     }
 }
