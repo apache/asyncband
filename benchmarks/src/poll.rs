@@ -49,12 +49,14 @@ pub fn bench_context() -> Context<'static> {
 }
 
 /// Polls `future` once, asserting that it resolves immediately to `Poll::Ready`.
+#[inline]
 pub fn poll_ready<F: Future>(future: F, context: &mut Context<'_>) -> F::Output {
     let mut future = pin!(future);
     poll_pinned_ready(future.as_mut(), context)
 }
 
 /// Polls a pinned `future` once, asserting that it resolves immediately to `Poll::Ready`.
+#[inline]
 pub fn poll_pinned_ready<F: Future>(
     mut future: Pin<&mut F>,
     context: &mut Context<'_>,

@@ -17,53 +17,38 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Wake;
 use std::task::Waker;
 
 pub fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
-#[cfg(any(feature = "once-map", feature = "singleflight"))]
-pub use self::key_with_drop::KeyWithDrop;
+#[derive(Default)]
+pub struct WakeCounter(AtomicUsize);
 
-#[cfg(any(feature = "once-map", feature = "singleflight"))]
-mod key_with_drop {
-    use std::borrow::Borrow;
-    use std::hash::Hash;
-    use std::hash::Hasher;
-
-    pub struct KeyWithDrop {
-        pub key: &'static str,
-        pub on_drop: Option<Box<dyn FnOnce()>>,
+impl WakeCounter {
+    pub fn new() -> (Waker, Arc<Self>) {
+        let counter = Arc::new(Self::default());
+        (Waker::from(counter.clone()), counter)
     }
 
-    impl PartialEq for KeyWithDrop {
-        fn eq(&self, other: &Self) -> bool {
-            self.key == other.key
-        }
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Wake for WakeCounter {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
     }
 
-    impl Eq for KeyWithDrop {}
-
-    impl Hash for KeyWithDrop {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            self.key.hash(state);
-        }
-    }
-
-    impl Borrow<str> for KeyWithDrop {
-        fn borrow(&self) -> &str {
-            self.key
-        }
-    }
-
-    impl Drop for KeyWithDrop {
-        fn drop(&mut self) {
-            if let Some(on_drop) = self.on_drop.take() {
-                on_drop();
-            }
-        }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
 }

@@ -16,21 +16,10 @@
 // under the License.
 
 use std::pin::pin;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-use std::task::Wake;
 use std::task::Waker;
 
 use super::*;
-
-struct WakeCounter(AtomicUsize);
-
-impl Wake for WakeCounter {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
+use crate::test_support::WakeCounter;
 
 fn poll_wait(wait: Pin<&mut impl Future<Output = BarrierWaitResult>>, waker: &Waker) -> Poll<bool> {
     wait.poll(&mut Context::from_waker(waker))
@@ -43,8 +32,7 @@ fn a_woken_follower_across_wraparound_preserves_the_next_generation() {
         let barrier = Barrier::new(2);
         barrier.state.lock().generation = u64::MAX;
         let noop = Waker::noop();
-        let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
-        let waker = Waker::from(counter.clone());
+        let (waker, counter) = WakeCounter::new();
 
         let mut old = Box::pin(barrier.wait());
         assert_eq!(poll_wait(old.as_mut(), noop), Poll::Pending);
@@ -60,7 +48,7 @@ fn a_woken_follower_across_wraparound_preserves_the_next_generation() {
         drop(old);
 
         assert_eq!(poll_wait(pin!(barrier.wait()), noop), Poll::Ready(true));
-        assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+        assert_eq!(counter.count(), 1);
         assert_eq!(poll_wait(next.as_mut(), &waker), Poll::Ready(false));
     }
 }

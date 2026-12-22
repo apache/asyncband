@@ -65,6 +65,10 @@ impl WakeCounter {
         self.0.load(Ordering::Relaxed)
     }
 
+    pub fn live_wakers(this: &Arc<Self>) -> usize {
+        Arc::strong_count(this) - 1
+    }
+
     pub fn take(&self) -> usize {
         self.0.swap(0, Ordering::Relaxed)
     }

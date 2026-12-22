@@ -16,15 +16,26 @@
 // under the License.
 
 use std::borrow::Borrow;
+use std::cell::Cell;
+use std::future::pending;
 use std::hash::BuildHasherDefault;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::pin::pin;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
+use std::thread;
 
 use asyncband::once::OnceMap;
 use tests_integration::poll_once;
+use tests_integration::poll_with;
+use tests_integration::waker_on_drop;
 use tokio::sync::oneshot;
 
 #[tokio::test]
@@ -294,32 +305,198 @@ async fn entries_with_colliding_hashes_remain_independent() {
     }
 }
 
+#[test]
+fn abandoned_compute_drops_key_and_allows_retry() {
+    let map = OnceMap::new();
+    let key: Rc<str> = Rc::from("key");
+
+    let failed = map.try_compute(Rc::clone(&key), async || Err("failed"));
+    assert_eq!(poll_once(pin!(failed)), Poll::Ready(Err("failed")));
+    assert_eq!(Rc::strong_count(&key), 1);
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = poll_once(pin!(
+            map.compute(Rc::clone(&key), async || panic!("aborted"))
+        ));
+    }));
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"aborted"));
+    assert_eq!(Rc::strong_count(&key), 1);
+
+    let mut cancelled = Box::pin(map.compute(Rc::clone(&key), async || pending().await));
+    assert!(poll_once(cancelled.as_mut()).is_pending());
+    assert_eq!(Rc::strong_count(&key), 2);
+    drop(cancelled);
+    assert_eq!(Rc::strong_count(&key), 1);
+
+    assert_eq!(
+        poll_once(pin!(map.compute(Rc::clone(&key), async || 1))),
+        Poll::Ready(1)
+    );
+    map.discard("key");
+
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut leader = pin!(map.try_compute(Rc::clone(&key), async || {
+        release_rx.await.unwrap();
+        Err("failed")
+    }));
+    let mut retry = pin!(map.compute(Rc::from("key"), async || 2));
+    assert!(poll_once(leader.as_mut()).is_pending());
+    assert!(poll_once(retry.as_mut()).is_pending());
+    release_tx.send(()).unwrap();
+    assert_eq!(poll_once(leader.as_mut()), Poll::Ready(Err("failed")));
+    assert_eq!(Rc::strong_count(&key), 2);
+    assert_eq!(poll_once(retry.as_mut()), Poll::Ready(2));
+    assert_eq!(map.get("key"), Some(2));
+}
+
+#[test]
+fn pending_computation_does_not_block_another_key() {
+    let map = OnceMap::new();
+    let mut first = pin!(map.compute("pending", async || pending().await));
+    assert!(poll_once(first.as_mut()).is_pending());
+    assert_eq!(
+        poll_once(pin!(map.compute("ready", async || 1))),
+        Poll::Ready(1)
+    );
+}
+
+#[test]
+fn duplicate_key_panic_drops_cached_value_clone() {
+    struct KeyWithDrop {
+        key: &'static str,
+        on_drop: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl PartialEq for KeyWithDrop {
+        fn eq(&self, other: &Self) -> bool {
+            self.key == other.key
+        }
+    }
+
+    impl Eq for KeyWithDrop {}
+
+    impl Hash for KeyWithDrop {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.key.hash(state);
+        }
+    }
+
+    impl Borrow<str> for KeyWithDrop {
+        fn borrow(&self) -> &str {
+            self.key
+        }
+    }
+
+    impl Drop for KeyWithDrop {
+        fn drop(&mut self) {
+            if let Some(on_drop) = self.on_drop.take() {
+                on_drop();
+            }
+        }
+    }
+
+    let map = Rc::new(OnceMap::new());
+    let value = Arc::new(());
+    assert!(
+        poll_once(pin!(map.compute(
+            KeyWithDrop {
+                key: "key",
+                on_drop: None
+            },
+            async || Arc::clone(&value),
+        )))
+        .is_ready()
+    );
+    let dropping_map = Rc::clone(&map);
+    let key = KeyWithDrop {
+        key: "key",
+        on_drop: Some(Box::new(move || {
+            dropping_map.discard("key");
+            panic!("duplicate key destructor");
+        })),
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = poll_once(pin!(map.compute(key, async || Arc::clone(&value))));
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"duplicate key destructor")
+    );
+    assert!(map.get("key").is_none());
+    assert_eq!(Arc::strong_count(&value), 1);
+}
+
 #[tokio::test]
-async fn entries_with_a_long_common_hash_prefix_remain_accessible() {
-    #[derive(Default)]
-    struct UpperBitsHasher(u64);
+async fn remove_clones_only_while_another_caller_holds_the_entry() {
+    struct CountClones<'a>(&'a Cell<usize>);
 
-    impl Hasher for UpperBitsHasher {
-        fn finish(&self) -> u64 {
-            self.0 << 32
-        }
-
-        fn write(&mut self, bytes: &[u8]) {
-            self.0 = bytes
-                .iter()
-                .fold(0, |hash, byte| hash.rotate_left(8) ^ u64::from(*byte));
-        }
-
-        fn write_usize(&mut self, value: usize) {
-            self.0 = value as u64;
+    impl Clone for CountClones<'_> {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0)
         }
     }
 
-    let map = OnceMap::with_hasher(BuildHasherDefault::<UpperBitsHasher>::default());
+    let clones = Cell::new(0);
+    let map = OnceMap::new();
+    map.compute("unique", async || (1, CountClones(&clones)))
+        .await;
+
+    clones.set(0);
+    assert_eq!(map.remove("unique").unwrap().0, 1);
+    assert_eq!(clones.get(), 0);
+
+    let (release_tx, release_rx) = oneshot::channel();
+    let first = map.compute("shared", async || {
+        release_rx.await.unwrap();
+        (2, CountClones(&clones))
+    });
+    let waiter = map.compute("shared", async || unreachable!());
+    tokio::pin!(first);
+    tokio::pin!(waiter);
+    assert!(poll_once(first.as_mut()).is_pending());
+    assert!(poll_once(waiter.as_mut()).is_pending());
+
+    release_tx.send(()).unwrap();
+    first.await;
+
+    clones.set(0);
+    assert_eq!(map.remove("shared").unwrap().0, 2);
+    assert_eq!(clones.get(), 1);
+    assert_eq!(waiter.await.0, 2);
+}
+
+#[test]
+fn cancelled_waiter_racing_with_completion_keeps_cached_entry() {
+    let map = OnceMap::new();
+
     for key in 0..32 {
-        assert_eq!(map.compute(key, async move || key).await, key);
-    }
-    for key in 0..32 {
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut leader = pin!(map.compute(key, async || release_rx.await.unwrap()));
+        assert!(poll_once(leader.as_mut()).is_pending());
+
+        let published = Arc::new(AtomicBool::new(false));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut waiter = pin!(map.compute(key, async || unreachable!()));
+                let published = Arc::clone(&published);
+                // Pause cancellation after unregistering the waiter, before orphan cleanup.
+                let waker = waker_on_drop(move || {
+                    release_tx.send(key).unwrap();
+                    while !published.load(Ordering::Relaxed) {
+                        thread::yield_now();
+                    }
+                });
+                assert!(poll_with(waiter.as_mut(), &waker).is_pending());
+            });
+
+            while poll_once(leader.as_mut()).is_pending() {
+                thread::yield_now();
+            }
+            // An acquire/release handoff here would hide a missing synchronization in the map.
+            published.store(true, Ordering::Relaxed);
+        });
+
         assert_eq!(map.get(&key), Some(key));
     }
 }

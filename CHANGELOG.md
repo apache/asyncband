@@ -23,15 +23,28 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+* Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
+
+### Improvements
+
+* Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
+* Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.
+
 ### Performance improvements
 
 * Shrink `mpsc::BoundedSender::{send, reserve}` and `mpsc::BoundedReceiver::recv` futures, make them `Unpin`, and speed up `mpsc::bounded` across single- and multi-producer sends, receives, reservation roundtrips, and backpressure handoffs and cancellations; capacity-1 task handoffs are roughly unchanged, and each channel uses more baseline and per-slot memory.
-* Shrink `broadcast::mpmc::UnboundedReceiver::{recv, recv_cloned}` futures, make them `Unpin`, and speed up `broadcast::mpmc::unbounded` publishing, shared and cloned receiving, zero-receiver discards, empty probes, and waiting receiver deliveries and cancellations across single- and multi-subscriber workloads; active channels retain more memory per channel even at low backlog, and dropping a lagging receiver while other subscriptions remain active scales with its unread messages.
+* Shrink `broadcast::mpmc::UnboundedReceiver::{recv, recv_cloned}` futures and make them `Unpin`. Speed up `broadcast::mpmc::unbounded` publishing with one or multiple producers, shared and cloned receiving, zero-receiver discards, empty probes, and waiting receiver deliveries and cancellations across single- and multi-subscriber workloads. Active channels retain more memory even at low backlog, and repeatedly subscribing and dropping receivers on an idle channel can be slower. Dropping a lagging receiver while other subscriptions remain active scales with its unread messages.
+* Speed up `mpmc::bounded` when multiple producers and consumers compete, and `spmc::bounded` when multiple receivers compete. Some single-producer MPMC workloads, full-queue handoffs, and capacity-one operations can be slower. Sender and receiver handles take more space. Queues that preallocate message storage at creation also use more baseline memory. They retain that storage until the last handle drops, increasing costs for short-lived or sparsely used channels. The smallest and very large queues allocate message storage lazily.
+* Avoid cloning the stored value in `OnceMap::remove` when no other caller still holds a reference to the evicted entry; shared entries continue to clone on removal.
+* Avoid cloning the completed value in `singleflight::Group::{work, try_work}` when no other caller still holds a reference to the completed entry; coalesced callers sharing an entry continue to clone.
 
 ### Bug fixes
 
 * Saturate `pool::ObjectStatus::recycle_count` at `usize::MAX` instead of overflowing during checkout.
 * Prevent deadlocks when a custom output writer reenters the same `Barrier`, `Latch`, `Phaser`, or `Semaphore` during `Debug` formatting.
+* Preserve cached `OnceMap` entries when a cancelled waiter cleans up concurrently with publication on weakly ordered architectures.
 * Format `pool::bounded::Pool` and `pool::unbounded::Pool` with `Debug` without requiring `Debug` on pooled objects or formatting idle objects while holding internal locks.
 
 ## v0.8.1 (2026-11-30)

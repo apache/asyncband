@@ -22,6 +22,7 @@ use std::future::Ready;
 use std::marker::PhantomPinned;
 use std::panic::RefUnwindSafe;
 use std::panic::UnwindSafe;
+use std::rc::Rc;
 
 use asyncband::barrier::Barrier;
 use asyncband::broadcast;
@@ -34,6 +35,7 @@ use asyncband::mpmc;
 use asyncband::mpsc;
 use asyncband::mutex::Mutex;
 use asyncband::mutex::MutexGuard;
+use asyncband::mutex::OwnedMappedMutexGuard;
 use asyncband::once::LazyCell;
 use asyncband::once::Once;
 use asyncband::once::OnceCell;
@@ -109,11 +111,13 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<WaitGroup>();
     assert_send_and_sync::<Mutex<i64>>();
     assert_send_and_sync::<MutexGuard<'_, i64>>();
+    assert_send_and_sync::<OwnedMappedMutexGuard<Cell<u8>, u8>>();
     assert_send_and_sync::<RwLock<i64>>();
     assert_send_and_sync::<UpgradableRwLock<i64>>();
     assert_send_and_sync::<RwLockUpgradableReadGuard<'_, i64>>();
     assert_send_and_sync::<OwnedRwLockReadGuard<i64>>();
     assert_send_and_sync::<RwLockReadGuard<'_, i64>>();
+    assert_send_and_sync::<RwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send_and_sync::<RwLockWriteGuard<'_, i64>>();
     assert_send_and_sync::<broadcast::mpmc::UnboundedSender<i64>>();
     assert_send_and_sync::<broadcast::mpmc::UnboundedReceiver<i64>>();
@@ -125,6 +129,7 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<broadcast::mpmc::TrySendError<i64>>();
     assert_send_and_sync::<oneshot::SendError<i64>>();
     assert_send_and_sync::<oneshot::Sender<i64>>();
+    assert_send_and_sync::<oneshot::Sender<Cell<u8>>>();
     assert_send_and_sync::<Closed>();
     assert_send_and_sync::<Phaser>();
     assert_send_and_sync::<PhaserParticipant>();
@@ -183,7 +188,6 @@ fn movable_public_types_are_send() {
     fn assert_send_value<T: Send>(_: T) {}
 
     assert_send::<UpgradableRwLock<Cell<u8>>>();
-    assert_send::<RwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send::<MappedRwLockReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_send::<MappedRwLockWriteGuard<'_, Cell<u8>>>();
     assert_send::<OwnedMappedRwLockWriteGuard<(), Cell<u8>>>();
@@ -278,6 +282,15 @@ fn movable_public_types_are_send() {
     let unbounded_pool =
         pool::unbounded::Pool::new(pool::unbounded::PoolConfig::new(), CellPoolManager);
     assert_send_value(unbounded_pool.get());
+}
+
+#[test]
+fn shared_public_types_are_sync() {
+    fn assert_sync<T: Sync>() {}
+
+    assert_sync::<oneshot::Sender<Rc<u8>>>();
+    assert_sync::<MappedRwLockWriteGuard<'_, std::sync::MutexGuard<'static, ()>>>();
+    assert_sync::<OwnedMappedMutexGuard<i32, std::sync::MutexGuard<'static, ()>>>();
 }
 
 #[test]

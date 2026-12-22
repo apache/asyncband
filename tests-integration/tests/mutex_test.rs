@@ -235,3 +235,43 @@ fn guard_mutex_returns_underlying_lock_without_shadowing_deref() {
     drop(owned);
     assert_eq!(&*owned_lock.try_lock().unwrap(), &[1, 2, 3]);
 }
+
+#[test]
+fn mapped_mutex_guards_preserve_lock_ownership() {
+    let mutex = Mutex::new((vec![1, 2], 3));
+    let guard = mutex.try_lock().unwrap();
+    let mapped = MutexGuard::map(guard, |value| &mut value.0);
+    let mut mapped = MappedMutexGuard::map(mapped, |values| &mut values[1]);
+    assert!(mutex.try_lock().is_none());
+    *mapped = 4;
+    drop(mapped);
+    assert_eq!(mutex.into_inner(), (vec![1, 4], 3));
+
+    for fallible_projection in [false, true] {
+        let mutex = Arc::new(Mutex::new(Some(vec![5, 6])));
+        let weak = Arc::downgrade(&mutex);
+        let guard = mutex.clone().try_lock_owned().unwrap();
+        let mapped = if fallible_projection {
+            OwnedMutexGuard::filter_map(guard, Option::as_mut).unwrap()
+        } else {
+            OwnedMutexGuard::map(guard, |value| value.as_mut().unwrap())
+        };
+        let mut mapped = if fallible_projection {
+            let mapped =
+                OwnedMappedMutexGuard::filter_map(mapped, |values| values.get_mut(2)).unwrap_err();
+            assert!(mutex.try_lock().is_none());
+            OwnedMappedMutexGuard::filter_map(mapped, |values| values.first_mut()).unwrap()
+        } else {
+            OwnedMappedMutexGuard::map(mapped, |values| &mut values[0])
+        };
+        assert!(mutex.try_lock().is_none());
+        *mapped = 7;
+        drop(mapped);
+        let guard = mutex.try_lock().unwrap();
+        assert_eq!(guard.as_deref(), Some([7, 6].as_slice()));
+        drop(guard);
+
+        drop(mutex);
+        assert!(weak.upgrade().is_none());
+    }
+}

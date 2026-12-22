@@ -17,9 +17,12 @@
 
 //! Coalesce concurrent work that uses the same key.
 //!
-//! While work for a key is in flight, later callers wait and clone its successful value. A
-//! completed value is not cached: the entry is removed when the work succeeds, so a non-overlapping
-//! later call executes its own function.
+//! While work for a key is in flight, later callers wait for its successful value. Each caller
+//! moves the value out without cloning when no other caller still holds a reference to the
+//! completed entry. Otherwise, it returns a clone of the completed value.
+//!
+//! The entry is removed when the work succeeds, so a non-overlapping later call executes its
+//! own function.
 //!
 //! If the active call is cancelled or panics, a waiting caller may run its own function. `try_work`
 //! also lets a waiter retry after the active function returns an error. Use `OnceMap` instead when
@@ -31,11 +34,9 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::hash::Hash;
 use std::hash::RandomState;
+use std::sync::Arc;
 
 use crate::internal::coalesce::EntryTable;
-
-#[cfg(test)]
-mod tests;
 
 /// A namespace that coalesces concurrent work by key.
 ///
@@ -88,7 +89,10 @@ where
         }
     }
 
-    /// Returns a clone of the shared computation's value for `key`.
+    /// Returns the shared computation's value for `key`.
+    ///
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// completed entry. Otherwise, returns a clone of the completed value.
     ///
     /// Callers that join the same in-flight entry share its successful result. Once `func`
     /// completes successfully, the entry is removed so later calls can start new work.
@@ -180,7 +184,10 @@ where
         }
     }
 
-    /// Returns a clone of the shared computation's value for `key`.
+    /// Returns the shared computation's value for `key`.
+    ///
+    /// Moves the value out without cloning when no other caller still holds a reference to the
+    /// completed entry. Otherwise, returns a clone of the completed value.
     ///
     /// Callers that join the same in-flight entry share its successful result. Once `func`
     /// completes successfully, the entry is removed so later calls can start new work.
@@ -258,16 +265,28 @@ where
         F: AsyncFnOnce() -> Result<V, E>,
     {
         let guard = self.table.get_or_insert(key);
-        let entry = guard.entry();
-        Ok(entry
+        guard
+            .entry()
             .cell
             .get_or_try_init(async || {
                 let result = func().await?;
-                self.table.remove_if_current(entry);
+                self.table.remove_if_current(guard.entry());
                 Ok(result)
             })
-            .await?
-            .clone())
+            .await?;
+
+        let mut entry = guard.into_entry();
+        Ok(match Arc::get_mut(&mut entry) {
+            Some(unique) => unique
+                .cell
+                .take()
+                .expect("completed singleflight entry must contain a value"),
+            None => entry
+                .cell
+                .get()
+                .expect("completed singleflight entry must contain a value")
+                .clone(),
+        })
     }
 
     /// Detaches any in-flight entry for `key` from the group.
