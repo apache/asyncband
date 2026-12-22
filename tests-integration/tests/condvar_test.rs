@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use asyncband::condvar::Condvar;
 use asyncband::mutex::Mutex;
+use tests_integration::TestTask;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
@@ -253,29 +254,23 @@ fn wait_owned_reacquires_the_mutex() {
 fn cancelling_notified_wait_owned_after_mutex_grant_passes_notify_one() {
     let mutex = Arc::new(Mutex::new(()));
     let condvar = Condvar::new();
-    let (first_waker, first_wakes) = WakeCounter::new();
-    let (second_waker, second_wakes) = WakeCounter::new();
-
-    let mut first = Box::pin(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
-    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
-
-    let mut second = pin!(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
-    assert!(poll_with(second.as_mut(), &second_waker).is_pending());
+    let mut first = TestTask::new(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    assert!(first.poll().is_pending());
+    let mut second = TestTask::new(condvar.wait_owned(mutex.clone().try_lock_owned().unwrap()));
+    assert!(second.poll().is_pending());
 
     let held = mutex.clone().try_lock_owned().unwrap();
     condvar.notify_one();
-    assert_eq!(first_wakes.count(), 1);
-    assert_eq!(second_wakes.count(), 0);
-
-    // `first` advances into `mutex.lock_owned().await` holding `NotifyOneBaton`, then receives the
-    // mutex grant when `held` drops, but is cancelled before polling again.
-    assert!(poll_with(first.as_mut(), &first_waker).is_pending());
+    assert!(first.is_woken());
+    assert!(first.poll().is_pending());
     drop(held);
-    assert_eq!(first_wakes.count(), 2);
+    assert!(first.is_woken());
+    assert!(!second.is_woken());
 
+    // Cancel after the mutex grant but before the first task can claim the guard.
     drop(first);
-    assert_eq!(second_wakes.count(), 1);
-    drop(expect_ready(poll_with(second.as_mut(), &second_waker)));
+    assert!(second.is_woken());
+    drop(expect_ready(second.poll()));
 }
 
 #[test]
