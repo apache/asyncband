@@ -31,11 +31,9 @@ use crate::internal::waker_batch::WakerBatch;
 /// An exclusive handle to one waker slot in a [`WakerSet`].
 ///
 /// Removing the registration, calling [`WakerSet::take_all`], or replacing the set invalidates it.
-#[derive(Debug)]
 pub struct WakerToken(SlotId);
 
 /// Cancellable waker storage without an implicit lifecycle or generation.
-#[derive(Debug)]
 pub struct WakerSet {
     wakers: Arena<Waker>,
 }

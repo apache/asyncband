@@ -80,7 +80,6 @@ pub struct Condvar {
     waiters: Mutex<WaitList<WaitState>>,
 }
 
-#[derive(Debug)]
 enum WaitState {
     Waiting(Waker),
     NotifiedOne,

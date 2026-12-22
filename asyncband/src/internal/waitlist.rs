@@ -19,7 +19,6 @@ use crate::internal::arena::Arena;
 use crate::internal::arena::SlotId;
 
 /// A linked waiter queue whose detached nodes remain addressable until removal.
-#[derive(Debug)]
 pub struct WaitList<T> {
     head: Option<WaiterId>,
     tail: Option<WaiterId>,
@@ -39,14 +38,13 @@ impl WaiterId {
     }
 }
 
-#[derive(Debug)]
 struct Node<T> {
     /// `None` marks a node that has been detached but not yet removed.
     links: Option<Links>,
     value: T,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct Links {
     prev: Option<WaiterId>,
     next: Option<WaiterId>,

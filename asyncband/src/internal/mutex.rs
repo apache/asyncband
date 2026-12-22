@@ -15,18 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::fmt;
 use std::sync;
 use std::sync::PoisonError;
 use std::sync::TryLockError;
 
 pub struct Mutex<T: ?Sized>(sync::Mutex<T>);
-
-impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 impl<T> Mutex<T> {
     pub const fn new(t: T) -> Self {

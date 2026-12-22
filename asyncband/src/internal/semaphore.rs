@@ -24,7 +24,6 @@
 // Upstream source:
 // https://github.com/tokio-rs/tokio/blob/bb9d57017e100985f86d8ca41ac105ee9140423e/tokio/src/sync/batch_semaphore.rs
 
-use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::MutexGuard;
@@ -50,14 +49,6 @@ pub struct Semaphore {
     /// lock-free attempt. This is a performance hint; stale reads do not affect correctness.
     contention_detected: AtomicBool,
     waiters: Mutex<WaitList<WaitNode>>,
-}
-
-impl fmt::Debug for Semaphore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Semaphore")
-            .field("available_permits", &self.available_permits())
-            .finish_non_exhaustive()
-    }
 }
 
 struct WaitNode {
@@ -272,7 +263,6 @@ impl Semaphore {
     }
 }
 
-#[derive(Debug)]
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Acquire<'a> {
     requested_permits: usize,
