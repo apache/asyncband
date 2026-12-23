@@ -89,15 +89,68 @@ jobs:
             | gzip -n -9 > "${RUNNER_TEMP}/source/${source}.tar.gz"
           cd "${RUNNER_TEMP}/source"
           shasum -a 512 "${source}.tar.gz" > "${source}.tar.gz.sha512"
-          echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "archive=${source}.tar.gz" >> "${GITHUB_OUTPUT}"
+          {
+            echo "commit=${commit}"
+            echo "version=${version}"
+            echo "archive=${source}.tar.gz"
+          } >> "${GITHUB_OUTPUT}"
           {
             echo "Source ref: ${GITHUB_REF}"
             echo "Source commit: ${commit}"
             echo
             cat "${source}.tar.gz.sha512"
           } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Install cargo-cyclonedx
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          tool=cargo-cyclonedx-x86_64-unknown-linux-gnu
+          curl -fsSL --retry 3 -o "${tool}.tar.xz" \
+            "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.10/${tool}.tar.xz"
+          echo "2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f  ${tool}.tar.xz" | sha256sum --check -
+          tar -xJf "${tool}.tar.xz" "${tool}/cargo-cyclonedx"
+          echo "${PWD}/${tool}" >> "${GITHUB_PATH}"
+      - name: Generate the Cargo dependency SBOM
+        env:
+          ARCHIVE: ${{ steps.source.outputs.archive }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "${SOURCE_COMMIT}")"
+          export SOURCE_DATE_EPOCH
+          bundle="${RUNNER_TEMP}/source"
+          tar -xzf "${bundle}/${ARCHIVE}" -C "${RUNNER_TEMP}"
+          cd "${RUNNER_TEMP}/${ARCHIVE%.tar.gz}"
+          cargo --version
+          jq --version
+          cargo cyclonedx --manifest-path asyncband/Cargo.toml --format json --spec-version 1.7 --all-features --target all
+          cmp Cargo.lock "${GITHUB_WORKSPACE}/Cargo.lock"
+
+          # The crate and its nested library target use checkout-specific file URLs.
+          # Keep the crate as the graph root and identify the release by commit.
+          jq -eS --arg commit "${SOURCE_COMMIT}" '
+            .metadata.component["bom-ref"] as $old
+            | ("pkg:cargo/asyncband@" + .metadata.component.version) as $id
+            | .metadata.lifecycles = [{phase: "pre-build"}]
+            | .metadata.authors = [{name: "Apache Asyncband", email: "dev@asyncband.apache.org"}]
+            | .metadata.supplier = {name: "The Apache Software Foundation", url: ["https://www.apache.org/"]}
+            | .metadata.component |= (del(.components) | .["bom-ref"] = $id | .purl = $id)
+            | (.dependencies[] | select(.ref == $old).ref) = $id
+            | (.metadata.component.externalReferences[] | select(.type == "vcs").url) = "https://github.com/apache/asyncband/tree/\($commit)"
+            | .metadata.component.externalReferences += [{
+                type: "license", url: "https://github.com/apache/asyncband/blob/\($commit)/LICENSE",
+                comment: "See LICENSE for incorporated source outside this Cargo inventory."
+              }]
+            | .metadata.properties += [{
+                name: "apache:asyncband:scope",
+                value: "Normal and build dependencies of asyncband across all features and targets. Excludes dev-dependencies and other workspace members."
+              }]
+            | (.components[]? | select(.["bom-ref"] | startswith("registry+https://github.com/rust-lang/crates.io-index#")).supplier)
+                = {name: "crates.io", url: ["https://crates.io/"]}
+            | if (tostring | contains("file://")) then error("Local reference in SBOM") else . end
+          ' asyncband/asyncband.cdx.json > "${bundle}/${ARCHIVE}.cdx.json"
+          cd "${bundle}"
+          shasum -a 512 "${ARCHIVE}.cdx.json" | tee "${ARCHIVE}.cdx.json.sha512" >> "${GITHUB_STEP_SUMMARY}"
       - id: bundle
         if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'apache/asyncband' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -148,11 +201,13 @@ jobs:
             exit 1
           fi
           cd "${RUNNER_TEMP}/source"
-          shasum -a 512 --check "${ARCHIVE}.sha512"
-          gpg --batch --armor --detach-sign --local-user "${SIGNING_FINGERPRINT}" "${ARCHIVE}"
-          gpg --batch --status-fd 1 --verify "${ARCHIVE}.asc" "${ARCHIVE}" \
-            | awk -v fingerprint="${SIGNING_FINGERPRINT}" \
-              '$2 == "VALIDSIG" && ($3 == fingerprint || $NF == fingerprint) { valid = 1 } END { exit !valid }'
+          shasum -a 512 --check "${ARCHIVE}.sha512" "${ARCHIVE}.cdx.json.sha512"
+          for artifact in "${ARCHIVE}" "${ARCHIVE}.cdx.json"; do
+            gpg --batch --armor --detach-sign --local-user "${SIGNING_FINGERPRINT}" "${artifact}"
+            gpg --batch --status-fd 1 --verify "${artifact}.asc" "${artifact}" \
+              | awk -v fingerprint="${SIGNING_FINGERPRINT}" \
+                '$2 == "VALIDSIG" && ($3 == fingerprint || $NF == fingerprint) { valid = 1 } END { exit !valid }'
+          done
       - name: Upload to ATR compose
         uses: apache/tooling-actions/upload-to-atr@d2badc71f7908ccb4ec94fe2f64b2f85f061b5a2
         with:
@@ -168,8 +223,8 @@ jobs:
           {
             echo "Uploaded RC tag ${GITHUB_REF_NAME} (${SOURCE_COMMIT}) to ATR project asyncband, version ${VERSION}."
             echo
-            cat "${RUNNER_TEMP}/source/${ARCHIVE}.sha512"
+            cat "${RUNNER_TEMP}/source/${ARCHIVE}.sha512" "${RUNNER_TEMP}/source/${ARCHIVE}.cdx.json.sha512"
             echo
             echo "Inspect ATR checks and record the candidate URL and revision before starting a vote."
-            echo "Inspect ATR before rerunning this job after an upload failure; it reuses the source archive and signs it again."
+            echo "Inspect ATR before retrying an upload. This job signs the same archive and SBOM again."
           } >> "${GITHUB_STEP_SUMMARY}"
