@@ -23,14 +23,9 @@ use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 use crate::internal::waker_batch::WakerBatch;
 
-/// Notification state for an operation waiting in a [`WaitList`].
+/// A notification wakes the task to retry without reserving a value or queue slot.
 ///
-/// Each primitive defines what a notification grants. In channels it only wakes the waiting task to
-/// retry; it does not reserve a value or queue slot. In `AutoResetEvent` it assigns a signal to the
-/// wait, which owns that signal until it completes or is cancelled.
-///
-/// The future retains its waiter ID so it can reclaim the detached node when polled again or
-/// dropped.
+/// The future retains its waiter ID to reclaim the detached node on the next poll or drop.
 pub enum RetryWaiter {
     Waiting(Waker),
     Notified,
@@ -62,9 +57,7 @@ impl WaitList<RetryWaiter> {
 
     /// Registers a pending operation's waker or refreshes an existing registration.
     ///
-    /// If the future finds no value or slot after notification, its waiter rejoins the queue. Use
-    /// this only where notification means retry: rejoining discards anything the notification
-    /// assigned to the waiter, such as an `AutoResetEvent` signal.
+    /// A notified waiter rejoins the back of the queue if the retry cannot proceed.
     #[must_use = "drop the replaced waker after releasing the queue lock"]
     pub fn register(&mut self, id: &mut Option<WaiterId>, current: &Waker) -> Option<Waker> {
         if let Some(queued) = *id {

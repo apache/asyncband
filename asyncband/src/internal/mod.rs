@@ -54,7 +54,9 @@ pub mod cache_padded;
 #[allow(dead_code)]
 pub mod coalesce;
 
-#[cfg(any(feature = "mpmc", feature = "mpsc"))]
+#[cfg(any(feature = "event", feature = "mpmc", feature = "mpsc"))]
+// Only channels drain waiting senders when the receiver side closes.
+#[allow(dead_code)]
 pub mod grant_waiter;
 
 #[cfg(any(
@@ -101,13 +103,8 @@ pub mod once_cell;
 #[allow(dead_code)]
 pub mod once_state;
 
-#[cfg(any(
-    feature = "broadcast",
-    feature = "event",
-    feature = "mpmc",
-    feature = "spmc",
-))]
-// Channel families and AutoResetEvent use different subsets of single- and batch-wakeup helpers.
+#[cfg(any(feature = "broadcast", feature = "mpmc", feature = "spmc"))]
+// Channel families use different subsets of single- and batch-wakeup helpers.
 #[allow(dead_code)]
 pub mod retry_waiter;
 

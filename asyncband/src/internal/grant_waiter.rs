@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! FIFO capacity-grant waiter state shared by bounded channels.
+//! FIFO grants for bounded channel capacity and `AutoResetEvent` signals.
 
 use std::mem;
 use std::task::Waker;
@@ -24,14 +24,14 @@ use crate::internal::update_waker;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
 
-/// A grant assigns capacity to a detached waiter node until its future claims or releases it.
+/// A detached waiter owns its grant until its future claims it or is cancelled.
 pub enum GrantWaiter {
     Waiting(Waker),
     Granted,
 }
 
 impl WaitList<GrantWaiter> {
-    /// Consumes a detached grant and clears the reservation's waiter ID.
+    /// Claims an assigned grant and clears the waiter ID.
     #[inline]
     pub fn claim_grant(&mut self, id: &mut Option<WaiterId>) -> bool {
         let Some(queued) = *id else { return false };
@@ -43,7 +43,7 @@ impl WaitList<GrantWaiter> {
         false
     }
 
-    /// Registers an operation waiting for capacity or refreshes its waker without losing its place.
+    /// Queues a waiter or refreshes its waker without losing its place.
     #[inline]
     #[must_use = "drop the replaced waker after releasing the queue lock"]
     pub fn register_waiter(&mut self, id: &mut Option<WaiterId>, current: &Waker) -> Option<Waker> {
@@ -57,6 +57,7 @@ impl WaitList<GrantWaiter> {
         None
     }
 
+    /// Assigns a grant to the first waiting operation and returns its waker.
     #[inline]
     pub fn grant_one(&mut self) -> Option<Waker> {
         let (_, waiter) = self.unlink_first_waiter()?;
@@ -66,6 +67,7 @@ impl WaitList<GrantWaiter> {
         Some(waker)
     }
 
+    /// Removes the first waiting operation without assigning a grant.
     #[inline]
     pub fn take_waiting_waker(&mut self) -> Option<Waker> {
         let (id, _) = self.unlink_first_waiter()?;
