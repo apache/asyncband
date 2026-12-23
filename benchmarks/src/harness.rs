@@ -134,10 +134,6 @@ impl Runner {
             self.options.rounds.map_or(rounds, NonZeroUsize::get)
         };
         assert!(
-            threads > 0 && rounds >= threads,
-            "{name}: need at least one round per worker"
-        );
-        assert!(
             !implementations.is_empty(),
             "{name}: missing reference implementation"
         );
@@ -154,6 +150,10 @@ impl Runner {
             println!("{name}  {rounds} rounds  [{}]", names.join(", "));
             return;
         }
+        assert!(
+            threads > 0 && rounds >= threads,
+            "{name}: need at least one round per worker"
+        );
         if self.options.test {
             for (label, workload) in implementations {
                 let elapsed = Cell::new(None);
@@ -442,6 +442,28 @@ mod tests {
             }),
         );
         assert_eq!(captured.into_inner(), ['A', 'B', 'B', 'A', 'A', 'B']);
+    }
+
+    #[test]
+    fn listing_parallel_scenarios_does_not_require_a_round_per_worker() {
+        let options = Options::try_parse_from(["bench", "--list", "--rounds", "1"]).unwrap();
+        let mut runner = Runner {
+            options,
+            matched: 0,
+        };
+        runner.parallel("parallel", 100, 4, |_| panic!("listing ran the workload"));
+        assert_eq!(runner.matched, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "need at least one round per worker")]
+    fn running_parallel_scenarios_requires_a_round_per_worker() {
+        let options = Options::try_parse_from(["bench", "--rounds", "1"]).unwrap();
+        let mut runner = Runner {
+            options,
+            matched: 0,
+        };
+        runner.parallel("parallel", 100, 4, |_| panic!("workload ran"));
     }
 
     #[test]
