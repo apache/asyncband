@@ -222,6 +222,30 @@ fn cancelled_receive_does_not_consume_a_later_message() {
 }
 
 #[test]
+fn receive_after_cancellation_registers_its_own_waker() {
+    let (cancelled, cancelled_wakes) = WakeCounter::new();
+    let (waker, wakes) = WakeCounter::new();
+
+    let (tx, mut rx) = mpsc::bounded(1);
+    assert!(poll_with(pin!(rx.recv()), &cancelled).is_pending());
+    let mut receive = pin!(rx.recv());
+    assert!(poll_with(receive.as_mut(), &waker).is_pending());
+    tx.try_send(1).unwrap();
+    assert_eq!(cancelled_wakes.count(), 0);
+    assert_eq!(wakes.count(), 1);
+    assert_eq!(poll_with(receive.as_mut(), &waker), Poll::Ready(Ok(1)));
+
+    let (tx, mut rx) = mpsc::unbounded();
+    assert!(poll_with(pin!(rx.recv()), &cancelled).is_pending());
+    let mut receive = pin!(rx.recv());
+    assert!(poll_with(receive.as_mut(), &waker).is_pending());
+    tx.send(2).unwrap();
+    assert_eq!(cancelled_wakes.count(), 0);
+    assert_eq!(wakes.count(), 2);
+    assert_eq!(poll_with(receive.as_mut(), &waker), Poll::Ready(Ok(2)));
+}
+
+#[test]
 fn disconnected_sends_return_the_unsent_value() {
     let (tx, rx) = mpsc::bounded(1);
     tx.try_send(String::from("queued")).unwrap();

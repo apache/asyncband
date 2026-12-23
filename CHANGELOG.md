@@ -29,8 +29,13 @@ All significant changes to this project will be documented in this file.
 * Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
 * The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
 
+### Notable changes
+
+* Dropping a pending `mpsc::BoundedReceiver::recv` or `mpsc::UnboundedReceiver::recv` future now releases the task's waker, so a cancelled receive no longer retains or wakes it. Code that creates and drops a new `recv` future on every poll must keep the same future across polls to be woken.
+
 ### Improvements
 
+* Make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
 * Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.
 
@@ -52,7 +57,6 @@ All significant changes to this project will be documented in this file.
 * Preserve cached `OnceMap` entries when a cancelled waiter cleans up concurrently with publication on weakly ordered architectures.
 * Prevent deadlocks when formatting `pool::bounded::Pool` and `pool::unbounded::Pool` with `Debug`. Pooled objects no longer need to implement `Debug`. Use `Pool::status` for object counts.
 * Prevent deadlocks when a predicate passed to `pool::bounded::Pool::retain` or `pool::unbounded::Pool::retain` reenters the pool on drop, including during panic unwinding.
-* Unregister the receiver waker immediately when a pending `mpsc::BoundedReceiver::recv` or `mpsc::UnboundedReceiver::recv` future is dropped, and make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
 
 ## v0.8.1 (2026-11-30)
 

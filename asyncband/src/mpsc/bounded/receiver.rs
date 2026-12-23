@@ -106,6 +106,9 @@ impl<T> BoundedReceiver<T> {
     /// Dropping a pending future unregisters this wait without removing a value from the queue. A
     /// later call on this receiver can still receive the next value.
     ///
+    /// The dropped future no longer wakes its task. Code that polls manually must keep the same
+    /// future across polls to be woken.
+    ///
     /// # Panics
     ///
     /// Polling the returned future after it has returned [`Poll::Ready`] panics.
