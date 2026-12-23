@@ -379,7 +379,7 @@ impl<T> Drop for Recv<T> {
 }
 
 /// Error returned by [`Receiver::try_recv`].
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is currently available, but the sender remains and may still send one.
     Empty,
@@ -404,7 +404,7 @@ impl Error for TryRecvError {}
 ///
 /// Reported when the paired [`Sender`] was dropped without sending, or when the single message
 /// was already extracted via [`Receiver::try_recv`] before awaiting.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvError {
     /// No message can become available because the sender was dropped without sending or the
     /// message has already been received.

@@ -22,7 +22,7 @@ use std::fmt;
 /// An error returned when trying to send on a disconnected queue.
 ///
 /// The value that could not be sent can be retrieved with [`SendError::into_inner`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SendError<T>(T);
 
 impl<T> SendError<T> {
@@ -57,7 +57,7 @@ impl<T> Error for SendError<T> {}
 
 /// Error returned by [`BoundedSender::try_send`](crate::mpmc::BoundedSender::try_send) or
 /// [`BoundedSender::try_reserve`](crate::mpmc::BoundedSender::try_reserve).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TrySendError<T> {
     /// No unassigned capacity remains, so the value cannot be sent without waiting.
     Full(T),
@@ -105,7 +105,7 @@ impl<T> fmt::Debug for TrySendError<T> {
 impl<T> Error for TrySendError<T> {}
 
 /// Error returned when receiving a value fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvError {
     /// All senders have been dropped, and no buffered values remain.
     Disconnected,
@@ -120,7 +120,7 @@ impl fmt::Display for RecvError {
 impl Error for RecvError {}
 
 /// Error returned by a non-blocking attempt to receive a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No value is currently available, but at least one sender remains.
     Empty,
