@@ -236,9 +236,6 @@ impl<T: Send> ManageObject for NeverManageObject<T> {
 
 /// Generic runtime-agnostic unbounded object pool.
 ///
-/// `Debug` shows the configuration. Use [`Pool::status`] for a consistent snapshot of
-/// the total and idle object counts.
-///
 /// See the [module level documentation](self) for more.
 pub struct Pool<T, M: ManageObject<Object = T> = NeverManageObject<T>> {
     core: PoolCore<T, M>,

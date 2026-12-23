@@ -155,10 +155,7 @@ pub struct PoolStatus {
     pub idle_count: usize,
 }
 
-/// Generic runtime-agnostic object pool with a maximum size.
-///
-/// `Debug` shows the configuration and available capacity. Use [`Pool::status`] for a
-/// consistent snapshot of the total and idle object counts.
+/// Generic runtime-agnostic bounded object pool.
 ///
 /// See the [module level documentation](self) for more.
 pub struct Pool<M: ManageObject> {
