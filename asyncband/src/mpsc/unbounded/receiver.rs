@@ -154,6 +154,7 @@ impl<T> UnboundedReceiver<T> {
     /// assert_eq!(rx.recv().await, Err(mpsc::RecvError::Disconnected));
     /// # }
     /// ```
+    #[inline]
     pub fn recv(&mut self) -> impl Future<Output = Result<T, RecvError>> {
         Recv(RecvState::Idle(self))
     }
@@ -204,11 +205,18 @@ impl<T> UnboundedReceiver<T> {
         self.batch.lock().is_empty() && self.shared.lock().buffer.is_empty()
     }
 
+    #[inline]
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
         let batch = self.batch.get_mut();
         if !batch.is_empty() {
             return Poll::Ready(Ok(pop_batch(batch)));
         }
+        self.poll_recv_slow(cx)
+    }
+
+    #[cold]
+    fn poll_recv_slow(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        let batch = self.batch.get_mut();
         let mut state = self.shared.lock();
         let retired = state.buffer.refill(batch);
         if !batch.is_empty() {
@@ -252,6 +260,7 @@ struct Recv<'a, T>(RecvState<'a, T>);
 impl<T> Future for Recv<'_, T> {
     type Output = Result<T, RecvError>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let receiver = match mem::replace(&mut this.0, RecvState::Done) {
@@ -269,6 +278,7 @@ impl<T> Future for Recv<'_, T> {
 }
 
 impl<T> Drop for Recv<'_, T> {
+    #[inline]
     fn drop(&mut self) {
         if let RecvState::Registered(receiver) = &mut self.0 {
             receiver.cancel_recv_wait();

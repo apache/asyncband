@@ -505,8 +505,35 @@ impl<T> Shared<T> {
     }
 
     #[cold]
-    pub fn cancel_recv_wait(&self) {
-        drop(self.take_recv_waker());
+    pub fn cancel_recv_wait(&self, head: u64) {
+        if size_of::<T>() == 0 {
+            if self.producer.tail.load(Ordering::Relaxed) & RX_WAITING_BIT != 0 {
+                drop(self.take_recv_waker());
+            }
+            return;
+        }
+        let base = self.ring.slot_base(head);
+        // SAFETY: `base` points to a valid allocated slot in `0..self.ring.capacity` while the
+        // receiver is still alive.
+        let state = unsafe { SlotRing::<T>::slot_state_at(base) };
+        // Unpolled drops observe `SLOT_EMPTY`; `SLOT_READY` means the head producer already
+        // observed `SLOT_RX_WAITING` (if armed) and is responsible for clearing the waker.
+        if state.load(Ordering::Relaxed) != SLOT_RX_WAITING {
+            return;
+        }
+        let waker = {
+            let mut control = self.endpoint.control.lock();
+            // Disarm an unwritten head slot so the next send stays lock-free.
+            let _ = state.compare_exchange(
+                SLOT_RX_WAITING,
+                SLOT_EMPTY,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            control.recv_slot_ticket = None;
+            control.recv_waker.take()
+        };
+        drop(waker);
     }
 
     pub fn drop_receiver(&self, head: u64) {
@@ -1191,18 +1218,28 @@ mod tests {
 
         let (waker, wake) = WakeCounter::new();
         let mut cx = Context::from_waker(&waker);
+        let base = shared.ring.slot_base(0);
 
         {
             let mut fut = pin!(rx.recv());
             assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(
+                unsafe { SlotRing::<u64>::slot_state_at(base) }.load(Ordering::Acquire),
+                SLOT_RX_WAITING
+            );
         }
+        assert_eq!(
+            unsafe { SlotRing::<u64>::slot_state_at(base) }.load(Ordering::Acquire),
+            SLOT_EMPTY
+        );
 
-        let base = shared.ring.slot_base(0);
         let prev_slot = unsafe {
             SlotRing::<u64>::slot_value_at(base).write(42);
             SlotRing::<u64>::slot_state_at(base).swap(SLOT_READY, Ordering::Release)
         };
-        assert_eq!(prev_slot, SLOT_RX_WAITING);
+        assert_eq!(prev_slot, SLOT_EMPTY);
+        // Even if a racing producer observed `SLOT_RX_WAITING` before cancellation and enters the
+        // wake path, the cancelled waker must already be cleared.
         shared.wake_receiver_for_slot(0);
 
         assert_eq!(wake.count(), 0);
@@ -1272,25 +1309,33 @@ mod tests {
         let (waker, wake) = WakeCounter::new();
         let mut cx = Context::from_waker(&waker);
 
-        // Polling an empty non-ZST channel arms `slot[0]` without touching `tail`'s wait bit.
+        // Polling an empty non-ZST channel arms `slot[0]` without touching `tail`'s wait bit, and
+        // dropping the pending future disarms `slot[0]` back to `SLOT_EMPTY`.
         {
             let mut fut = pin!(rx.recv());
             assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(
+                shared.producer.tail.load(Ordering::Acquire) & RX_WAITING_BIT,
+                0
+            );
+            assert_eq!(
+                unsafe { SlotRing::<u64>::slot_state_at(shared.ring.slot_base(0)) }
+                    .load(Ordering::Acquire),
+                SLOT_RX_WAITING
+            );
         }
         assert_eq!(wake.count(), 0);
         assert_eq!(
-            shared.producer.tail.load(Ordering::Acquire) & RX_WAITING_BIT,
-            0
-        );
-        assert_eq!(
             unsafe { SlotRing::<u64>::slot_state_at(shared.ring.slot_base(0)) }
                 .load(Ordering::Acquire),
-            SLOT_RX_WAITING
+            SLOT_EMPTY
         );
+        assert!(shared.endpoint.control.lock().recv_waker.is_none());
 
         // Cancelling the pending recv leaves `try_recv` reporting Empty and subsequent sends clean.
         assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
         tx.try_send(42).unwrap();
+        assert_eq!(wake.count(), 0);
         assert_eq!(rx.try_recv(), Ok(42));
 
         // Dropping the last sender wakes a slot-armed recv and transitions it to Disconnected.
