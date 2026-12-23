@@ -147,6 +147,117 @@ fn multi_segment_bursts_bound_retained_segments_and_release_on_disconnect() {
 }
 
 #[test]
+fn dropping_lagging_receiver_releases_segments_during_reentrant_payload_drops() {
+    struct Message<'a> {
+        index: usize,
+        tx: Option<UnboundedSender<Self>>,
+        observations: &'a Mutex<Vec<(usize, usize)>>,
+    }
+
+    impl Drop for Message<'_> {
+        fn drop(&mut self) {
+            let Some(tx) = &self.tx else {
+                return;
+            };
+            let capacity = tx.shared.buffer_capacity();
+            let mut sub = tx.subscribe();
+            let retained = tx.retained_message_count();
+            self.observations.lock().unwrap().push((capacity, retained));
+            tx.send(Message {
+                index: self.index,
+                tx: None,
+                observations: self.observations,
+            });
+            assert_eq!(sub.try_recv().unwrap().index, self.index);
+            drop(sub);
+        }
+    }
+
+    let observations = Mutex::new(Vec::new());
+    let (tx, rx) = unbounded();
+    let burst = SEG_CAP * 2 + 8;
+    let probes = [0, 8, SEG_CAP, SEG_CAP * 2, burst - 1];
+    for index in 0..burst {
+        tx.send(Message {
+            index,
+            tx: probes.contains(&index).then(|| tx.clone()),
+            observations: &observations,
+        });
+    }
+    drop(rx);
+
+    let observations = observations.lock().unwrap();
+    assert_eq!(observations.len(), probes.len());
+    assert_eq!(observations[0].0, observations[1].0);
+    assert!(observations[0].1 >= observations[1].1);
+    assert!(
+        observations[1..]
+            .windows(2)
+            .all(|pair| pair[0].0 > pair[1].0 && pair[0].1 > pair[1].1)
+    );
+    assert_eq!(observations.last(), Some(&(0, 0)));
+    assert_eq!(tx.shared.buffer_capacity(), 0);
+    let fresh = tx.subscribe();
+    assert_eq!(tx.retained_message_count(), 0);
+    drop(fresh);
+    assert_eq!(tx.shared.buffer_capacity(), 0);
+}
+
+#[test]
+fn lagging_receiver_unwind_preserves_live_receiver_and_reclaimed_count() {
+    #[derive(Debug)]
+    struct Bomb {
+        index: usize,
+        panic: bool,
+    }
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            if self.panic {
+                panic!("payload destructor unwind while another receiver stays live");
+            }
+        }
+    }
+
+    for (burst, fast_read) in [(20, 12), (SEG_CAP + 8, 12)] {
+        let (tx, mut rx_fast) = unbounded();
+        let rx_slow = tx.subscribe();
+        for index in 0..burst {
+            tx.send(Bomb {
+                index,
+                panic: index == fast_read - 1,
+            });
+        }
+        for index in 0..fast_read {
+            assert_eq!(rx_fast.try_recv().unwrap().index, index);
+        }
+
+        // `rx_slow` panics on the last exclusive slot; every trailing slot is still shared with
+        // `rx_fast` (`reclaim_unread` returns `None`).
+        let unwind = catch_unwind(AssertUnwindSafe(|| drop(rx_slow)));
+        assert!(unwind.is_err());
+
+        assert_eq!(tx.retained_message_count(), burst - fast_read);
+        for index in fast_read..burst {
+            assert_eq!(rx_fast.try_recv().unwrap().index, index);
+        }
+        assert_eq!(rx_fast.try_recv().unwrap_err(), TryRecvError::Empty);
+        assert_eq!(tx.retained_message_count(), 0);
+
+        tx.send(Bomb {
+            index: burst,
+            panic: false,
+        });
+        assert_eq!(tx.retained_message_count(), 1);
+        assert_eq!(rx_fast.try_recv().unwrap().index, burst);
+        assert_eq!(tx.retained_message_count(), 0);
+
+        drop(rx_fast);
+        assert_eq!(tx.shared.buffer_capacity(), 0);
+    }
+}
+
+#[test]
 fn dropping_all_receivers_reclaims_all_segments_even_across_unwind() {
     struct Bomb(bool);
 
@@ -158,34 +269,42 @@ fn dropping_all_receivers_reclaims_all_segments_even_across_unwind() {
         }
     }
 
-    let (tx, rx) = unbounded();
-    let burst = SEG_CAP * 4;
-    for i in 0..burst {
-        tx.send(Bomb(i == burst / 2));
+    for (burst, panic_at) in [
+        (8, 7),
+        (9, 0),
+        (SEG_CAP * 2, SEG_CAP - 1),
+        (SEG_CAP * 4, SEG_CAP * 2),
+        (9, 8),
+    ] {
+        let (tx, rx) = unbounded();
+        for i in 0..burst {
+            tx.send(Bomb(i == panic_at));
+        }
+        assert!(tx.shared.buffer_capacity() >= burst);
+
+        let unwind = catch_unwind(AssertUnwindSafe(|| drop(rx)));
+        assert!(unwind.is_err());
+
+        // Idle senders retain zero segment allocations once all receivers have closed.
+        assert_eq!(tx.retained_message_count(), 0);
+        assert_eq!(tx.shared.buffer_capacity(), 0);
+
+        let mut fresh = tx.subscribe();
+        for _ in 0..8 {
+            tx.send(Bomb(false));
+            assert_eq!(tx.retained_message_count(), 1);
+            assert!(!fresh.try_recv().unwrap().0);
+        }
+        drop(fresh);
+        assert_eq!(tx.shared.buffer_capacity(), 0);
+
+        let fresh = tx.subscribe();
+        for _ in 0..8 {
+            tx.send(Bomb(false));
+        }
+        drop(fresh);
+        assert_eq!(tx.shared.buffer_capacity(), 0);
     }
-    assert!(tx.shared.buffer_capacity() >= burst);
-
-    let unwind = catch_unwind(AssertUnwindSafe(|| drop(rx)));
-    assert!(unwind.is_err());
-
-    // Idle senders retain zero segment allocations once all receivers have closed.
-    assert_eq!(tx.retained_message_count(), 0);
-    assert_eq!(tx.shared.buffer_capacity(), 0);
-
-    let mut fresh = tx.subscribe();
-    for _ in 0..8 {
-        tx.send(Bomb(false));
-        assert!(!fresh.try_recv().unwrap().0);
-    }
-    drop(fresh);
-    assert_eq!(tx.shared.buffer_capacity(), 0);
-
-    let fresh = tx.subscribe();
-    for _ in 0..8 {
-        tx.send(Bomb(false));
-    }
-    drop(fresh);
-    assert_eq!(tx.shared.buffer_capacity(), 0);
 }
 
 #[test]

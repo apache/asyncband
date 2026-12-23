@@ -125,8 +125,8 @@ impl<T> UnboundedSender<T> {
     /// last receiver eligible for it advances or is dropped.
     ///
     /// The result is an approximate observation that includes claimed publications still in flight,
-    /// may briefly overcount while concurrent receives reclaim slots, and may become stale as other
-    /// tasks send or receive.
+    /// may briefly overcount while receivers consume messages or are being dropped, and may become
+    /// stale as other tasks send or receive.
     ///
     /// # Examples
     ///
