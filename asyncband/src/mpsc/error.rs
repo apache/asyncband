@@ -31,12 +31,12 @@ use std::fmt;
 /// [`UnboundedSender::send`]: crate::mpsc::UnboundedSender::send
 /// [`BoundedSender::send`]: crate::mpsc::BoundedSender::send
 /// [`Permit::send`]: crate::mpsc::Permit::send
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SendError<T>(T);
 
 impl<T> SendError<T> {
     /// Returns a reference to the unsent message, or `()` for a failed reservation.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         &self.0
     }
 
@@ -70,7 +70,7 @@ impl<T> Error for SendError<T> {}
 /// Returned by [`BoundedSender::try_send`](crate::mpsc::BoundedSender::try_send) and
 /// [`BoundedSender::try_reserve`](crate::mpsc::BoundedSender::try_reserve). A failed send retains
 /// the unsent message. A failed reservation carries `()` because no message was provided.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TrySendError<T> {
     /// No capacity is available for sending or reserving a message.
     Full(T),
@@ -80,7 +80,7 @@ pub enum TrySendError<T> {
 
 impl<T> TrySendError<T> {
     /// Returns a reference to the unsent message, or `()` for a failed reservation.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         match self {
             TrySendError::Full(msg) | TrySendError::Disconnected(msg) => msg,
         }
@@ -119,7 +119,7 @@ impl<T> Error for TrySendError<T> {}
 ///
 /// Returned by [`BoundedReceiver::recv`](crate::mpsc::BoundedReceiver::recv)
 /// and [`UnboundedReceiver::recv`](crate::mpsc::UnboundedReceiver::recv).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvError {
     /// All senders have been dropped, and no buffered messages remain.
     Disconnected,
@@ -137,7 +137,7 @@ impl Error for RecvError {}
 ///
 /// Returned by [`BoundedReceiver::try_recv`](crate::mpsc::BoundedReceiver::try_recv)
 /// and [`UnboundedReceiver::try_recv`](crate::mpsc::UnboundedReceiver::try_recv).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is currently available, but at least one sender remains.
     Empty,

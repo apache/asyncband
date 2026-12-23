@@ -95,6 +95,37 @@ fn in_flight_creation_reserves_capacity_against_other_replenishers() {
 }
 
 #[test]
+fn overlapping_replenishments_share_remaining_capacity_with_checkouts() {
+    let manager = Manager::default();
+    let pool = Pool::new(PoolConfig::new(4), manager.clone());
+    let held = ready(pool.get()).unwrap();
+    let checkout_creation = manager.pause_create();
+    let mut checkout = pin!(pool.get());
+    assert!(poll_once(checkout.as_mut()).is_pending());
+    drop(held);
+
+    let first_creation = manager.pause_create();
+    let mut first = pin!(pool.replenish_to(2));
+    assert!(poll_once(first.as_mut()).is_pending());
+    let second_creation = manager.pause_create();
+    let mut second = pin!(pool.replenish_to(4));
+    assert!(poll_once(second.as_mut()).is_pending());
+
+    let idle = ready(pool.get()).unwrap();
+    assert_eq!(pool.status().idle_count, 0);
+    second_creation.send(Ok(())).unwrap();
+    assert_eq!(ready(second), Ok(1));
+    first_creation.send(Ok(())).unwrap();
+    assert_eq!(ready(first), Ok(1));
+    checkout_creation.send(Ok(())).unwrap();
+    let acquired = ready(checkout).unwrap();
+    assert_eq!(pool.status().current_size, 4);
+    assert_eq!(manager.created(), 4);
+    drop((idle, acquired));
+    assert_eq!(pool.status().idle_count, 4);
+}
+
+#[test]
 fn replenished_object_wakes_a_checkout_waiting_for_capacity() {
     let manager = Manager::default();
     let pool = Pool::new(PoolConfig::new(2), manager.clone());

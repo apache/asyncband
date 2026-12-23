@@ -25,6 +25,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::internal::waitlist::WaiterId;
+use crate::internal::wakerset::WakerToken;
 use crate::mpsc::SendError;
 use crate::mpsc::TrySendError;
 use crate::mpsc::bounded::queue::Shared;
@@ -221,6 +222,50 @@ impl<T> BoundedSender<T> {
     pub fn is_disconnected(&self) -> bool {
         !self.shared.has_receiver()
     }
+
+    /// Waits until the receiver has been dropped.
+    ///
+    /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
+    /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
+    /// continue to return `Poll::Ready(())`. Once this completes, every later [`send`](Self::send),
+    /// [`try_send`](Self::try_send), [`reserve`](Self::reserve), or
+    /// [`try_reserve`](Self::try_reserve) fails with a disconnection error, as does
+    /// [`Permit::send`] on a permit reserved earlier.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future unregisters only this wait without changing channel state,
+    /// capacity, or other senders. Calling `disconnected` again observes the same receiver
+    /// disconnection state and completes immediately if the receiver has already been dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// use std::future::pending;
+    ///
+    /// use asyncband::mpsc;
+    ///
+    /// let (tx, rx) = mpsc::bounded::<u32>(1);
+    /// let producer = tokio::spawn(async move {
+    ///     tokio::select! {
+    ///         _ = pending::<u32>() => false,
+    ///         _ = tx.disconnected() => true,
+    ///     }
+    /// });
+    ///
+    /// drop(rx);
+    /// assert!(producer.await.unwrap());
+    /// # }
+    /// ```
+    #[inline]
+    pub fn disconnected(&self) -> impl Future<Output = ()> {
+        Disconnected {
+            shared: &self.shared,
+            token: None,
+        }
+    }
 }
 
 /// Capacity reserved for one message on a bounded channel.
@@ -403,6 +448,31 @@ impl<T> Drop for Reserve<'_, T> {
     fn drop(&mut self) {
         if let Some((shared, id)) = self.shared.zip(self.waiter.take()) {
             shared.cancel_waiter_id(id);
+        }
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct Disconnected<'a, T> {
+    shared: &'a Shared<T>,
+    token: Option<WakerToken>,
+}
+
+impl<T> Future for Disconnected<'_, T> {
+    type Output = ();
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        this.shared.poll_disconnected(&mut this.token, cx)
+    }
+}
+
+impl<T> Drop for Disconnected<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.shared.cancel_disconnect_waiter(token);
         }
     }
 }

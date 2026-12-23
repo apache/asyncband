@@ -15,45 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! An unbounded fan-out channel with multiple senders and receivers.
-//!
-//! Sending publishes one value to every receiver that exists at that moment. Receivers advance
-//! independently, and a receiver created later starts with the next value rather than replaying
-//! earlier values.
-//!
-//! # Backlog and memory
-//!
-//! Published values remain in the shared backlog until every receiver that was eligible for them
-//! has advanced past them or been dropped. Because sending has no capacity limit, one stalled
-//! receiver can make that backlog exhaust available memory.
-//! [`UnboundedSender::retained_message_count`] reports its current length. Use [`bounded`] when
-//! producers should wait for the slowest receiver instead of growing the backlog.
-//!
-//! # Receivers
-//!
-//! [`UnboundedSender::subscribe`] and [`UnboundedReceiver::resubscribe`] add a receiver at the
-//! current publication boundary. They do not copy another receiver's unread backlog.
-//!
-//! # Examples
-//!
-//! ```
-//! use asyncband::broadcast::mpmc::TryRecvError;
-//! use asyncband::broadcast::mpmc::unbounded;
-//!
-//! let (publisher, mut early) = unbounded();
-//! publisher.send("before subscription");
-//!
-//! let mut late = publisher.subscribe();
-//! publisher.send("after subscription");
-//!
-//! assert_eq!(*early.try_recv().unwrap(), "before subscription");
-//! assert_eq!(*early.try_recv().unwrap(), "after subscription");
-//! assert_eq!(*late.try_recv().unwrap(), "after subscription");
-//! assert_eq!(late.try_recv(), Err(TryRecvError::Empty));
-//! ```
-//!
-//! [`bounded`]: crate::broadcast::mpmc::bounded
-
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;

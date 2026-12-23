@@ -20,6 +20,8 @@
 use std::borrow::Borrow;
 use std::hash::BuildHasher;
 use std::hash::Hash;
+use std::panic::RefUnwindSafe;
+use std::panic::UnwindSafe;
 use std::sync::Arc;
 use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
@@ -28,7 +30,7 @@ use std::sync::atomic::fence;
 use hashbrown::HashTable;
 
 use crate::internal::mutex::Mutex;
-use crate::once::OnceCell;
+use crate::internal::once_cell::OnceCell;
 
 pub struct Entry<K, V> {
     hash: u64,
@@ -55,8 +57,16 @@ pub struct EntryTable<K, V, S> {
     hasher: S,
 }
 
+// Poisoning makes std::sync::Mutex unconditionally unwind-safe, but internal::mutex::Mutex
+// ignores poisoning. EntryTable inserts, compares, shares, and drops K and V through &self.
+impl<K: UnwindSafe, V: UnwindSafe, S: UnwindSafe> UnwindSafe for EntryTable<K, V, S> {}
+impl<K: RefUnwindSafe + UnwindSafe, V: RefUnwindSafe + UnwindSafe, S: RefUnwindSafe> RefUnwindSafe
+    for EntryTable<K, V, S>
+{
+}
+
 impl<K, V, S> EntryTable<K, V, S> {
-    pub fn with_hasher(hasher: S) -> Self {
+    pub const fn with_hasher(hasher: S) -> Self {
         Self {
             entries: Mutex::new(HashTable::new()),
             hasher,

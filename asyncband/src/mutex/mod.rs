@@ -259,7 +259,7 @@ impl<T: ?Sized> Mutex<T> {
     ///
     /// The exclusive borrow of the mutex already prevents any guard from existing at the same
     /// time.
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         self.c.get_mut()
     }
 }
@@ -333,7 +333,7 @@ impl<'a, T: ?Sized> MutexGuard<'a, T> {
     /// # }
     /// ```
     #[inline]
-    pub fn mutex(this: &Self) -> &'a Mutex<T> {
+    pub const fn mutex(this: &Self) -> &'a Mutex<T> {
         this.lock
     }
 
@@ -492,7 +492,7 @@ impl<T: ?Sized> OwnedMutexGuard<T> {
     /// # }
     /// ```
     #[inline]
-    pub fn mutex(this: &Self) -> &Arc<Mutex<T>> {
+    pub const fn mutex(this: &Self) -> &Arc<Mutex<T>> {
         &this.lock
     }
 

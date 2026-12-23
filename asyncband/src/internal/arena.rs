@@ -53,7 +53,6 @@ impl fmt::Debug for SlotId {
 /// The occupied length equals the number of `Occupied` slots. Every `Vacant` slot appears exactly
 /// once in the singly linked vacant list starting at `vacant_head`. Removing a value makes its slot
 /// ID available for immediate reuse.
-#[derive(Debug)]
 pub struct Arena<T> {
     slots: Vec<Slot<T>>,
     /// The head of the vacant list, or `None` when every slot is occupied.
@@ -61,7 +60,6 @@ pub struct Arena<T> {
     len: usize,
 }
 
-#[derive(Debug)]
 enum Slot<T> {
     Occupied(T),
     Vacant { next: Option<SlotId> },

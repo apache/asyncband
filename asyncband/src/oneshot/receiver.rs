@@ -204,6 +204,7 @@ impl<T> Drop for Receiver<T> {
 /// Dropping this future disconnects the channel and discards any unread message, even if the
 /// future was never polled. To keep the operation alive when another branch wins a selection,
 /// retain the same future and select on `&mut Recv`.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Recv<T> {
     channel_ptr: NonNull<Channel<T>>,
 }
@@ -378,7 +379,7 @@ impl<T> Drop for Recv<T> {
 }
 
 /// Error returned by [`Receiver::try_recv`].
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is currently available, but the sender remains and may still send one.
     Empty,
@@ -403,7 +404,7 @@ impl Error for TryRecvError {}
 ///
 /// Reported when the paired [`Sender`] was dropped without sending, or when the single message
 /// was already extracted via [`Receiver::try_recv`] before awaiting.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvError {
     /// No message can become available because the sender was dropped without sending or the
     /// message has already been received.

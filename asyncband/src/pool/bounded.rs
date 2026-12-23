@@ -94,7 +94,7 @@ use crate::pool::state::ObjectState;
 use crate::pool::state::PoolCore;
 
 /// The configuration of [`Pool`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolConfig {
     /// Maximum size of the [`Pool`]. Must be greater than zero.
@@ -113,24 +113,24 @@ impl PoolConfig {
     /// Creates a new [`PoolConfig`] for a pool with the given maximum size.
     ///
     /// [`Pool::new`] panics if `max_size` is zero.
-    pub fn new(max_size: usize) -> Self {
+    pub const fn new(max_size: usize) -> Self {
         Self {
             max_size,
-            queue_strategy: QueueStrategy::default(),
-            recycle_cancelled_strategy: RecycleCancelledStrategy::default(),
+            queue_strategy: QueueStrategy::Fifo,
+            recycle_cancelled_strategy: RecycleCancelledStrategy::Detach,
         }
     }
 
     /// Returns a new [`PoolConfig`] with the specified queue strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
+    pub const fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
         self.queue_strategy = queue_strategy;
         self
     }
 
     /// Returns a new [`PoolConfig`] with the specified recycle cancelled strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_recycle_cancelled_strategy(
+    pub const fn with_recycle_cancelled_strategy(
         mut self,
         recycle_cancelled_strategy: RecycleCancelledStrategy,
     ) -> Self {
@@ -142,7 +142,7 @@ impl PoolConfig {
 /// The current pool status.
 ///
 /// See [`Pool::status`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolStatus {
     /// The maximum size of the pool.
@@ -155,10 +155,7 @@ pub struct PoolStatus {
     pub idle_count: usize,
 }
 
-/// Generic runtime-agnostic object pool with a maximum size.
-///
-/// `Debug` shows the configuration and available permits. Use [`Pool::status`] for a
-/// consistent snapshot of the total and idle object counts.
+/// Generic runtime-agnostic bounded object pool.
 ///
 /// See the [module level documentation](self) for more.
 pub struct Pool<M: ManageObject> {
@@ -177,7 +174,7 @@ impl<M: ManageObject> fmt::Debug for Pool<M> {
         };
         f.debug_struct("Pool")
             .field("config", &config)
-            .field("available_permits", &self.permits.available_permits())
+            .field("available_capacity", &self.permits.available_permits())
             .finish_non_exhaustive()
     }
 }
@@ -233,14 +230,17 @@ impl<M: ManageObject> Pool<M> {
         if target_idle == 0 {
             return Ok(0);
         }
-        let needed = {
+        let reserved = {
             let slots = self.core.slots.lock();
             let idle_count = slots.idle_count();
             let missing_idle = target_idle.saturating_sub(idle_count);
+            // Idle objects occupy pool slots without holding permits. Keep `idle_count` stable
+            // while reserving capacity and serialize replenishments; concurrent checkouts already
+            // hold a permit before inspecting the idle queue or creating an object.
             let available_slots = self.permits.available_permits().saturating_sub(idle_count);
-            missing_idle.min(available_slots)
+            self.permits
+                .drain_permits(missing_idle.min(available_slots))
         };
-        let reserved = self.permits.drain_permits(needed);
         if reserved == 0 {
             return Ok(0);
         }
@@ -249,28 +249,8 @@ impl<M: ManageObject> Pool<M> {
             reserved,
         };
 
-        let to_create = {
-            let slots = self.core.slots.lock();
-            let idle_count = slots.idle_count();
-
-            // Idle objects occupy pool slots without holding permits. Available permits plus this
-            // reservation represent capacity not committed to other checkouts, creations, or
-            // replenishments; subtracting idle objects leaves the slots this call may create.
-            let uncommitted_capacity = self
-                .permits
-                .available_permits()
-                .checked_add(reservation.reserved)
-                .expect("invariant broken: semaphore capacity must not overflow");
-            let available_slots = uncommitted_capacity.saturating_sub(idle_count);
-            target_idle
-                .saturating_sub(idle_count)
-                .min(reservation.reserved)
-                .min(available_slots)
-        };
-        reservation.release(reservation.reserved - to_create);
-
         let mut replenished = 0;
-        for _ in 0..to_create {
+        for _ in 0..reserved {
             let object = self.core.manager.create().await?;
             let state = ObjectState::new(object);
             self.core.slots.lock().add_idle(state);
@@ -456,6 +436,7 @@ impl Drop for CheckoutPermit<'_> {
 ///
 /// This object implements [`Drop`] that returns the underlying object to the pool on drop. You may
 /// call [`Object::detach`] to detach the object from the pool before dropping it.
+#[must_use = "dropping the object returns it to the pool and releases its capacity slot"]
 pub struct Object<M: ManageObject> {
     state: Option<ObjectState<M::Object>>,
     pool: Weak<Pool<M>>,
@@ -467,9 +448,14 @@ where
     M::Object: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Object")
-            .field("state", &self.state)
-            .finish()
+        match &self.state {
+            Some(state) => f
+                .debug_struct("Object")
+                .field("object", &state.o)
+                .field("status", &state.status)
+                .finish(),
+            None => f.debug_struct("Object").finish_non_exhaustive(),
+        }
     }
 }
 
@@ -530,7 +516,7 @@ impl<M: ManageObject> Object<M> {
     }
 
     /// Returns the status of the object.
-    pub fn status(&self) -> ObjectStatus {
+    pub const fn status(&self) -> ObjectStatus {
         // INVARIANT: `state` is `Some` until this object is detached or dropped.
         self.state.as_ref().unwrap().status
     }

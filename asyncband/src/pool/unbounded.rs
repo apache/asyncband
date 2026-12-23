@@ -111,7 +111,7 @@ use crate::pool::state::ObjectState;
 use crate::pool::state::PoolCore;
 
 /// The configuration of [`Pool`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolConfig {
     /// Queue strategy of the [`Pool`].
@@ -131,23 +131,23 @@ impl Default for PoolConfig {
 
 impl PoolConfig {
     /// Creates a new [`PoolConfig`].
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            queue_strategy: QueueStrategy::default(),
-            recycle_cancelled_strategy: RecycleCancelledStrategy::default(),
+            queue_strategy: QueueStrategy::Fifo,
+            recycle_cancelled_strategy: RecycleCancelledStrategy::Detach,
         }
     }
 
     /// Returns a new [`PoolConfig`] with the specified queue strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
+    pub const fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
         self.queue_strategy = queue_strategy;
         self
     }
 
     /// Returns a new [`PoolConfig`] with the specified recycle cancelled strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_recycle_cancelled_strategy(
+    pub const fn with_recycle_cancelled_strategy(
         mut self,
         recycle_cancelled_strategy: RecycleCancelledStrategy,
     ) -> Self {
@@ -159,7 +159,7 @@ impl PoolConfig {
 /// The current pool status.
 ///
 /// See [`Pool::status`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolStatus {
     /// The number of objects that have not been detached.
@@ -201,13 +201,8 @@ impl<T> Default for NeverManageObject<T> {
 }
 
 /// The error returned by [`NeverManageObject::create`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolIsEmpty(());
-
-impl fmt::Debug for PoolIsEmpty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("unbounded pool is empty")
-    }
-}
 
 impl fmt::Display for PoolIsEmpty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -235,9 +230,6 @@ impl<T: Send> ManageObject for NeverManageObject<T> {
 }
 
 /// Generic runtime-agnostic unbounded object pool.
-///
-/// `Debug` shows the configuration. Use [`Pool::status`] for a consistent snapshot of
-/// the total and idle object counts.
 ///
 /// See the [module level documentation](self) for more.
 pub struct Pool<T, M: ManageObject<Object = T> = NeverManageObject<T>> {
@@ -468,6 +460,7 @@ impl<T, M: ManageObject<Object = T>> Pool<T, M> {
 ///
 /// This object implements [`Drop`] that returns the underlying object to the pool on drop. You may
 /// call [`Object::detach`] to detach the object from the pool before dropping it.
+#[must_use = "dropping the object returns it to the pool immediately"]
 pub struct Object<T, M: ManageObject<Object = T> = NeverManageObject<T>> {
     state: Option<ObjectState<T>>,
     pool: Weak<Pool<T, M>>,
@@ -479,9 +472,14 @@ where
     M: ManageObject<Object = T>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Object")
-            .field("state", &self.state)
-            .finish()
+        match &self.state {
+            Some(state) => f
+                .debug_struct("Object")
+                .field("object", &state.o)
+                .field("status", &state.status)
+                .finish(),
+            None => f.debug_struct("Object").finish_non_exhaustive(),
+        }
     }
 }
 
@@ -539,7 +537,7 @@ impl<T, M: ManageObject<Object = T>> Object<T, M> {
     }
 
     /// Returns the status of the object.
-    pub fn status(&self) -> ObjectStatus {
+    pub const fn status(&self) -> ObjectStatus {
         // INVARIANT: `state` is `Some` until this object is detached or dropped.
         self.state.as_ref().unwrap().status
     }

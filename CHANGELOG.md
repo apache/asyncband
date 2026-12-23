@@ -28,16 +28,26 @@ All significant changes to this project will be documented in this file.
 * Change `Semaphore::try_acquire_owned`, `Mutex::try_lock_owned`, and `RwLock::{try_read_owned, try_write_owned}` to take `&Arc<Self>` and clone the `Arc` only on success. Call them directly on the `Arc` and update wrappers or function pointers that require the old `Arc<Self>` receiver.
 * Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
 * The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
+* The `once-map` and `singleflight` features no longer enable `once-cell`. Enable `once-cell` explicitly if you also use `asyncband::once::OnceCell`.
+* Require `K: UnwindSafe` and `V: UnwindSafe` for `UnwindSafe`, and `K: RefUnwindSafe + UnwindSafe` and `V: RefUnwindSafe + UnwindSafe` for `RefUnwindSafe`, on `once::OnceMap` and `singleflight::Group`. Wrap non-unwind-safe keys or values in `std::panic::AssertUnwindSafe` when crossing `catch_unwind` boundaries.
 
 ### Notable changes
 
 * Dropping a pending `mpsc::BoundedReceiver::recv` or `mpsc::UnboundedReceiver::recv` future now releases the task's waker, so a cancelled receive no longer retains or wakes it. Code that creates and drops a new `recv` future on every poll must keep the same future across polls to be woken.
 
+### New features
+
+* Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped.
+
 ### Improvements
 
 * Make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
+* Make `pool::bounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `pool::unbounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `OnceMap::with_hasher`, `singleflight::Group::with_hasher`, `Mutex::get_mut`, `RwLock::get_mut`, `UpgradableRwLock::get_mut`, `MutexGuard::mutex`, `OwnedMutexGuard::mutex`, `BarrierWaitResult::is_leader`, `PhaserParticipant::phaser`, `SemaphorePermit::permits`, `OwnedSemaphorePermit::permits`, `pool::ObjectStatus::{created, last_used, recycle_count}`, `pool::{bounded, unbounded}::Object::status`, `broadcast::mpmc::TrySendError::as_inner`, `{mpmc, mpsc, spmc}::{SendError, TrySendError}::as_inner`, and `watch::SendError::as_inner` `const fn` so they can be used in `const` and `static` contexts.
 * Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.
+* Implement `RefUnwindSafe` for `once::OnceCell` when `T: RefUnwindSafe + UnwindSafe` (alongside `UnwindSafe`).
+* Mark `pool::bounded::Object`, `pool::unbounded::Object`, `oneshot::Sender`, `oneshot::Recv`, `WaitGroup`, and `ShutdownGuard` as `#[must_use]` so ignoring their returned values emits a compiler warning, and remove `#[must_use]` from `BarrierWaitResult::is_leader`.
+* Derive `Copy` on channel receive errors (`broadcast::mpmc`, `mpmc`, `mpsc`, `oneshot`, `spmc`) and value-wrapping send errors (`broadcast::mpmc::TrySendError`, `{mpmc, mpsc, spmc}::{SendError, TrySendError}`, `watch::SendError`), derive `Debug`, `Clone`, `Copy`, `PartialEq`, and `Eq` on `pool::unbounded::PoolIsEmpty`, and derive `PartialEq` and `Eq` on `pool::QueueStrategy`, `pool::bounded::{PoolConfig, PoolStatus}`, and `pool::unbounded::{PoolConfig, PoolStatus}`.
 
 ### Performance improvements
 

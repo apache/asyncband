@@ -52,6 +52,19 @@ fn unpolled_waits_do_not_reserve_stored_signals() {
 }
 
 #[test]
+fn claiming_an_assigned_signal_preserves_a_stored_signal() {
+    let event = AutoResetEvent::new();
+    let mut wait = pin!(event.wait());
+    assert!(poll_once(wait.as_mut()).is_pending());
+
+    event.set();
+    event.set();
+    assert!(poll_once(wait.as_mut()).is_ready());
+    assert!(event.try_wait());
+    assert!(!event.try_wait());
+}
+
+#[test]
 fn reset_discards_only_unassigned_signals() {
     let event = AutoResetEvent::new();
     let mut selected = pin!(event.wait());
