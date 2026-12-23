@@ -26,9 +26,11 @@ use asyncband::spmc::RecvError;
 use asyncband::spmc::TryRecvError;
 use tests_integration::poll_once;
 
-// Public queue contracts. The other suites cover notifications, cancellation, and concurrency.
+// Public queue contracts. The other suites cover notifications, cancellation, disconnection
+// waits, and concurrency.
 mod bounded;
 mod concurrency;
+mod disconnected;
 mod notification;
 
 #[derive(Debug)]

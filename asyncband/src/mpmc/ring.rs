@@ -39,6 +39,8 @@ use crate::internal::retry_waiter::RetryWaiter;
 use crate::internal::ring::RingSlots;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
+use crate::internal::wakerset::WakerSet;
+use crate::internal::wakerset::WakerToken;
 use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
 use crate::mpmc::TryRecvError;
@@ -77,6 +79,7 @@ struct Consumer {
     cached_tail: usize,
     limit: usize,
     send_waiters: WaitList<GrantWaiter>,
+    disconnect_waiters: Option<Box<WakerSet>>,
 }
 
 // SAFETY: Each lock serializes its own side's slot accesses. Publication orders reads after
@@ -101,6 +104,7 @@ impl<T> Shared<T> {
                 cached_tail: 0,
                 limit: capacity,
                 send_waiters: WaitList::new(),
+                disconnect_waiters: None,
             })),
             published: CachePadded(AtomicUsize::new(0)),
             capacity_limit: CachePadded(AtomicUsize::new(capacity)),
@@ -193,18 +197,63 @@ impl<T> Shared<T> {
         // Taking producer before consumer also lets a racing Reserve::poll acquire
         // consumer and register before close drains the waiters.
         let tail = self.producer.lock().tail;
-        let (head, mut waiters) = {
+        let (head, mut waiters, disconnect_waiters) = {
             let mut consumer = self.consumer.lock();
             (
                 mem::replace(&mut consumer.head, tail),
                 mem::replace(&mut consumer.send_waiters, WaitList::new()),
+                consumer.disconnect_waiters.take(),
             )
         };
+        // Notify blocked senders and disconnect waiters before destroying buffered values, whose
+        // destructors may panic.
         while let Some(waker) = waiters.take_waiting_waker() {
             waker.wake();
         }
+        if let Some(disconnect_waiters) = disconnect_waiters {
+            disconnect_waiters.wake_all();
+        }
         // SAFETY: The last receiver is gone and no producer can publish past this tail.
         unsafe { self.slots.drop_range(head, tail) };
+    }
+
+    pub fn poll_disconnected(
+        &self,
+        token: &mut Option<WakerToken>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        if !self.has_receivers() {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let mut consumer = self.consumer.lock();
+        if !self.has_receivers() {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let retired = consumer
+            .disconnect_waiters
+            .get_or_insert_default()
+            .register(token, cx.waker());
+        drop(consumer);
+        drop(retired);
+        Poll::Pending
+    }
+
+    pub fn cancel_disconnect_waiter(&self, token: WakerToken) {
+        if !self.has_receivers() {
+            return;
+        }
+        let mut consumer = self.consumer.lock();
+        if !self.has_receivers() {
+            return;
+        }
+        let retired = consumer
+            .disconnect_waiters
+            .as_mut()
+            .map(|waiters| waiters.remove(token));
+        drop(consumer);
+        drop(retired);
     }
 
     pub fn has_senders(&self) -> bool {

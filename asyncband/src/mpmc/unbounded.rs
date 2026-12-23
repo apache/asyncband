@@ -16,6 +16,7 @@
 // under the License.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::mpmc::RecvError;
@@ -107,6 +108,47 @@ impl<T> UnboundedSender<T> {
     /// ```
     pub fn is_disconnected(&self) -> bool {
         !self.shared.has_receivers()
+    }
+
+    /// Waits until every receiver has been dropped.
+    ///
+    /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
+    /// Subsequent calls, as well as polling the returned future again after
+    /// [`Poll::Ready`](std::task::Poll::Ready), continue to return `Poll::Ready(())`. Once this
+    /// completes, every later [`send`](Self::send) fails with a disconnection error.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future unregisters only this wait without changing queue state or
+    /// other senders. Calling `disconnected` again observes the same receiver disconnection state
+    /// and completes immediately if every receiver has already been dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// use std::future::pending;
+    ///
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::unbounded::<u32>();
+    /// let competing = receiver.clone();
+    /// let producer = tokio::spawn(async move {
+    ///     tokio::select! {
+    ///         _ = pending::<u32>() => false,
+    ///         _ = sender.disconnected() => true,
+    ///     }
+    /// });
+    ///
+    /// drop(receiver);
+    /// // Still connected while a receiver remains.
+    /// drop(competing);
+    /// assert!(producer.await.unwrap());
+    /// # }
+    /// ```
+    pub fn disconnected(&self) -> impl Future<Output = ()> {
+        self.shared.disconnected()
     }
 }
 

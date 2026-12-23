@@ -28,9 +28,11 @@ use asyncband::mpmc::TrySendError;
 use tests_integration::expect_ready;
 use tests_integration::poll_once;
 
-// Public queue contracts. The other suites cover notifications, callbacks, and concurrency.
+// Public queue contracts. The other suites cover notifications, callbacks, concurrency,
+// disconnection waits, and reservations.
 mod callbacks;
 mod concurrency;
+mod disconnected;
 mod notification;
 mod reservation;
 

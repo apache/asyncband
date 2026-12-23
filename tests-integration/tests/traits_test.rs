@@ -231,15 +231,18 @@ fn movable_public_types_are_send() {
     assert_send_value(bounded_receiver.recv());
 
     let (unbounded_sender, unbounded_receiver) = mpmc::unbounded::<Cell<u8>>();
+    assert_send_value(unbounded_sender.disconnected());
     assert_send_value(unbounded_receiver.recv());
     drop(unbounded_sender);
 
     let (bounded_sender, bounded_receiver) = mpmc::bounded::<Cell<u8>>(1);
     assert_send_value(bounded_sender.send(Cell::new(0)));
     assert_send_value(bounded_sender.reserve());
+    assert_send_value(bounded_sender.disconnected());
     assert_send_value(bounded_receiver.recv());
 
     let (unbounded_sender, unbounded_receiver) = spmc::unbounded::<Cell<u8>>();
+    assert_send_value(unbounded_sender.disconnected());
     assert_send_value(unbounded_receiver.recv());
     drop(unbounded_sender);
 
@@ -247,6 +250,7 @@ fn movable_public_types_are_send() {
     assert_send_value(bounded_sender.send(Cell::new(0)));
     let (mut bounded_sender, _bounded_receiver) = spmc::bounded::<Cell<u8>>(1);
     assert_send_value(bounded_sender.reserve());
+    assert_send_value(bounded_sender.disconnected());
     assert_send_value(bounded_receiver.recv());
 
     let (broadcast_unbounded_tx, mut broadcast_unbounded_rx) = broadcast::mpmc::unbounded::<i64>();
@@ -395,6 +399,26 @@ fn public_types_are_unpin() {
     let (unbounded_tx, mut unbounded_rx) = mpsc::unbounded::<PhantomPinned>();
     assert_unpin_value(unbounded_tx.disconnected());
     assert_unpin_value(unbounded_rx.recv());
+
+    let (mpmc_bounded_tx, _mpmc_bounded_rx) = mpmc::bounded::<PhantomPinned>(1);
+    assert_unpin_value(mpmc_bounded_tx.disconnected());
+    let (mpmc_bounded_rc_tx, _mpmc_bounded_rc_rx) = mpmc::bounded::<Rc<u8>>(1);
+    assert_unpin_value(mpmc_bounded_rc_tx.disconnected());
+
+    let (mpmc_unbounded_tx, _mpmc_unbounded_rx) = mpmc::unbounded::<PhantomPinned>();
+    assert_unpin_value(mpmc_unbounded_tx.disconnected());
+    let (mpmc_unbounded_rc_tx, _mpmc_unbounded_rc_rx) = mpmc::unbounded::<Rc<u8>>();
+    assert_unpin_value(mpmc_unbounded_rc_tx.disconnected());
+
+    let (spmc_bounded_tx, _spmc_bounded_rx) = spmc::bounded::<PhantomPinned>(1);
+    assert_unpin_value(spmc_bounded_tx.disconnected());
+    let (spmc_bounded_rc_tx, _spmc_bounded_rc_rx) = spmc::bounded::<Rc<u8>>(1);
+    assert_unpin_value(spmc_bounded_rc_tx.disconnected());
+
+    let (spmc_unbounded_tx, _spmc_unbounded_rx) = spmc::unbounded::<PhantomPinned>();
+    assert_unpin_value(spmc_unbounded_tx.disconnected());
+    let (spmc_unbounded_rc_tx, _spmc_unbounded_rc_rx) = spmc::unbounded::<Rc<u8>>();
+    assert_unpin_value(spmc_unbounded_rc_tx.disconnected());
 
     let (broadcast_tx, mut broadcast_rx) = broadcast::mpmc::unbounded::<PinnedClone>();
     let mut broadcast_rx2 = broadcast_tx.subscribe();

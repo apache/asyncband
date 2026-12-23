@@ -16,11 +16,16 @@
 // under the License.
 
 use std::fmt;
+use std::future::Future;
 use std::mem;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
 use crate::internal::ring::RingSlots;
 use crate::internal::ring::Storage;
+use crate::internal::wakerset::WakerToken;
 use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
 use crate::mpmc::TryRecvError;
@@ -221,6 +226,52 @@ impl<T> BoundedSender<T> {
             Shared::General(shared) => !shared.has_receivers(),
         }
     }
+
+    /// Waits until every receiver has been dropped.
+    ///
+    /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
+    /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
+    /// continue to return `Poll::Ready(())`. Once this completes, every later [`send`](Self::send),
+    /// [`try_send`](Self::try_send), [`reserve`](Self::reserve), or
+    /// [`try_reserve`](Self::try_reserve) fails with a disconnection error, as does
+    /// [`Permit::send`] on a permit reserved earlier.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future unregisters only this wait without changing queue state,
+    /// capacity, or other senders. Calling `disconnected` again observes the same receiver
+    /// disconnection state and completes immediately if every receiver has already been dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// use std::future::pending;
+    ///
+    /// use asyncband::mpmc;
+    ///
+    /// let (sender, receiver) = mpmc::bounded::<u32>(1);
+    /// let competing = receiver.clone();
+    /// let producer = tokio::spawn(async move {
+    ///     tokio::select! {
+    ///         _ = pending::<u32>() => false,
+    ///         _ = sender.disconnected() => true,
+    ///     }
+    /// });
+    ///
+    /// drop(receiver);
+    /// // Still connected while a receiver remains.
+    /// drop(competing);
+    /// assert!(producer.await.unwrap());
+    /// # }
+    /// ```
+    pub fn disconnected(&self) -> impl Future<Output = ()> {
+        Disconnected {
+            shared: &self.shared,
+            token: None,
+        }
+    }
 }
 
 /// Receives values from the associated [`BoundedSender`] handles.
@@ -385,6 +436,36 @@ impl<T> Drop for Permit<'_, T> {
             // SAFETY: Only an unspent permit reaches Drop.
             Shared::Ring(shared) => unsafe { shared.release_reserved() },
             Shared::General(shared) => shared.release_reserved(),
+        }
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct Disconnected<'a, T> {
+    shared: &'a Shared<T>,
+    token: Option<WakerToken>,
+}
+
+impl<T> Future for Disconnected<'_, T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        match this.shared {
+            Shared::Ring(shared) => shared.poll_disconnected(&mut this.token, cx),
+            Shared::General(shared) => shared.poll_disconnected(&mut this.token, cx),
+        }
+    }
+}
+
+impl<T> Drop for Disconnected<'_, T> {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        match self.shared {
+            Shared::Ring(shared) => shared.cancel_disconnect_waiter(token),
+            Shared::General(shared) => shared.cancel_disconnect_waiter(token),
         }
     }
 }
