@@ -64,6 +64,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use crate::internal::mutex::Mutex;
+use crate::internal::waker_batch::WakerBatch;
 use crate::internal::wakerset::WakerSet;
 use crate::internal::wakerset::WakerToken;
 
@@ -228,7 +229,13 @@ impl Future for BarrierWait<'_> {
         if state.arrived == this.barrier.n {
             state.arrived = 0;
             state.generation = state.generation.wrapping_add(1);
-            let mut wakers = state.waiters.take_all();
+            if state.waiters.is_empty() {
+                drop(state);
+                return Poll::Ready(BarrierWaitResult(true));
+            }
+
+            let mut wakers = WakerBatch::new();
+            state.waiters.drain_into(&mut wakers);
             drop(state);
             wakers.wake_all();
             return Poll::Ready(BarrierWaitResult(true));

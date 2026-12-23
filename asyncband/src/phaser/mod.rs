@@ -128,6 +128,7 @@ use std::iter::FusedIterator;
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::MutexGuard;
 use std::task::Context;
 use std::task::Poll;
 
@@ -173,14 +174,24 @@ struct State {
 }
 
 impl State {
-    /// Advances a completed phase and returns its waiters for waking outside the lock.
-    fn advance_if_ready(&mut self) -> WakerBatch {
-        if self.closed || self.unarrived != 0 {
-            return WakerBatch::new();
+    /// Advances a completed phase and wakes its waiters after unlocking.
+    fn advance_and_unlock(mut state: MutexGuard<'_, State>) -> u64 {
+        if state.closed || state.unarrived != 0 {
+            return state.phase;
         }
-        self.phase = self.phase.wrapping_add(1);
-        self.unarrived = self.registered;
-        self.waiters.take_all()
+        state.phase = state.phase.wrapping_add(1);
+        state.unarrived = state.registered;
+        let phase = state.phase;
+        if state.waiters.is_empty() {
+            drop(state);
+            return phase;
+        }
+
+        let mut wakers = WakerBatch::new();
+        state.waiters.drain_into(&mut wakers);
+        drop(state);
+        wakers.wake_all();
+        phase
     }
 
     fn completion(&self, observed: u64) -> Poll<Result<u64, Closed>> {
@@ -406,9 +417,7 @@ impl Drop for PhaserParticipants {
         state.registered -= self.remaining;
         state.unarrived -= self.remaining;
         self.remaining = 0;
-        let mut wakers = state.advance_if_ready();
-        drop(state);
-        wakers.wake_all();
+        State::advance_and_unlock(state);
     }
 }
 
@@ -460,9 +469,7 @@ impl PhaserParticipant {
             state.unarrived -= 1;
         }
         self.arrived_phase = Some(phase);
-        let mut wakers = state.advance_if_ready();
-        drop(state);
-        wakers.wake_all();
+        State::advance_and_unlock(state);
         Ok(phase)
     }
 
@@ -515,9 +522,7 @@ impl PhaserParticipant {
         } else {
             Ok(state.phase)
         };
-        let mut wakers = state.advance_if_ready();
-        drop(state);
-        wakers.wake_all();
+        State::advance_and_unlock(state);
         result
     }
 }
@@ -607,10 +612,7 @@ impl Future for ParticipantWait<'_> {
         let observed = state.phase;
         state.unarrived -= 1;
         if state.unarrived == 0 {
-            let mut wakers = state.advance_if_ready();
-            let next = state.phase;
-            drop(state);
-            wakers.wake_all();
+            let next = State::advance_and_unlock(state);
             return Poll::Ready(Ok(next));
         }
 

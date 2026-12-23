@@ -64,6 +64,7 @@ use std::mem;
 use std::pin::Pin;
 use std::process;
 use std::sync::Arc;
+use std::sync::MutexGuard;
 use std::sync::atomic::AtomicBool;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::AtomicU64;
@@ -205,7 +206,7 @@ impl<T> Shared<T> {
 
     // Leave the old value with the caller so it can be dropped after unlocking. Borrowing the
     // input also keeps its destructor outside the lock if the version counter overflows.
-    fn publish(&self, slot: &mut Slot<T>, value: &mut T) -> WakerBatch {
+    fn publish_and_wake(&self, mut slot: MutexGuard<'_, Slot<T>>, value: &mut T) {
         let next_version = slot
             .version
             .checked_add(1)
@@ -214,10 +215,18 @@ impl<T> Shared<T> {
         mem::swap(&mut slot.value, value);
 
         let mut waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            self.version.store(next_version);
+            return;
+        }
+
+        let mut wakers = WakerBatch::new();
         // Detach registrations before publishing the new version to lock-free observers.
-        let wakers = waiters.take_all();
+        waiters.drain_into(&mut wakers);
         self.version.store(next_version);
-        wakers
+        drop(waiters);
+        drop(slot);
+        wakers.wake_all();
     }
 
     #[cold]
@@ -317,14 +326,12 @@ impl<T> Sender<T> {
     ///
     /// Panics if the channel has already published `u64::MAX` updates.
     pub fn send(&self, mut value: T) -> Result<(), SendError<T>> {
-        let mut wakers = {
-            let mut slot = self.shared.slot.lock();
-            if self.shared.receivers.load(Ordering::Acquire) == 0 {
-                return Err(SendError::new(value));
-            }
-            self.shared.publish(&mut slot, &mut value)
-        };
-        wakers.wake_all();
+        let slot = self.shared.slot.lock();
+        if self.shared.receivers.load(Ordering::Acquire) == 0 {
+            drop(slot);
+            return Err(SendError::new(value));
+        }
+        self.shared.publish_and_wake(slot, &mut value);
         Ok(())
     }
 
@@ -337,11 +344,8 @@ impl<T> Sender<T> {
     ///
     /// Panics if the channel has already published `u64::MAX` updates.
     pub fn send_replace(&self, mut value: T) -> T {
-        let mut wakers = {
-            let mut slot = self.shared.slot.lock();
-            self.shared.publish(&mut slot, &mut value)
-        };
-        wakers.wake_all();
+        let slot = self.shared.slot.lock();
+        self.shared.publish_and_wake(slot, &mut value);
         value
     }
 
