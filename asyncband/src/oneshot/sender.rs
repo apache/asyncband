@@ -44,6 +44,7 @@ use crate::oneshot::drop_message_and_deallocate_channel;
 ///
 /// You can share `&Sender<T>` across threads to call [`is_disconnected`](Self::is_disconnected)
 /// for any `T`. Moving the sender itself to another thread requires `T: Send`.
+#[must_use = "dropping the sender disconnects the channel without sending"]
 pub struct Sender<T> {
     channel_ptr: NonNull<Channel<T>>,
 }

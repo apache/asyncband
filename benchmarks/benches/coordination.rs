@@ -86,7 +86,7 @@ impl WaitGroupTasks for Asyncband {
         for _ in 0..count {
             let guard = wg.clone();
             runtime.spawn(async move {
-                black_box(guard);
+                let _guard = black_box(guard);
             });
         }
         runtime.block_on(wg.into_future());

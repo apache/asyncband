@@ -130,7 +130,6 @@ impl BarrierWaitResult {
     /// assert!(barrier.wait().await.is_leader());
     /// # }
     /// ```
-    #[must_use]
     pub fn is_leader(&self) -> bool {
         self.0
     }
