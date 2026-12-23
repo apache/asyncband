@@ -156,6 +156,7 @@ impl Future for Shutdown {
 /// Keeps shutdown completion pending until the guard is dropped.
 ///
 /// See the [module level documentation](self) for more.
+#[must_use = "dropping the guard releases its hold on shutdown completion"]
 #[derive(Debug, Clone)]
 pub struct ShutdownGuard {
     watch: ShutdownWatch,

@@ -279,6 +279,7 @@ impl Shared {
 /// A handle representing one participant in a dynamically sized wait group.
 ///
 /// See the [module level documentation](self) for more.
+#[must_use = "dropping a WaitGroup marks its participant complete"]
 pub struct WaitGroup {
     // All live participants share one collective reference in `State::refs`.
     state: Shared,

@@ -33,6 +33,7 @@ All significant changes to this project will be documented in this file.
 
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
 * Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.
+* Mark `pool::bounded::Object`, `pool::unbounded::Object`, `oneshot::Sender`, `oneshot::Recv`, `WaitGroup`, and `ShutdownGuard` as `#[must_use]` so ignoring their returned values emits a compiler warning, and remove `#[must_use]` from `BarrierWaitResult::is_leader`.
 
 ### Performance improvements
 

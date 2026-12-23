@@ -204,6 +204,7 @@ impl<T> Drop for Receiver<T> {
 /// Dropping this future disconnects the channel and discards any unread message, even if the
 /// future was never polled. To keep the operation alive when another branch wins a selection,
 /// retain the same future and select on `&mut Recv`.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Recv<T> {
     channel_ptr: NonNull<Channel<T>>,
 }
