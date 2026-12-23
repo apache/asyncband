@@ -30,9 +30,7 @@ use std::fmt;
 use std::panic::RefUnwindSafe;
 use std::panic::UnwindSafe;
 
-use crate::internal::once_state::InitGuard;
-use crate::internal::once_state::OnceState;
-use crate::internal::value_cell::ValueCell;
+use crate::internal::once_cell;
 
 /// A thread-safe cell that stores one value from an initializer supplied at access time.
 ///
@@ -59,8 +57,7 @@ use crate::internal::value_cell::ValueCell;
 /// # }
 /// ```
 pub struct OnceCell<T> {
-    value: ValueCell<T>,
-    state: OnceState,
+    cell: once_cell::OnceCell<T>,
 }
 
 impl<T: UnwindSafe> UnwindSafe for OnceCell<T> {}
@@ -77,22 +74,15 @@ impl<T> OnceCell<T> {
     /// Creates a new empty `OnceCell`.
     pub const fn new() -> Self {
         Self {
-            value: ValueCell::empty(),
-            state: OnceState::new(false),
+            cell: once_cell::OnceCell::new(),
         }
     }
 
     /// Creates a new `OnceCell` initialized with the provided value.
     pub const fn from_value(value: T) -> Self {
         Self {
-            value: ValueCell::with_value(value),
-            state: OnceState::new(true),
+            cell: once_cell::OnceCell::from_value(value),
         }
-    }
-
-    /// Returns whether the cell contains a value.
-    pub(crate) fn initialized(&self) -> bool {
-        self.value.is_published()
     }
 
     /// Returns a shared reference to the stored value without waiting.
@@ -100,7 +90,7 @@ impl<T> OnceCell<T> {
     /// Yields [`None`] while the cell is empty, including when another task is in the middle of
     /// initializing it.
     pub fn get(&self) -> Option<&T> {
-        self.value.get()
+        self.cell.get()
     }
 
     /// Returns an exclusive reference to the stored value without waiting or initializing.
@@ -108,7 +98,7 @@ impl<T> OnceCell<T> {
     /// Yields [`None`] when the cell is empty. Because `&mut self` forbids concurrent access, no
     /// asynchronous initialization can be in flight during this call.
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        self.value.get_mut()
+        self.cell.get_mut()
     }
 
     /// Waits until a value is published and returns a shared reference to it.
@@ -146,12 +136,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn wait(&self) -> &T {
-        if let Some(value) = self.get() {
-            return value;
-        }
-
-        self.state.wait().await;
-        self.get().expect("completed OnceCell must contain a value")
+        self.cell.wait().await
     }
 
     /// Returns a reference to the stored value, initializing the cell with `init` when needed.
@@ -180,6 +165,7 @@ impl<T> OnceCell<T> {
         F: AsyncFnOnce() -> T,
     {
         match self
+            .cell
             .get_or_try_init(async || Ok::<T, Infallible>(init().await))
             .await
         {
@@ -218,16 +204,7 @@ impl<T> OnceCell<T> {
     where
         F: AsyncFnOnce() -> Result<T, E>,
     {
-        if let Some(v) = self.get() {
-            return Ok(v);
-        }
-
-        let Some(guard) = self.state.acquire_init().await else {
-            return Ok(self.get().expect("completed OnceCell must contain a value"));
-        };
-
-        let value = init().await?;
-        Ok(self.set_value(value, guard))
+        self.cell.get_or_try_init(init).await
     }
 
     /// Returns mutable access to the stored value, running `init` if the cell is empty.
@@ -262,6 +239,7 @@ impl<T> OnceCell<T> {
         F: AsyncFnOnce() -> T,
     {
         match self
+            .cell
             .get_mut_or_try_init(async || Ok::<T, Infallible>(init().await))
             .await
         {
@@ -313,18 +291,7 @@ impl<T> OnceCell<T> {
     where
         F: AsyncFnOnce() -> Result<T, E>,
     {
-        // Check the flag before borrowing so the fallback branch can call `set_value_mut`.
-        if self.value.has_value_mut() {
-            debug_assert!(self.state.is_completed());
-            return Ok(self
-                .value
-                .get_mut()
-                .expect("OnceCell initialized value missing"));
-        }
-
-        self.state.reset_mut();
-        let value = init().await?;
-        Ok(self.set_value_mut(value))
+        self.cell.get_mut_or_try_init(init).await
     }
 
     /// Stores `value` if the cell is empty and returns a reference to it.
@@ -361,17 +328,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn try_insert(&self, value: T) -> Result<&T, (&T, T)> {
-        if let Some(existing) = self.get() {
-            return Err((existing, value));
-        }
-
-        match self.state.acquire_init().await {
-            Some(guard) => Ok(self.set_value(value, guard)),
-            None => Err((
-                self.get().expect("completed OnceCell must contain a value"),
-                value,
-            )),
-        }
+        self.cell.try_insert(value).await
     }
 
     /// Stores `value` if the cell is empty.
@@ -417,20 +374,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn set(&self, value: T) -> Result<(), T> {
-        if self.initialized() {
-            return Err(value);
-        }
-
-        match self.state.acquire_init().await {
-            Some(guard) => {
-                self.set_value(value, guard);
-                Ok(())
-            }
-            None => {
-                debug_assert!(self.initialized());
-                Err(value)
-            }
-        }
+        self.cell.set(value).await
     }
 
     /// Consumes the cell and extracts its stored value, or [`None`] if empty.
@@ -450,7 +394,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub fn into_inner(self) -> Option<T> {
-        self.value.into_inner()
+        self.cell.into_inner()
     }
 
     /// Removes the stored value, leaving the cell empty so a future call can populate it again.
@@ -473,23 +417,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub fn take(&mut self) -> Option<T> {
-        self.state.reset_mut();
-        self.value.take()
-    }
-
-    fn set_value(&self, value: T, guard: InitGuard<'_>) -> &T {
-        // SAFETY: `guard` holds exclusive initialization ownership and no value was published
-        // before this attempt began. Publishing before `guard.complete()` ensures woken callers
-        // observe the stored value.
-        let published = unsafe { self.value.publish(value) };
-        guard.complete();
-        published
-    }
-
-    fn set_value_mut(&mut self, value: T) -> &mut T {
-        let stored = self.value.init_mut(value);
-        self.state.complete_mut();
-        stored
+        self.cell.take()
     }
 }
 

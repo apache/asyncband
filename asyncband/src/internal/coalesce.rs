@@ -30,7 +30,7 @@ use std::sync::atomic::fence;
 use hashbrown::HashTable;
 
 use crate::internal::mutex::Mutex;
-use crate::once::OnceCell;
+use crate::internal::once_cell::OnceCell;
 
 pub struct Entry<K, V> {
     hash: u64,
