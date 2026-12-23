@@ -205,7 +205,7 @@ impl<T: ?Sized> RwLock<T> {
     /// Borrows the value exclusively through an exclusive borrow of the lock itself.
     ///
     /// This requires no acquisition because existing guards prevent borrowing the lock mutably.
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         self.c.get_mut()
     }
 }

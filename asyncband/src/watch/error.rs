@@ -28,7 +28,7 @@ pub struct SendError<T>(T);
 
 impl<T> SendError<T> {
     /// Returns a reference to the value that could not be sent.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         &self.0
     }
 

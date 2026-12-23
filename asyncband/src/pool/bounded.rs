@@ -113,24 +113,24 @@ impl PoolConfig {
     /// Creates a new [`PoolConfig`] for a pool with the given maximum size.
     ///
     /// [`Pool::new`] panics if `max_size` is zero.
-    pub fn new(max_size: usize) -> Self {
+    pub const fn new(max_size: usize) -> Self {
         Self {
             max_size,
-            queue_strategy: QueueStrategy::default(),
-            recycle_cancelled_strategy: RecycleCancelledStrategy::default(),
+            queue_strategy: QueueStrategy::Fifo,
+            recycle_cancelled_strategy: RecycleCancelledStrategy::Detach,
         }
     }
 
     /// Returns a new [`PoolConfig`] with the specified queue strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
+    pub const fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
         self.queue_strategy = queue_strategy;
         self
     }
 
     /// Returns a new [`PoolConfig`] with the specified recycle cancelled strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_recycle_cancelled_strategy(
+    pub const fn with_recycle_cancelled_strategy(
         mut self,
         recycle_cancelled_strategy: RecycleCancelledStrategy,
     ) -> Self {
@@ -530,7 +530,7 @@ impl<M: ManageObject> Object<M> {
     }
 
     /// Returns the status of the object.
-    pub fn status(&self) -> ObjectStatus {
+    pub const fn status(&self) -> ObjectStatus {
         // INVARIANT: `state` is `Some` until this object is detached or dropped.
         self.state.as_ref().unwrap().status
     }

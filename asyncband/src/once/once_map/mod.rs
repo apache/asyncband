@@ -98,7 +98,7 @@ where
     S: BuildHasher,
 {
     /// Creates a new [`OnceMap`] with the given hasher.
-    pub fn with_hasher(hasher: S) -> Self {
+    pub const fn with_hasher(hasher: S) -> Self {
         Self {
             table: EntryTable::with_hasher(hasher),
         }

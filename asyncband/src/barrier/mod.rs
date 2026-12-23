@@ -131,7 +131,7 @@ impl BarrierWaitResult {
     /// # }
     /// ```
     #[must_use]
-    pub fn is_leader(&self) -> bool {
+    pub const fn is_leader(&self) -> bool {
         self.0
     }
 }
