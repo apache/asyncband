@@ -30,6 +30,8 @@ use std::task::Poll;
 use std::thread;
 
 use asyncband::mpsc;
+use asyncband::mpsc::RecvError;
+use asyncband::mpsc::SendError;
 use asyncband::mpsc::TrySendError;
 use tests_integration::WakeCounter;
 use tests_integration::assert_completes_without_deadlock;
@@ -43,7 +45,10 @@ trait MpscSender: Clone + Send + Sync + 'static {
 
     fn pair() -> (Self, Self::Receiver);
     fn is_disconnected(&self) -> bool;
-    fn disconnected(&self) -> impl Future<Output = ()> + Unpin;
+    fn disconnected(&self) -> impl Future<Output = ()> + Unpin + Send;
+    fn send_async(&self, value: usize)
+    -> impl Future<Output = Result<(), SendError<usize>>> + Send;
+    async fn recv_async(rx: &mut Self::Receiver) -> Result<usize, RecvError>;
     fn send_now(&self, value: usize) -> Result<(), usize>;
     fn recv_now(rx: &mut Self::Receiver) -> Option<usize>;
 }
@@ -59,8 +64,16 @@ impl MpscSender for mpsc::BoundedSender<usize> {
         Self::is_disconnected(self)
     }
 
-    fn disconnected(&self) -> impl Future<Output = ()> + Unpin {
+    fn disconnected(&self) -> impl Future<Output = ()> + Unpin + Send {
         Self::disconnected(self)
+    }
+
+    async fn send_async(&self, value: usize) -> Result<(), SendError<usize>> {
+        self.send(value).await
+    }
+
+    async fn recv_async(rx: &mut Self::Receiver) -> Result<usize, RecvError> {
+        rx.recv().await
     }
 
     fn send_now(&self, value: usize) -> Result<(), usize> {
@@ -85,8 +98,16 @@ impl MpscSender for mpsc::UnboundedSender<usize> {
         Self::is_disconnected(self)
     }
 
-    fn disconnected(&self) -> impl Future<Output = ()> + Unpin {
+    fn disconnected(&self) -> impl Future<Output = ()> + Unpin + Send {
         Self::disconnected(self)
+    }
+
+    async fn send_async(&self, value: usize) -> Result<(), SendError<usize>> {
+        self.send(value)
+    }
+
+    async fn recv_async(rx: &mut Self::Receiver) -> Result<usize, RecvError> {
+        rx.recv().await
     }
 
     fn send_now(&self, value: usize) -> Result<(), usize> {
@@ -300,11 +321,8 @@ fn receiver_drop_wakes_disconnected_waiters_before_payload_destructor_panics() {
     assert_wakes_before_panic(tx.disconnected(), rx);
 }
 
-#[tokio::test]
-#[cfg_attr(miri, ignore = "requires an OS-backed Tokio runtime")]
-async fn select_loop_forwards_items_and_stops_when_receiver_drops() {
+async fn verify_select_forwarding<S: MpscSender>((tx, mut rx): (S, S::Receiver), items: &[usize]) {
     let (upstream_tx, mut upstream_rx) = mpsc::unbounded();
-    let (tx, mut rx) = mpsc::bounded(2);
 
     let forwarder = tokio::spawn(async move {
         let mut forwarded = 0usize;
@@ -312,7 +330,7 @@ async fn select_loop_forwards_items_and_stops_when_receiver_drops() {
             tokio::select! {
                 item = upstream_rx.recv() => {
                     let Ok(item) = item else { break };
-                    if tx.send(item).await.is_err() {
+                    if tx.send_async(item).await.is_err() {
                         break;
                     }
                     forwarded += 1;
@@ -323,39 +341,22 @@ async fn select_loop_forwards_items_and_stops_when_receiver_drops() {
         forwarded
     });
 
-    upstream_tx.send(1).unwrap();
-    upstream_tx.send(2).unwrap();
-    assert_eq!(rx.recv().await, Ok(1));
-    assert_eq!(rx.recv().await, Ok(2));
+    for &item in items {
+        upstream_tx.send(item).unwrap();
+    }
+    for &item in items {
+        assert_eq!(S::recv_async(&mut rx).await, Ok(item));
+    }
 
     // Upstream stays alive and idle; dropping the downstream receiver must wake `disconnected()`.
     drop(rx);
-    assert_eq!(forwarder.await.unwrap(), 2);
+    assert_eq!(forwarder.await.unwrap(), items.len());
     drop(upstream_tx);
+}
 
-    let (upstream_tx, mut upstream_rx) = mpsc::unbounded();
-    let (tx, mut rx) = mpsc::unbounded();
-
-    let forwarder = tokio::spawn(async move {
-        let mut forwarded = 0usize;
-        loop {
-            tokio::select! {
-                item = upstream_rx.recv() => {
-                    let Ok(item) = item else { break };
-                    if tx.send(item).is_err() {
-                        break;
-                    }
-                    forwarded += 1;
-                }
-                _ = tx.disconnected() => break,
-            }
-        }
-        forwarded
-    });
-
-    upstream_tx.send(3).unwrap();
-    assert_eq!(rx.recv().await, Ok(3));
-    drop(rx);
-    assert_eq!(forwarder.await.unwrap(), 1);
-    drop(upstream_tx);
+#[tokio::test]
+#[cfg_attr(miri, ignore = "requires an OS-backed Tokio runtime")]
+async fn select_loop_forwards_items_and_stops_when_receiver_drops() {
+    verify_select_forwarding(mpsc::bounded(2), &[1, 2]).await;
+    verify_select_forwarding(mpsc::unbounded(), &[3]).await;
 }

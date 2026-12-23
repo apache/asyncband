@@ -183,9 +183,9 @@ impl<T> Future for Disconnected<'_, T> {
 
 impl<T> Drop for Disconnected<'_, T> {
     fn drop(&mut self) {
-        if self.token.is_none() {
+        let Some(token) = self.token.take() else {
             return;
-        }
+        };
         let mut state = self.shared.lock();
         if !state.receiver {
             return;
@@ -193,7 +193,7 @@ impl<T> Drop for Disconnected<'_, T> {
         let retired = state
             .disconnect_waiters
             .as_mut()
-            .and_then(|waiters| waiters.unregister(&mut self.token));
+            .map(|waiters| waiters.remove(token));
         drop(state);
         drop(retired);
     }

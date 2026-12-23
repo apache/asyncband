@@ -29,7 +29,7 @@ All significant changes to this project will be documented in this file.
 
 ### New features
 
-* Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped; each channel retains a small inline disconnect-wait slot without extra heap allocation until `disconnected` is polled.
+* Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped.
 
 ### Improvements
 

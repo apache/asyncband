@@ -577,7 +577,7 @@ impl<T> Shared<T> {
         Poll::Pending
     }
 
-    pub fn cancel_disconnect_waiter(&self, token: &mut Option<WakerToken>) {
+    pub fn cancel_disconnect_waiter(&self, token: WakerToken) {
         if !self.has_receiver() {
             return;
         }
@@ -588,7 +588,7 @@ impl<T> Shared<T> {
         let retired = control
             .disconnect_waiters
             .as_mut()
-            .and_then(|waiters| waiters.unregister(token));
+            .map(|waiters| waiters.remove(token));
         drop(control);
         drop(retired);
     }

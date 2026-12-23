@@ -474,8 +474,8 @@ impl<T> Future for Disconnected<'_, T> {
 impl<T> Drop for Disconnected<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        if self.token.is_some() {
-            self.shared.cancel_disconnect_waiter(&mut self.token);
+        if let Some(token) = self.token.take() {
+            self.shared.cancel_disconnect_waiter(token);
         }
     }
 }
