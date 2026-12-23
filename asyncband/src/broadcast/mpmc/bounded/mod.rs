@@ -58,8 +58,6 @@
 //!
 //! # Examples
 //!
-//! Basic usage:
-//!
 //! ```
 //! use asyncband::broadcast::mpmc;
 //!
@@ -76,31 +74,6 @@
 //! assert_eq!(*metrics.recv().await.unwrap(), "started");
 //! assert_eq!(*metrics.recv().await.unwrap(), "finished");
 //! # }
-//! ```
-//!
-//! The slowest receiver holds the capacity:
-//!
-//! ```
-//! use asyncband::broadcast::mpmc;
-//! use asyncband::broadcast::mpmc::TrySendError;
-//!
-//! let (tx, mut rx1) = mpmc::bounded(2);
-//! let rx2 = tx.subscribe();
-//!
-//! tx.try_send(1).unwrap();
-//! tx.try_send(2).unwrap();
-//! assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)));
-//!
-//! // `rx1` draining is not enough: `rx2` has read neither message, so both stay retained.
-//! assert_eq!(*rx1.try_recv().unwrap(), 1);
-//! assert_eq!(tx.retained_message_count(), 2);
-//! assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)));
-//!
-//! // Dropping the lagging receiver releases the backlog only it was holding. `rx1` has still not
-//! // read the second message, so that one stays.
-//! drop(rx2);
-//! assert_eq!(tx.retained_message_count(), 1);
-//! tx.try_send(3).unwrap();
 //! ```
 
 use std::fmt;
@@ -156,6 +129,28 @@ mod tests;
 /// let (tx, mut rx) = mpmc::bounded(1);
 /// tx.try_send(10).unwrap();
 /// assert_eq!(*rx.try_recv().unwrap(), 10);
+/// ```
+///
+/// The slowest receiver determines when a slot becomes available.
+///
+/// ```
+/// use asyncband::broadcast::mpmc;
+/// use asyncband::broadcast::mpmc::TrySendError;
+///
+/// let (tx, mut fast) = mpmc::bounded(2);
+/// let slow = tx.subscribe();
+/// tx.try_send(1).unwrap();
+/// tx.try_send(2).unwrap();
+///
+/// // Both messages are still unread by `slow`.
+/// assert_eq!(*fast.try_recv().unwrap(), 1);
+/// assert_eq!(tx.retained_message_count(), 2);
+/// assert_eq!(tx.try_send(3), Err(TrySendError::Full(3)));
+///
+/// // Dropping `slow` frees the first slot. `fast` still needs the second message.
+/// drop(slow);
+/// assert_eq!(tx.retained_message_count(), 1);
+/// tx.try_send(3).unwrap();
 /// ```
 #[track_caller]
 pub fn bounded<T>(capacity: usize) -> (BoundedSender<T>, BoundedReceiver<T>) {
