@@ -46,6 +46,8 @@ use crate::internal::mutex::Mutex;
 use crate::internal::register_waker;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
+use crate::internal::wakerset::WakerSet;
+use crate::internal::wakerset::WakerToken;
 use crate::mpsc::RecvError;
 use crate::mpsc::SendError;
 use crate::mpsc::TryRecvError;
@@ -392,6 +394,7 @@ struct Control {
     recv_waker: Option<Waker>,
     recv_slot_ticket: Option<u64>,
     send_waiters: WaitList<GrantWaiter>,
+    disconnect_waiters: Option<Box<WakerSet>>,
 }
 
 struct DrainGuard<'a, T> {
@@ -465,6 +468,7 @@ impl<T> Shared<T> {
                     recv_waker: None,
                     recv_slot_ticket: None,
                     send_waiters: WaitList::new(),
+                    disconnect_waiters: None,
                 }),
             }),
         })
@@ -505,7 +509,7 @@ impl<T> Shared<T> {
     }
 
     pub fn drop_receiver(&self, head: u64) {
-        let (final_tail, recv_waker, mut waiters) = {
+        let (final_tail, recv_waker, mut waiters, disconnect_waiters) = {
             let mut control = self.endpoint.control.lock();
             control.rx_alive = false;
             // Seal `acquired` and `tail` under `control` before storing `rx_alive = false` so no
@@ -519,16 +523,21 @@ impl<T> Shared<T> {
             if size_of::<T>() == 0 {
                 p.tail.fetch_and(!RX_WAITING_BIT, Ordering::Release);
             }
-            self.endpoint.rx_alive.store(false, Ordering::Release);
             control.recv_slot_ticket = None;
             let recv_waker = control.recv_waker.take();
             let waiters = mem::replace(&mut control.send_waiters, WaitList::new());
-            (final_tail, recv_waker, waiters)
+            let disconnect_waiters = control.disconnect_waiters.take();
+            self.endpoint.rx_alive.store(false, Ordering::Release);
+            (final_tail, recv_waker, waiters, disconnect_waiters)
         };
 
-        // Notify blocked senders before destroying buffered values, whose destructors may panic.
+        // Notify blocked senders and disconnect waiters before destroying buffered values, whose
+        // destructors may panic.
         while let Some(waker) = waiters.take_waiting_waker() {
             waker.wake();
+        }
+        if let Some(disconnect_waiters) = disconnect_waiters {
+            disconnect_waiters.wake_all();
         }
         drop((waiters, recv_waker));
 
@@ -543,6 +552,45 @@ impl<T> Shared<T> {
     #[inline]
     pub fn has_receiver(&self) -> bool {
         self.endpoint.rx_alive.load(Ordering::Acquire)
+    }
+
+    pub fn poll_disconnected(
+        &self,
+        token: &mut Option<WakerToken>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        if !self.has_receiver() {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let mut control = self.endpoint.control.lock();
+        if !control.rx_alive {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let retired = control
+            .disconnect_waiters
+            .get_or_insert_default()
+            .register(token, cx.waker());
+        drop(control);
+        drop(retired);
+        Poll::Pending
+    }
+
+    pub fn cancel_disconnect_waiter(&self, token: WakerToken) {
+        if !self.has_receiver() {
+            return;
+        }
+        let mut control = self.endpoint.control.lock();
+        if !control.rx_alive {
+            return;
+        }
+        let retired = control
+            .disconnect_waiters
+            .as_mut()
+            .map(|waiters| waiters.remove(token));
+        drop(control);
+        drop(retired);
     }
 
     #[inline]

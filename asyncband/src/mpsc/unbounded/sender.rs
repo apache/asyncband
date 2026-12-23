@@ -16,9 +16,14 @@
 // under the License.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
 use crate::internal::mutex::Mutex;
+use crate::internal::wakerset::WakerToken;
 use crate::mpsc::SendError;
 use crate::mpsc::unbounded::State;
 
@@ -106,5 +111,90 @@ impl<T> UnboundedSender<T> {
     /// ```
     pub fn is_disconnected(&self) -> bool {
         !self.shared.lock().receiver
+    }
+
+    /// Waits until the receiver has been dropped.
+    ///
+    /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
+    /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
+    /// continue to return `Poll::Ready(())`. Once this completes, every later [`send`](Self::send)
+    /// fails with a disconnection error.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a pending future unregisters only this wait without changing channel state or
+    /// other senders. Calling `disconnected` again observes the same receiver disconnection state
+    /// and completes immediately if the receiver has already been dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main]
+    /// # async fn main() {
+    /// use std::future::pending;
+    ///
+    /// use asyncband::mpsc;
+    ///
+    /// let (tx, rx) = mpsc::unbounded::<u32>();
+    /// let producer = tokio::spawn(async move {
+    ///     tokio::select! {
+    ///         _ = pending::<u32>() => false,
+    ///         _ = tx.disconnected() => true,
+    ///     }
+    /// });
+    ///
+    /// drop(rx);
+    /// assert!(producer.await.unwrap());
+    /// # }
+    /// ```
+    pub fn disconnected(&self) -> impl Future<Output = ()> {
+        Disconnected {
+            shared: &self.shared,
+            token: None,
+        }
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+struct Disconnected<'a, T> {
+    shared: &'a Mutex<State<T>>,
+    token: Option<WakerToken>,
+}
+
+impl<T> Future for Disconnected<'_, T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let mut state = this.shared.lock();
+        if !state.receiver {
+            this.token = None;
+            return Poll::Ready(());
+        }
+        let retired = state
+            .disconnect_waiters
+            .get_or_insert_default()
+            .register(&mut this.token, cx.waker());
+        drop(state);
+        drop(retired);
+        Poll::Pending
+    }
+}
+
+impl<T> Drop for Disconnected<'_, T> {
+    fn drop(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let mut state = self.shared.lock();
+        if !state.receiver {
+            return;
+        }
+        let retired = state
+            .disconnect_waiters
+            .as_mut()
+            .map(|waiters| waiters.remove(token));
+        drop(state);
+        drop(retired);
     }
 }

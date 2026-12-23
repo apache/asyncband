@@ -30,10 +30,12 @@ use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
 
-// Public channel contracts. The other suites cover backpressure, callbacks, and concurrency.
+// Public channel contracts. The other suites cover backpressure, callbacks, concurrency,
+// disconnection waits, and reservations.
 mod backpressure;
 mod callbacks;
 mod concurrency;
+mod disconnected;
 mod reservation;
 
 #[test]

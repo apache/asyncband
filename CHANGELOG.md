@@ -31,6 +31,10 @@ All significant changes to this project will be documented in this file.
 * The `once-map` and `singleflight` features no longer enable `once-cell`. Enable `once-cell` explicitly if you also use `asyncband::once::OnceCell`.
 * Require `K: UnwindSafe` and `V: UnwindSafe` for `UnwindSafe`, and `K: RefUnwindSafe + UnwindSafe` and `V: RefUnwindSafe + UnwindSafe` for `RefUnwindSafe`, on `once::OnceMap` and `singleflight::Group`. Wrap non-unwind-safe keys or values in `std::panic::AssertUnwindSafe` when crossing `catch_unwind` boundaries.
 
+### New features
+
+* Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped.
+
 ### Improvements
 
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
