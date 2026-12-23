@@ -516,9 +516,10 @@ impl<T> Shared<T> {
         // SAFETY: `base` points to a valid allocated slot in `0..self.ring.capacity` while the
         // receiver is still alive.
         let state = unsafe { SlotRing::<T>::slot_state_at(base) };
-        // Unpolled drops observe `SLOT_EMPTY`; `SLOT_READY` means the head producer already
-        // observed `SLOT_RX_WAITING` (if armed) and is responsible for clearing the waker.
-        if state.load(Ordering::Relaxed) != SLOT_RX_WAITING {
+        // Unpolled drops on an empty slot observe `SLOT_EMPTY` and avoid locking. `SLOT_READY`
+        // still enters `control` so a producer that already published the slot cannot wake the
+        // cancelled waker after drop.
+        if state.load(Ordering::Relaxed) == SLOT_EMPTY {
             return;
         }
         let waker = {
@@ -1208,42 +1209,92 @@ mod tests {
 
     #[test]
     fn cancelled_inflight_slot_recv_does_not_wake_cancelled_waker() {
+        struct InFlightSlot<'a> {
+            shared: &'a Shared<u64>,
+            ticket: u64,
+            published: bool,
+        }
+
+        impl<'a> InFlightSlot<'a> {
+            fn claim(shared: &'a Shared<u64>, expected_ticket: u64) -> Self {
+                shared.try_acquire_capacity().unwrap();
+                let raw = shared.producer.tail.fetch_add(1, Ordering::AcqRel);
+                let slot = Self {
+                    shared,
+                    ticket: raw & TICKET_MASK,
+                    published: false,
+                };
+                assert_eq!(slot.ticket, expected_ticket);
+                slot
+            }
+
+            fn state(&self) -> u8 {
+                let base = self.shared.ring.slot_base(self.ticket);
+                // SAFETY: `self.ticket` maps to a live slot while the receiver is alive.
+                unsafe { SlotRing::<u64>::slot_state_at(base) }.load(Ordering::Acquire)
+            }
+
+            fn publish(&mut self, value: u64) -> u8 {
+                let base = self.shared.ring.slot_base(self.ticket);
+                self.published = true;
+                // SAFETY: `self.ticket` was claimed and has not been published while `rx` is alive.
+                unsafe {
+                    SlotRing::<u64>::slot_value_at(base).write(value);
+                    SlotRing::<u64>::slot_state_at(base).swap(SLOT_READY, Ordering::Release)
+                }
+            }
+        }
+
+        impl Drop for InFlightSlot<'_> {
+            fn drop(&mut self) {
+                if !self.published {
+                    // Publish before `rx` drops during unwind so `DrainGuard` cannot hang.
+                    let _ = self.publish(0);
+                }
+            }
+        }
+
         let shared = Shared::<u64>::new(NonZeroUsize::new(4).unwrap());
         let _tx = BoundedSender::new(shared.clone());
         let mut rx = BoundedReceiver::new(shared.clone());
 
-        shared.try_acquire_capacity().unwrap();
-        let raw = shared.producer.tail.fetch_add(1, Ordering::AcqRel);
-        assert_eq!(raw & TICKET_MASK, 0);
-
-        let (waker, wake) = WakeCounter::new();
-        let mut cx = Context::from_waker(&waker);
-        let base = shared.ring.slot_base(0);
-
+        // Case 1: drop the pending `recv` before publication; the slot disarms back to
+        // `SLOT_EMPTY`.
         {
-            let mut fut = pin!(rx.recv());
-            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
-            assert_eq!(
-                unsafe { SlotRing::<u64>::slot_state_at(base) }.load(Ordering::Acquire),
-                SLOT_RX_WAITING
-            );
+            let mut slot = InFlightSlot::claim(&shared, 0);
+            let (waker, wake) = WakeCounter::new();
+            let mut cx = Context::from_waker(&waker);
+
+            {
+                let mut fut = pin!(rx.recv());
+                assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+                assert_eq!(slot.state(), SLOT_RX_WAITING);
+            }
+            assert_eq!(slot.state(), SLOT_EMPTY);
+
+            assert_eq!(slot.publish(42), SLOT_EMPTY);
+            assert_eq!(wake.count(), 0);
+            assert_eq!(rx.try_recv(), Ok(42));
         }
-        assert_eq!(
-            unsafe { SlotRing::<u64>::slot_state_at(base) }.load(Ordering::Acquire),
-            SLOT_EMPTY
-        );
 
-        let prev_slot = unsafe {
-            SlotRing::<u64>::slot_value_at(base).write(42);
-            SlotRing::<u64>::slot_state_at(base).swap(SLOT_READY, Ordering::Release)
-        };
-        assert_eq!(prev_slot, SLOT_EMPTY);
-        // Even if a racing producer observed `SLOT_RX_WAITING` before cancellation and enters the
-        // wake path, the cancelled waker must already be cleared.
-        shared.wake_receiver_for_slot(0);
+        // Case 2: producer publishes `SLOT_READY` first, then `recv` drops before the wake path
+        // runs; `cancel_recv_wait` still clears the waker without disturbing `SLOT_READY`.
+        {
+            let mut slot = InFlightSlot::claim(&shared, 1);
+            let (waker, wake) = WakeCounter::new();
+            let mut cx = Context::from_waker(&waker);
 
-        assert_eq!(wake.count(), 0);
-        assert_eq!(rx.try_recv(), Ok(42));
+            {
+                let mut fut = pin!(rx.recv());
+                assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+                assert_eq!(slot.publish(99), SLOT_RX_WAITING);
+            }
+            assert_eq!(slot.state(), SLOT_READY);
+            shared.wake_receiver_for_slot(1);
+
+            assert_eq!(wake.count(), 0);
+            assert_eq!(rx.try_recv(), Ok(99));
+        }
     }
 
     #[test]
