@@ -236,9 +236,6 @@ impl<T: Send> ManageObject for NeverManageObject<T> {
 
 /// Generic runtime-agnostic unbounded object pool.
 ///
-/// `Debug` shows the configuration. Use [`Pool::status`] for a consistent snapshot of
-/// the total and idle object counts.
-///
 /// See the [module level documentation](self) for more.
 pub struct Pool<T, M: ManageObject<Object = T> = NeverManageObject<T>> {
     core: PoolCore<T, M>,
@@ -480,9 +477,14 @@ where
     M: ManageObject<Object = T>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Object")
-            .field("state", &self.state)
-            .finish()
+        match &self.state {
+            Some(state) => f
+                .debug_struct("Object")
+                .field("object", &state.o)
+                .field("status", &state.status)
+                .finish(),
+            None => f.debug_struct("Object").finish_non_exhaustive(),
+        }
     }
 }
 

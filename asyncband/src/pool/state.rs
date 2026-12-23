@@ -33,7 +33,6 @@ use crate::pool::QueueStrategy;
 use crate::pool::RecycleCancelledStrategy;
 use crate::pool::RetainResult;
 
-#[derive(Debug)]
 pub struct ObjectState<T> {
     pub o: T,
     pub status: ObjectStatus,
