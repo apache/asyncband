@@ -144,6 +144,8 @@ async fn forget_detaches_in_flight_work() {
     });
     tokio::pin!(first);
     assert!(poll_once(first.as_mut()).is_pending());
+    let mut first_waiter = pin!(group.work("key".to_owned(), async || unreachable!()));
+    assert!(poll_once(first_waiter.as_mut()).is_pending());
 
     group.forget("key");
 
@@ -157,9 +159,14 @@ async fn forget_detaches_in_flight_work() {
     assert_eq!(counter.load(Ordering::SeqCst), 2);
 
     first_release_tx.send(()).unwrap();
-    second_release_tx.send(()).unwrap();
     assert_eq!(first.await, "val1");
+    assert_eq!(poll_once(first_waiter.as_mut()), Poll::Ready("val1"));
+
+    let mut second_waiter = pin!(group.work("key".to_owned(), async || unreachable!()));
+    assert!(poll_once(second_waiter.as_mut()).is_pending());
+    second_release_tx.send(()).unwrap();
     assert_eq!(second.await, "val2");
+    assert_eq!(poll_once(second_waiter.as_mut()), Poll::Ready("val2"));
 }
 
 #[tokio::test]
