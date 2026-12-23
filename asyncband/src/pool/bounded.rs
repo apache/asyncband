@@ -205,10 +205,12 @@ impl<M: ManageObject> Pool<M> {
     /// Creates objects until the pool approaches `target_idle` idle objects.
     ///
     /// The pool reserves only capacity that is immediately available and never waits for
-    /// checked-out objects. Existing idle objects count toward the target, and the pool's
-    /// maximum size is never exceeded. Targets above the maximum size are treated as the maximum.
-    /// Concurrent calls and checkouts can change the observed idle count while this method is
-    /// running, so the target is the best effort rather than a postcondition.
+    /// checked-out objects. Each creation reserves a single slot, so concurrent [`Pool::get`] calls
+    /// can use the remaining capacity while an object is being created. Existing idle objects count
+    /// toward the target, and the pool's maximum size is never exceeded. Targets above the maximum
+    /// size are treated as the maximum. Concurrent calls and checkouts can change the observed idle
+    /// count while this method is running, so the target is the best effort rather than a
+    /// postcondition.
     ///
     /// # Returns
     ///
@@ -217,46 +219,41 @@ impl<M: ManageObject> Pool<M> {
     ///
     /// # Errors
     ///
-    /// Returns an error from [`ManageObject::create`]. Objects created before the failure remain
-    /// in the pool.
+    /// Returns an error from [`ManageObject::create`]. Objects created before the failure were
+    /// already added to the pool and are not rolled back.
     ///
     /// # Cancellation
     ///
-    /// Cancelling this operation releases all reserved capacity. Objects created before
-    /// cancellation remain idle in the pool; the in-progress [`ManageObject::create`] future is
-    /// dropped.
+    /// Cancelling this operation drops the in-progress [`ManageObject::create`] future and releases
+    /// its reserved slot. Objects created before cancellation were already added to the pool and
+    /// are not rolled back. Retrying starts a new replenishment from the current idle count.
     pub async fn replenish_to(&self, target_idle: usize) -> Result<usize, M::Error> {
         let target_idle = target_idle.min(self.max_size);
-        if target_idle == 0 {
-            return Ok(0);
-        }
-        let reserved = {
-            let slots = self.core.slots.lock();
-            let idle_count = slots.idle_count();
-            let missing_idle = target_idle.saturating_sub(idle_count);
-            // Idle objects occupy pool slots without holding permits. Keep `idle_count` stable
-            // while reserving capacity and serialize replenishments; concurrent checkouts already
-            // hold a permit before inspecting the idle queue or creating an object.
-            let available_slots = self.permits.available_permits().saturating_sub(idle_count);
-            self.permits
-                .drain_permits(missing_idle.min(available_slots))
-        };
-        if reserved == 0 {
-            return Ok(0);
-        }
-        let mut reservation = PermitReservation {
-            permits: &self.permits,
-            reserved,
-        };
-
         let mut replenished = 0;
-        for _ in 0..reserved {
+        while replenished < target_idle {
+            let reservation = {
+                let slots = self.core.slots.lock();
+                let idle_count = slots.idle_count();
+                // Idle objects occupy pool slots without holding permits. Keep `idle_count`
+                // stable while reserving capacity and serialize replenishments; concurrent
+                // checkouts already hold a permit before inspecting the idle queue or creating an
+                // object.
+                if idle_count >= target_idle
+                    || self.permits.available_permits() <= idle_count
+                    || !self.permits.try_acquire(1)
+                {
+                    break;
+                }
+                PermitReservation(&self.permits)
+            };
+
             let object = self.core.manager.create().await?;
             let state = ObjectState::new(object);
             self.core.slots.lock().add_idle(state);
             replenished += 1;
-            // A waiting checkout can use this object while the next creation is in progress.
-            reservation.release(1);
+            // Release the slot after the object is idle so other replenishers never count it as
+            // free capacity.
+            drop(reservation);
         }
 
         Ok(replenished)
@@ -386,22 +383,12 @@ impl<M: ManageObject> Pool<M> {
     }
 }
 
-struct PermitReservation<'a> {
-    permits: &'a Semaphore,
-    reserved: usize,
-}
-
-impl PermitReservation<'_> {
-    fn release(&mut self, n: usize) {
-        assert!(n <= self.reserved, "released more permits than reserved");
-        self.reserved -= n;
-        self.permits.release(n);
-    }
-}
+/// Holds one slot for an object being created by `Pool::replenish_to`.
+struct PermitReservation<'a>(&'a Semaphore);
 
 impl Drop for PermitReservation<'_> {
     fn drop(&mut self) {
-        self.permits.release(self.reserved);
+        self.0.release(1);
     }
 }
 
