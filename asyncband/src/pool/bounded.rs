@@ -113,24 +113,24 @@ impl PoolConfig {
     /// Creates a new [`PoolConfig`] for a pool with the given maximum size.
     ///
     /// [`Pool::new`] panics if `max_size` is zero.
-    pub fn new(max_size: usize) -> Self {
+    pub const fn new(max_size: usize) -> Self {
         Self {
             max_size,
-            queue_strategy: QueueStrategy::default(),
-            recycle_cancelled_strategy: RecycleCancelledStrategy::default(),
+            queue_strategy: QueueStrategy::Fifo,
+            recycle_cancelled_strategy: RecycleCancelledStrategy::Detach,
         }
     }
 
     /// Returns a new [`PoolConfig`] with the specified queue strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
+    pub const fn with_queue_strategy(mut self, queue_strategy: QueueStrategy) -> Self {
         self.queue_strategy = queue_strategy;
         self
     }
 
     /// Returns a new [`PoolConfig`] with the specified recycle cancelled strategy.
     #[must_use = "this method returns the updated pool configuration"]
-    pub fn with_recycle_cancelled_strategy(
+    pub const fn with_recycle_cancelled_strategy(
         mut self,
         recycle_cancelled_strategy: RecycleCancelledStrategy,
     ) -> Self {
@@ -155,10 +155,7 @@ pub struct PoolStatus {
     pub idle_count: usize,
 }
 
-/// Generic runtime-agnostic object pool with a maximum size.
-///
-/// `Debug` shows the configuration and available permits. Use [`Pool::status`] for a
-/// consistent snapshot of the total and idle object counts.
+/// Generic runtime-agnostic bounded object pool.
 ///
 /// See the [module level documentation](self) for more.
 pub struct Pool<M: ManageObject> {
@@ -177,7 +174,7 @@ impl<M: ManageObject> fmt::Debug for Pool<M> {
         };
         f.debug_struct("Pool")
             .field("config", &config)
-            .field("available_permits", &self.permits.available_permits())
+            .field("available_capacity", &self.permits.available_permits())
             .finish_non_exhaustive()
     }
 }
@@ -468,9 +465,14 @@ where
     M::Object: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Object")
-            .field("state", &self.state)
-            .finish()
+        match &self.state {
+            Some(state) => f
+                .debug_struct("Object")
+                .field("object", &state.o)
+                .field("status", &state.status)
+                .finish(),
+            None => f.debug_struct("Object").finish_non_exhaustive(),
+        }
     }
 }
 
@@ -531,7 +533,7 @@ impl<M: ManageObject> Object<M> {
     }
 
     /// Returns the status of the object.
-    pub fn status(&self) -> ObjectStatus {
+    pub const fn status(&self) -> ObjectStatus {
         // INVARIANT: `state` is `Some` until this object is detached or dropped.
         self.state.as_ref().unwrap().status
     }

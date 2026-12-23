@@ -120,7 +120,7 @@ impl<T> UpgradableRwLock<T> {
 
 impl<T: ?Sized> UpgradableRwLock<T> {
     /// Borrows the value exclusively through an exclusive borrow of the lock itself.
-    pub fn get_mut(&mut self) -> &mut T {
+    pub const fn get_mut(&mut self) -> &mut T {
         self.inner.get_mut()
     }
 

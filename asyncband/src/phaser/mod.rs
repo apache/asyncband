@@ -437,7 +437,7 @@ impl PhaserParticipant {
     }
 
     /// Returns the shared coordination handle without registering another participant.
-    pub fn phaser(&self) -> &Phaser {
+    pub const fn phaser(&self) -> &Phaser {
         &self.phaser
     }
 

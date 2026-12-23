@@ -27,6 +27,8 @@
 
 use std::convert::Infallible;
 use std::fmt;
+use std::panic::RefUnwindSafe;
+use std::panic::UnwindSafe;
 
 use crate::internal::once_cell;
 
@@ -57,6 +59,10 @@ use crate::internal::once_cell;
 pub struct OnceCell<T> {
     cell: once_cell::OnceCell<T>,
 }
+
+impl<T: UnwindSafe> UnwindSafe for OnceCell<T> {}
+
+impl<T: RefUnwindSafe + UnwindSafe> RefUnwindSafe for OnceCell<T> {}
 
 impl<T> Default for OnceCell<T> {
     fn default() -> Self {

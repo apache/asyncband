@@ -19,10 +19,13 @@ use std::cell::Cell;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Ready;
+use std::marker::PhantomData;
 use std::marker::PhantomPinned;
+use std::panic::AssertUnwindSafe;
 use std::panic::RefUnwindSafe;
 use std::panic::UnwindSafe;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use asyncband::barrier::Barrier;
 use asyncband::broadcast;
@@ -313,7 +316,9 @@ fn public_types_are_unpin() {
     assert_unpin::<Once>();
     assert_unpin::<OnceCell<u32>>();
     assert_unpin::<OnceMap<String, u32>>();
+    assert_unpin::<OnceMap<PhantomPinned, u32>>();
     assert_unpin::<singleflight::Group<String, u32>>();
+    assert_unpin::<singleflight::Group<u32, PhantomPinned>>();
     assert_unpin::<Semaphore>();
     assert_unpin::<Shutdown>();
     assert_unpin::<ShutdownGuard>();
@@ -388,6 +393,65 @@ fn public_types_are_unpin() {
     let mut broadcast_rx2 = broadcast_tx.subscribe();
     assert_unpin_value(broadcast_rx.recv());
     assert_unpin_value(broadcast_rx2.recv_cloned());
+}
+
+#[test]
+fn once_and_singleflight_types_propagate_unwind_safety() {
+    #[expect(dead_code, reason = "only the field type matters")]
+    struct RefUnwindSafeOnly(&'static mut u8);
+    impl RefUnwindSafe for RefUnwindSafeOnly {}
+
+    struct Check<T>(PhantomData<T>);
+
+    trait Fallback {
+        const UNWIND_SAFE: bool = false;
+        const REF_UNWIND_SAFE: bool = false;
+    }
+
+    impl<T> Fallback for Check<T> {}
+
+    impl<T: UnwindSafe> Check<T> {
+        const UNWIND_SAFE: bool = true;
+    }
+
+    impl<T: RefUnwindSafe> Check<T> {
+        const REF_UNWIND_SAFE: bool = true;
+    }
+
+    macro_rules! assert_traits {
+        ($ty:ty, $unwind:literal, $ref_unwind:literal) => {
+            const _: () = assert!(matches!(
+                (Check::<$ty>::UNWIND_SAFE, Check::<$ty>::REF_UNWIND_SAFE),
+                ($unwind, $ref_unwind)
+            ));
+        };
+    }
+
+    assert_traits!(Once, true, true);
+    assert_traits!(OnceCell<u32>, true, true);
+    assert_traits!(OnceCell<AssertUnwindSafe<Cell<u8>>>, true, true);
+    assert_traits!(LazyCell<u32, Ready<u32>>, true, true);
+    assert_traits!(OnceMap<String, u32>, true, true);
+    assert_traits!(singleflight::Group<String, u32>, true, true);
+
+    assert_traits!(Cell<u8>, true, false);
+    assert_traits!(OnceCell<Cell<u8>>, true, false);
+    assert_traits!(OnceMap<String, Cell<u8>>, true, false);
+    assert_traits!(singleflight::Group<String, Cell<u8>>, true, false);
+
+    assert_traits!(OnceCell<Arc<Cell<u8>>>, false, false);
+    assert_traits!(OnceCell<&'static mut i32>, false, false);
+    assert_traits!(OnceMap<String, Arc<Cell<u8>>>, false, false);
+    assert_traits!(OnceMap<&'static mut i32, u32>, false, false);
+    assert_traits!(singleflight::Group<String, Arc<Cell<u8>>>, false, false);
+    assert_traits!(singleflight::Group<&'static mut i32, u32>, false, false);
+
+    assert_traits!(RefUnwindSafeOnly, false, true);
+    assert_traits!(OnceCell<RefUnwindSafeOnly>, false, false);
+    assert_traits!(OnceMap<String, RefUnwindSafeOnly>, false, false);
+    assert_traits!(OnceMap<RefUnwindSafeOnly, u32>, false, false);
+    assert_traits!(singleflight::Group<String, RefUnwindSafeOnly>, false, false);
+    assert_traits!(singleflight::Group<RefUnwindSafeOnly, u32>, false, false);
 }
 
 #[test]

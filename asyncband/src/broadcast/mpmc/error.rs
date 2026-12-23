@@ -36,7 +36,7 @@ pub enum TrySendError<T> {
 
 impl<T> TrySendError<T> {
     /// Returns a reference to the message that failed to be sent.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         match self {
             TrySendError::Full(msg) => msg,
         }

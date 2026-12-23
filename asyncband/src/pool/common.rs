@@ -40,7 +40,7 @@ impl Default for ObjectStatus {
 
 impl ObjectStatus {
     /// Returns the instant when this object was created.
-    pub fn created(&self) -> Instant {
+    pub const fn created(&self) -> Instant {
         self.created
     }
 
@@ -48,12 +48,15 @@ impl ObjectStatus {
     ///
     /// If the object has not been returned yet, this returns its creation time. While an object is
     /// checked out, the value therefore describes the end of its previous use, if any.
-    pub fn last_used(&self) -> Instant {
-        self.last_returned.unwrap_or(self.created)
+    pub const fn last_used(&self) -> Instant {
+        match self.last_returned {
+            Some(last_returned) => last_returned,
+            None => self.created,
+        }
     }
 
     /// Returns the number of successful checkouts from the idle queue, saturating at `usize::MAX`.
-    pub fn recycle_count(&self) -> usize {
+    pub const fn recycle_count(&self) -> usize {
         self.recycle_count
     }
 
