@@ -55,7 +55,7 @@ use crate::internal::once_cell;
 /// # }
 /// ```
 pub struct OnceCell<T> {
-    inner: once_cell::OnceCell<T>,
+    cell: once_cell::OnceCell<T>,
 }
 
 impl<T> Default for OnceCell<T> {
@@ -68,14 +68,14 @@ impl<T> OnceCell<T> {
     /// Creates a new empty `OnceCell`.
     pub const fn new() -> Self {
         Self {
-            inner: once_cell::OnceCell::new(),
+            cell: once_cell::OnceCell::new(),
         }
     }
 
     /// Creates a new `OnceCell` initialized with the provided value.
     pub const fn from_value(value: T) -> Self {
         Self {
-            inner: once_cell::OnceCell::from_value(value),
+            cell: once_cell::OnceCell::from_value(value),
         }
     }
 
@@ -84,7 +84,7 @@ impl<T> OnceCell<T> {
     /// Yields [`None`] while the cell is empty, including when another task is in the middle of
     /// initializing it.
     pub fn get(&self) -> Option<&T> {
-        self.inner.get()
+        self.cell.get()
     }
 
     /// Returns an exclusive reference to the stored value without waiting or initializing.
@@ -92,7 +92,7 @@ impl<T> OnceCell<T> {
     /// Yields [`None`] when the cell is empty. Because `&mut self` forbids concurrent access, no
     /// asynchronous initialization can be in flight during this call.
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        self.inner.get_mut()
+        self.cell.get_mut()
     }
 
     /// Waits until a value is published and returns a shared reference to it.
@@ -130,7 +130,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn wait(&self) -> &T {
-        self.inner.wait().await
+        self.cell.wait().await
     }
 
     /// Returns a reference to the stored value, initializing the cell with `init` when needed.
@@ -159,7 +159,7 @@ impl<T> OnceCell<T> {
         F: AsyncFnOnce() -> T,
     {
         match self
-            .inner
+            .cell
             .get_or_try_init(async || Ok::<T, Infallible>(init().await))
             .await
         {
@@ -198,7 +198,7 @@ impl<T> OnceCell<T> {
     where
         F: AsyncFnOnce() -> Result<T, E>,
     {
-        self.inner.get_or_try_init(init).await
+        self.cell.get_or_try_init(init).await
     }
 
     /// Returns mutable access to the stored value, running `init` if the cell is empty.
@@ -233,7 +233,7 @@ impl<T> OnceCell<T> {
         F: AsyncFnOnce() -> T,
     {
         match self
-            .inner
+            .cell
             .get_mut_or_try_init(async || Ok::<T, Infallible>(init().await))
             .await
         {
@@ -285,7 +285,7 @@ impl<T> OnceCell<T> {
     where
         F: AsyncFnOnce() -> Result<T, E>,
     {
-        self.inner.get_mut_or_try_init(init).await
+        self.cell.get_mut_or_try_init(init).await
     }
 
     /// Stores `value` if the cell is empty and returns a reference to it.
@@ -322,7 +322,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn try_insert(&self, value: T) -> Result<&T, (&T, T)> {
-        self.inner.try_insert(value).await
+        self.cell.try_insert(value).await
     }
 
     /// Stores `value` if the cell is empty.
@@ -368,7 +368,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub async fn set(&self, value: T) -> Result<(), T> {
-        self.inner.set(value).await
+        self.cell.set(value).await
     }
 
     /// Consumes the cell and extracts its stored value, or [`None`] if empty.
@@ -388,7 +388,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub fn into_inner(self) -> Option<T> {
-        self.inner.into_inner()
+        self.cell.into_inner()
     }
 
     /// Removes the stored value, leaving the cell empty so a future call can populate it again.
@@ -411,7 +411,7 @@ impl<T> OnceCell<T> {
     /// # }
     /// ```
     pub fn take(&mut self) -> Option<T> {
-        self.inner.take()
+        self.cell.take()
     }
 }
 
