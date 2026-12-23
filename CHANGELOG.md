@@ -31,12 +31,17 @@ All significant changes to this project will be documented in this file.
 * The `once-map` and `singleflight` features no longer enable `once-cell`. Enable `once-cell` explicitly if you also use `asyncband::once::OnceCell`.
 * Require `K: UnwindSafe` and `V: UnwindSafe` for `UnwindSafe`, and `K: RefUnwindSafe + UnwindSafe` and `V: RefUnwindSafe + UnwindSafe` for `RefUnwindSafe`, on `once::OnceMap` and `singleflight::Group`. Wrap non-unwind-safe keys or values in `std::panic::AssertUnwindSafe` when crossing `catch_unwind` boundaries.
 
+### Notable changes
+
+* Dropping a pending `mpsc::BoundedReceiver::recv` or `mpsc::UnboundedReceiver::recv` future now releases the task's waker, so a cancelled receive no longer retains or wakes it. Code that creates and drops a new `recv` future on every poll must keep the same future across polls to be woken.
+
 ### New features
 
 * Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped.
 
 ### Improvements
 
+* Make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
 * Make `pool::bounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `pool::unbounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `OnceMap::with_hasher`, `singleflight::Group::with_hasher`, `Mutex::get_mut`, `RwLock::get_mut`, `UpgradableRwLock::get_mut`, `MutexGuard::mutex`, `OwnedMutexGuard::mutex`, `BarrierWaitResult::is_leader`, `PhaserParticipant::phaser`, `SemaphorePermit::permits`, `OwnedSemaphorePermit::permits`, `pool::ObjectStatus::{created, last_used, recycle_count}`, `pool::{bounded, unbounded}::Object::status`, `broadcast::mpmc::TrySendError::as_inner`, `{mpmc, mpsc, spmc}::{SendError, TrySendError}::as_inner`, and `watch::SendError::as_inner` `const fn` so they can be used in `const` and `static` contexts.
 * Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.

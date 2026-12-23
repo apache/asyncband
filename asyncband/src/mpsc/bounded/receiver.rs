@@ -102,8 +102,11 @@ impl<T> BoundedReceiver<T> {
     ///
     /// # Cancellation
     ///
-    /// Dropping a pending future does not remove a value from the queue. A later call on this
-    /// receiver can still receive the next value.
+    /// Dropping a pending future unregisters this wait without removing a value from the queue. A
+    /// later call on this receiver can still receive the next value.
+    ///
+    /// The dropped future no longer wakes its task. Code that polls manually must keep the same
+    /// future across polls to be woken.
     ///
     /// # Panics
     ///
@@ -195,7 +198,7 @@ impl<T> Future for Recv<'_, T> {
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let Some(receiver) = this.receiver.as_deref_mut() else {
+        let Some(receiver) = this.receiver.take() else {
             panic!("bounded mpsc recv polled after completion");
         };
         let head = receiver.head;
@@ -203,19 +206,26 @@ impl<T> Future for Recv<'_, T> {
             Poll::Ready(Ok(base)) => {
                 receiver.head = head + 1;
                 // SAFETY: `poll_claim_read_slot` confirmed readiness of `base` at `head`.
-                let out = unsafe {
+                unsafe {
                     receiver
                         .shared
                         .read_claimed_slot_with(base, |value| Poll::Ready(Ok(value)))
-                };
-                this.receiver = None;
-                out
+                }
             }
-            Poll::Ready(Err(err)) => {
-                this.receiver = None;
-                Poll::Ready(Err(err))
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => {
+                this.receiver = Some(receiver);
+                Poll::Pending
             }
-            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T> Drop for Recv<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(receiver) = self.receiver.take() {
+            receiver.shared.cancel_recv_wait(receiver.head);
         }
     }
 }
