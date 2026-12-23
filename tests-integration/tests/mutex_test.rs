@@ -20,8 +20,11 @@ use std::panic::catch_unwind;
 use std::pin::pin;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::task::Poll;
+use std::thread;
 
+use asyncband::blocking::FutureExt;
 use asyncband::mutex::*;
 use tests_integration::poll_once;
 
@@ -41,6 +44,47 @@ fn try_lock_respects_a_handoff_until_the_waiter_is_cancelled() {
         assert!(mutex.try_lock_owned().is_none());
     }
     assert!(mutex.try_lock_owned().is_some());
+}
+
+/// Each update is split across the guard and a projection of it, and owned projections are
+/// finished on another thread, so every locker must observe only completed updates.
+#[test]
+fn threads_observe_updates_completed_through_handed_off_projections() {
+    const THREADS: usize = 3;
+    let iterations = if cfg!(miri) { 8 } else { 1000 };
+
+    let mutex = Arc::new(Mutex::new([0; 2]));
+    let (handoff, handed_off) = mpsc::channel::<OwnedMappedMutexGuard<[usize; 2], usize>>();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for mut second in handed_off {
+                *second += 1;
+            }
+        });
+        for _ in 0..THREADS {
+            let mutex = &mutex;
+            let handoff = handoff.clone();
+            scope.spawn(move || {
+                for _ in 0..iterations {
+                    let mut pair = mutex.lock().block_on();
+                    assert_eq!(pair[0], pair[1]);
+                    pair[0] += 1;
+                    *MutexGuard::map(pair, |pair| &mut pair[1]) += 1;
+
+                    let mut pair = mutex.clone().lock_owned().block_on();
+                    assert_eq!(pair[0], pair[1]);
+                    pair[0] += 1;
+                    handoff
+                        .send(OwnedMutexGuard::map(pair, |pair| &mut pair[1]))
+                        .unwrap();
+                }
+            });
+        }
+        drop(handoff);
+    });
+
+    assert_eq!(*mutex.try_lock().unwrap(), [2 * THREADS * iterations; 2]);
+    assert_eq!(Arc::strong_count(&mutex), 1);
 }
 
 #[tokio::test]

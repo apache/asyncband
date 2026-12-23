@@ -20,7 +20,10 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync;
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
 
+use asyncband::blocking::FutureExt;
 use asyncband::rwlock::*;
 use tests_integration::expect_ready;
 use tests_integration::poll_once;
@@ -108,6 +111,69 @@ async fn concurrent_readers_and_writers_preserve_values() {
         writer.await.unwrap();
     }
     assert_eq!(*rwlock.read().await, WRITERS as i32);
+}
+
+/// Writers split each update across a guard and its projection, finish owned projections on
+/// another thread, and downgrade with concurrent readers, so readers must never see a partial
+/// update and a downgraded guard must keep the values it wrote.
+#[test]
+fn threaded_readers_observe_only_completed_mapped_updates() {
+    const THREADS: usize = 2;
+    let iterations = if cfg!(miri) { 6 } else { 1000 };
+
+    let rwlock = Arc::new(RwLock::new([0; 2]));
+    let (handoff, handed_off) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            for finish in handed_off {
+                finish();
+            }
+        });
+        for _ in 0..THREADS {
+            let rwlock = &rwlock;
+            let handoff = handoff.clone();
+            scope.spawn(move || {
+                for _ in 0..iterations {
+                    let mut pair = rwlock.write().block_on();
+                    pair[0] += 1;
+                    *RwLockWriteGuard::map(pair, |pair| &mut pair[1]) += 1;
+
+                    let mut pair = rwlock.clone().write_owned().block_on();
+                    pair[0] += 1;
+                    let mut second = OwnedRwLockWriteGuard::map(pair, |pair| &mut pair[1]);
+                    // This read must wait until the receiving thread completes the update.
+                    let mut read = pin!(rwlock.read());
+                    assert!(poll_once(read.as_mut()).is_pending());
+                    handoff.send(Box::new(move || *second += 1)).unwrap();
+                    let pair = read.block_on();
+                    assert_eq!(pair[0], pair[1]);
+                    drop(pair);
+
+                    let mut pair = rwlock.clone().write_owned().block_on();
+                    pair[0] += 1;
+                    pair[1] += 1;
+                    let written = [pair[0]; 2];
+                    let pair = OwnedRwLockReadGuard::map(pair.downgrade(), |pair| pair.as_slice());
+                    handoff
+                        .send(Box::new(move || assert_eq!(*pair, written)))
+                        .unwrap();
+                }
+            });
+        }
+        drop(handoff);
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                for _ in 0..iterations {
+                    let pair =
+                        RwLockReadGuard::map(rwlock.read().block_on(), |pair| pair.as_slice());
+                    assert_eq!(pair[0], pair[1]);
+                }
+            });
+        }
+    });
+
+    assert_eq!(*rwlock.try_write().unwrap(), [3 * THREADS * iterations; 2]);
+    assert_eq!(Arc::strong_count(&rwlock), 1);
 }
 
 #[tokio::test]
