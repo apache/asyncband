@@ -21,20 +21,22 @@ use std::task::Waker;
 #[cfg(any(
     feature = "barrier",
     feature = "broadcast",
-    feature = "event",
     feature = "completion",
+    feature = "event",
     feature = "latch",
     feature = "lazy-cell",
     feature = "mpmc",
-    feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
+    feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
 ))]
@@ -59,20 +61,22 @@ pub mod grant_waiter;
     feature = "barrier",
     feature = "blocking",
     feature = "broadcast",
-    feature = "event",
     feature = "completion",
+    feature = "event",
     feature = "latch",
     feature = "lazy-cell",
     feature = "mpmc",
-    feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
+    feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
 ))]
@@ -80,7 +84,18 @@ pub mod grant_waiter;
 #[allow(dead_code)]
 pub mod mutex;
 
-#[cfg(any(feature = "lazy-cell", feature = "once", feature = "once-cell"))]
+#[cfg(any(feature = "once-cell", feature = "once-map", feature = "singleflight"))]
+// Keyed primitives use only a subset of the shared cell operations.
+#[allow(dead_code)]
+pub mod once_cell;
+
+#[cfg(any(
+    feature = "lazy-cell",
+    feature = "once",
+    feature = "once-cell",
+    feature = "once-map",
+    feature = "singleflight",
+))]
 // `Once` does not reset or complete via `&mut self`, and `LazyCell` does not register pure
 // observers, so single-feature builds leave parts of `OnceState` unused.
 #[allow(dead_code)]
@@ -117,7 +132,12 @@ pub mod segmented_queue;
 #[allow(dead_code)]
 pub mod semaphore;
 
-#[cfg(any(feature = "lazy-cell", feature = "once-cell"))]
+#[cfg(any(
+    feature = "lazy-cell",
+    feature = "once-cell",
+    feature = "once-map",
+    feature = "singleflight",
+))]
 // `LazyCell` and `OnceCell` use different subsets of `ValueCell`, so single-feature builds leave
 // some operations in the shared implementation unused.
 #[allow(dead_code)]
@@ -128,14 +148,16 @@ pub mod value_cell;
     feature = "event",
     feature = "lazy-cell",
     feature = "mpmc",
-    feature = "spmc",
     feature = "mpsc",
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
+    feature = "spmc",
 ))]
 // The event and semaphore-backed primitives use different queue operations. A single-feature
 // build therefore leaves part of this shared API unused, while the all-feature build uses it.
@@ -153,10 +175,12 @@ pub mod waitlist;
     feature = "mutex",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "singleflight",
     feature = "spmc",
     feature = "waitgroup",
     feature = "watch",
@@ -174,7 +198,9 @@ pub mod waker_batch;
     feature = "lazy-cell",
     feature = "once",
     feature = "once-cell",
+    feature = "once-map",
     feature = "phaser",
+    feature = "singleflight",
     feature = "waitgroup",
     feature = "watch",
 ))]
