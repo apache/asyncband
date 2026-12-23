@@ -148,7 +148,7 @@ pub trait ManageObject: Send + Sync {
 }
 
 /// Strategy for dequeuing objects from the object pool.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum QueueStrategy {
     /// First in first out.
     ///

@@ -111,7 +111,7 @@ use crate::pool::state::ObjectState;
 use crate::pool::state::PoolCore;
 
 /// The configuration of [`Pool`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolConfig {
     /// Queue strategy of the [`Pool`].
@@ -159,7 +159,7 @@ impl PoolConfig {
 /// The current pool status.
 ///
 /// See [`Pool::status`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoolStatus {
     /// The number of objects that have not been detached.
@@ -201,13 +201,8 @@ impl<T> Default for NeverManageObject<T> {
 }
 
 /// The error returned by [`NeverManageObject::create`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolIsEmpty(());
-
-impl fmt::Debug for PoolIsEmpty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("unbounded pool is empty")
-    }
-}
 
 impl fmt::Display for PoolIsEmpty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
