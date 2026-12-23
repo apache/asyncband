@@ -56,7 +56,7 @@ pub struct EntryTable<K, V, S> {
 }
 
 impl<K, V, S> EntryTable<K, V, S> {
-    pub fn with_hasher(hasher: S) -> Self {
+    pub const fn with_hasher(hasher: S) -> Self {
         Self {
             entries: Mutex::new(HashTable::new()),
             hasher,

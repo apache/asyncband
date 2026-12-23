@@ -27,7 +27,7 @@ pub struct SendError<T>(T);
 
 impl<T> SendError<T> {
     /// Returns a reference to the value that failed to be sent.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         &self.0
     }
 
@@ -67,7 +67,7 @@ pub enum TrySendError<T> {
 
 impl<T> TrySendError<T> {
     /// Returns a reference to the value that failed to be sent.
-    pub fn as_inner(&self) -> &T {
+    pub const fn as_inner(&self) -> &T {
         match self {
             TrySendError::Full(value) | TrySendError::Disconnected(value) => value,
         }

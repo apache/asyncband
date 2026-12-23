@@ -471,7 +471,7 @@ impl SemaphorePermit<'_> {
     /// let guard = quota.try_acquire(4).unwrap();
     /// assert_eq!(guard.permits(), 4);
     /// ```
-    pub fn permits(&self) -> usize {
+    pub const fn permits(&self) -> usize {
         self.permits
     }
 }
@@ -611,7 +611,7 @@ impl OwnedSemaphorePermit {
     /// let guard = quota.try_acquire_owned(4).unwrap();
     /// assert_eq!(guard.permits(), 4);
     /// ```
-    pub fn permits(&self) -> usize {
+    pub const fn permits(&self) -> usize {
         self.permits
     }
 }

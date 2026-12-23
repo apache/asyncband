@@ -32,6 +32,7 @@ All significant changes to this project will be documented in this file.
 ### Improvements
 
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
+* Make `pool::bounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `pool::unbounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `OnceMap::with_hasher`, `singleflight::Group::with_hasher`, `Mutex::get_mut`, `RwLock::get_mut`, `UpgradableRwLock::get_mut`, `MutexGuard::mutex`, `OwnedMutexGuard::mutex`, `BarrierWaitResult::is_leader`, `PhaserParticipant::phaser`, `SemaphorePermit::permits`, `OwnedSemaphorePermit::permits`, `pool::ObjectStatus::{created, last_used, recycle_count}`, `pool::{bounded, unbounded}::Object::status`, `broadcast::mpmc::TrySendError::as_inner`, `{mpmc, mpsc, spmc}::{SendError, TrySendError}::as_inner`, and `watch::SendError::as_inner` `const fn` so they can be used in `const` and `static` contexts.
 * Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.
 * Mark `pool::bounded::Object`, `pool::unbounded::Object`, `oneshot::Sender`, `oneshot::Recv`, `WaitGroup`, and `ShutdownGuard` as `#[must_use]` so ignoring their returned values emits a compiler warning, and remove `#[must_use]` from `BarrierWaitResult::is_leader`.
 
