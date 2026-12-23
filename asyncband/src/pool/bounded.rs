@@ -456,6 +456,7 @@ impl Drop for CheckoutPermit<'_> {
 ///
 /// This object implements [`Drop`] that returns the underlying object to the pool on drop. You may
 /// call [`Object::detach`] to detach the object from the pool before dropping it.
+#[must_use = "dropping the object returns it to the pool and releases its capacity slot"]
 pub struct Object<M: ManageObject> {
     state: Option<ObjectState<M::Object>>,
     pool: Weak<Pool<M>>,
