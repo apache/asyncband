@@ -28,11 +28,13 @@ All significant changes to this project will be documented in this file.
 * Change `Semaphore::try_acquire_owned`, `Mutex::try_lock_owned`, and `RwLock::{try_read_owned, try_write_owned}` to take `&Arc<Self>` and clone the `Arc` only on success. Call them directly on the `Arc` and update wrappers or function pointers that require the old `Arc<Self>` receiver.
 * Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
 * The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
+* Require `K: UnwindSafe` and `V: UnwindSafe` for `UnwindSafe`, and `K: RefUnwindSafe + UnwindSafe` and `V: RefUnwindSafe + UnwindSafe` for `RefUnwindSafe`, on `once::OnceMap` and `singleflight::Group`. Wrap non-unwind-safe keys or values in `std::panic::AssertUnwindSafe` when crossing `catch_unwind` boundaries.
 
 ### Improvements
 
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
 * Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.
+* Implement `RefUnwindSafe` for `once::OnceCell` when `T: RefUnwindSafe + UnwindSafe` (alongside `UnwindSafe`).
 
 ### Performance improvements
 

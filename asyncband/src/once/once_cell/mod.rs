@@ -27,6 +27,8 @@
 
 use std::convert::Infallible;
 use std::fmt;
+use std::panic::RefUnwindSafe;
+use std::panic::UnwindSafe;
 
 use crate::internal::once_state::InitGuard;
 use crate::internal::once_state::OnceState;
@@ -60,6 +62,10 @@ pub struct OnceCell<T> {
     value: ValueCell<T>,
     state: OnceState,
 }
+
+impl<T: UnwindSafe> UnwindSafe for OnceCell<T> {}
+
+impl<T: RefUnwindSafe + UnwindSafe> RefUnwindSafe for OnceCell<T> {}
 
 impl<T> Default for OnceCell<T> {
     fn default() -> Self {
