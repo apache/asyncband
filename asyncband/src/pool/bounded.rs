@@ -157,7 +157,7 @@ pub struct PoolStatus {
 
 /// Generic runtime-agnostic object pool with a maximum size.
 ///
-/// `Debug` shows the configuration and available permits. Use [`Pool::status`] for a
+/// `Debug` shows the configuration and available capacity. Use [`Pool::status`] for a
 /// consistent snapshot of the total and idle object counts.
 ///
 /// See the [module level documentation](self) for more.
@@ -177,7 +177,7 @@ impl<M: ManageObject> fmt::Debug for Pool<M> {
         };
         f.debug_struct("Pool")
             .field("config", &config)
-            .field("available_permits", &self.permits.available_permits())
+            .field("available_capacity", &self.permits.available_permits())
             .finish_non_exhaustive()
     }
 }
@@ -467,9 +467,14 @@ where
     M::Object: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Object")
-            .field("state", &self.state)
-            .finish()
+        match &self.state {
+            Some(state) => f
+                .debug_struct("Object")
+                .field("object", &state.o)
+                .field("status", &state.status)
+                .finish(),
+            None => f.debug_struct("Object").finish_non_exhaustive(),
+        }
     }
 }
 
