@@ -427,6 +427,48 @@ fn duplicate_key_panic_drops_cached_value_clone() {
 }
 
 #[tokio::test]
+async fn clone_panic_preserves_publication_and_does_not_undo_removal() {
+    #[derive(Debug)]
+    struct FailNextClone<'a>(&'a Cell<bool>);
+
+    impl Clone for FailNextClone<'_> {
+        fn clone(&self) -> Self {
+            assert!(!self.0.replace(false), "value clone failed");
+            Self(self.0)
+        }
+    }
+
+    let fail = Cell::new(true);
+    let map = OnceMap::new();
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut first = pin!(map.compute("key", async || {
+        release_rx.await.unwrap();
+        (42, FailNextClone(&fail))
+    }));
+    let mut waiter = pin!(map.compute("key", async || unreachable!()));
+    assert!(poll_once(first.as_mut()).is_pending());
+    assert!(poll_once(waiter.as_mut()).is_pending());
+
+    release_tx.send(()).unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| poll_once(first.as_mut())));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"value clone failed")
+    );
+    assert_eq!(map.get("key").unwrap().0, 42);
+
+    // The waiter still holds the entry, so removal must clone the published value.
+    fail.set(true);
+    let result = catch_unwind(AssertUnwindSafe(|| map.remove("key")));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"value clone failed")
+    );
+    assert!(map.get("key").is_none());
+    assert_eq!(waiter.await.0, 42);
+}
+
+#[tokio::test]
 async fn remove_clones_only_while_another_caller_holds_the_entry() {
     struct CountClones<'a>(&'a Cell<usize>);
 
