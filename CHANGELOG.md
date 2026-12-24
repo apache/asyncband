@@ -30,7 +30,6 @@ All significant changes to this project will be documented in this file.
 * The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
 * The `once-map` and `singleflight` features no longer enable `once-cell`. Enable `once-cell` explicitly if you also use `asyncband::once::OnceCell`.
 * Require `K: UnwindSafe` and `V: UnwindSafe` for `UnwindSafe`, and `K: RefUnwindSafe + UnwindSafe` and `V: RefUnwindSafe + UnwindSafe` for `RefUnwindSafe`, on `once::OnceMap` and `singleflight::Group`. Wrap non-unwind-safe keys or values in `std::panic::AssertUnwindSafe` when crossing `catch_unwind` boundaries.
-* `watch::Sender<T>` and `watch::Receiver<T>` are now `Send` and `Sync` only when `T: Send + Sync`, matching the other shared-read primitives. Cross-thread payloads that are not `Sync`, such as `Cell`, no longer allow their endpoints to cross threads; migrate them to `Sync` alternatives such as `Arc<Mutex<_>>` or atomics.
 
 ### Notable changes
 
