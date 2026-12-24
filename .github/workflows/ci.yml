@@ -57,6 +57,7 @@ jobs:
           --profile minimal
           --component rustfmt
           --component clippy
+          --target powerpc-unknown-linux-gnu
           --allow-downgrade
           --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -73,6 +74,15 @@ jobs:
       - run: cargo x lint
       - name: Check feature matrix
         run: cargo x check
+      - name: Check target compatibility
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: >-
+          cargo +nightly check
+          --package asyncband
+          --lib
+          --all-features
+          --target powerpc-unknown-linux-gnu
       - name: Smoke benchmarks
         run: cargo x bench -- --test
 
