@@ -294,11 +294,6 @@ impl<T> Shared<T> {
     }
 
     pub async fn recv(&self) -> Result<T, RecvError> {
-        match self.try_recv() {
-            Ok(value) => return Ok(value),
-            Err(TryRecvError::Disconnected) => return Err(RecvError::Disconnected),
-            Err(TryRecvError::Empty) => {}
-        }
         let mut recv = Recv {
             shared: self,
             waiter: None,

@@ -197,6 +197,54 @@ fn bounded_capacity_and_pending_send_progress() {
 }
 
 #[test]
+fn bounded_recv_wakes_pending_sender_on_ready_and_resumed_polls() {
+    for capacity in [1, 2] {
+        // Immediate async receive wakes a blocked sender.
+        let (mut sender, receiver) = spmc::bounded(capacity);
+        for value in 0..capacity {
+            sender.try_send(value).unwrap();
+        }
+        {
+            let (send_waker, send_wakes) = WakeCounter::new();
+            let mut waiting_send = pin!(sender.send(capacity));
+            assert!(poll_with(waiting_send.as_mut(), &send_waker).is_pending());
+
+            assert_eq!(poll_once(pin!(receiver.recv())), Poll::Ready(Ok(0)));
+            assert_eq!(send_wakes.count(), 1);
+            assert_eq!(poll_once(waiting_send.as_mut()), Poll::Ready(Ok(())));
+        }
+        for value in 1..=capacity {
+            assert_eq!(receiver.try_recv(), Ok(value));
+        }
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+        // A receiver resuming after waiting also wakes a sender blocked behind a refilled queue.
+        let (recv_waker, recv_wakes) = WakeCounter::new();
+        let mut waiting_recv = pin!(receiver.recv());
+        assert!(poll_with(waiting_recv.as_mut(), &recv_waker).is_pending());
+
+        for value in 0..capacity {
+            sender.try_send(value).unwrap();
+        }
+        assert_eq!(recv_wakes.count(), 1);
+
+        {
+            let (send_waker, send_wakes) = WakeCounter::new();
+            let mut waiting_send = pin!(sender.send(capacity));
+            assert!(poll_with(waiting_send.as_mut(), &send_waker).is_pending());
+
+            assert_eq!(poll_once(waiting_recv.as_mut()), Poll::Ready(Ok(0)));
+            assert_eq!(send_wakes.count(), 1);
+            assert_eq!(poll_once(waiting_send.as_mut()), Poll::Ready(Ok(())));
+        }
+        for value in 1..=capacity {
+            assert_eq!(receiver.try_recv(), Ok(value));
+        }
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
+#[test]
 fn cancelling_an_unnotified_send_preserves_the_buffered_value() {
     let (mut sender, receiver) = spmc::bounded(1);
     let drops = Arc::new(AtomicUsize::new(0));

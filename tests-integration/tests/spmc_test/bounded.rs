@@ -217,8 +217,9 @@ fn competing_threads_deliver_once<const WIDTH: usize>() {
 fn publication_and_close_racing_receive_registration_cannot_lose_a_wakeup() {
     for capacity in race_capacities() {
         let (mut sender, receiver) = spmc::bounded(capacity);
+        // Keep `sender` alive past `race_poll` so disconnection cannot mask a missed send wakeup.
         assert_eq!(
-            race_poll(receiver.recv(), move || sender.try_send(7).unwrap()),
+            race_poll(receiver.recv(), || sender.try_send(7).unwrap()),
             Ok(7)
         );
 
