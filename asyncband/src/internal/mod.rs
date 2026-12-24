@@ -35,6 +35,7 @@ use std::task::Waker;
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "shutdown",
     feature = "singleflight",
     feature = "spmc",
     feature = "waitgroup",
@@ -59,6 +60,11 @@ pub mod coalesce;
 #[allow(dead_code)]
 pub mod grant_waiter;
 
+#[cfg(any(feature = "latch", feature = "shutdown"))]
+// Only `shutdown` waits through an owned `Arc` handle to the shared latch.
+#[allow(dead_code)]
+pub mod latch;
+
 #[cfg(any(
     feature = "barrier",
     feature = "blocking",
@@ -77,6 +83,7 @@ pub mod grant_waiter;
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "shutdown",
     feature = "singleflight",
     feature = "spmc",
     feature = "waitgroup",
@@ -140,6 +147,9 @@ pub mod semaphore;
 #[allow(dead_code)]
 pub mod value_cell;
 
+#[cfg(any(feature = "shutdown", feature = "waitgroup"))]
+pub mod waitgroup;
+
 #[cfg(any(
     feature = "broadcast",
     feature = "event",
@@ -178,6 +188,7 @@ pub mod waitlist;
     feature = "pool",
     feature = "rwlock",
     feature = "semaphore",
+    feature = "shutdown",
     feature = "singleflight",
     feature = "spmc",
     feature = "waitgroup",
@@ -199,6 +210,7 @@ pub mod waker_batch;
     feature = "once-cell",
     feature = "once-map",
     feature = "phaser",
+    feature = "shutdown",
     feature = "singleflight",
     feature = "waitgroup",
     feature = "watch",

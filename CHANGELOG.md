@@ -29,6 +29,7 @@ All significant changes to this project will be documented in this file.
 * Stop enabling `mutex` from `lazy-cell` and `semaphore` from `once` and `once-cell` (and transitively from `once-map` and `singleflight`); enable `mutex` or `semaphore` explicitly if used directly.
 * The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
 * The `once-map` and `singleflight` features no longer enable `once-cell`. Enable `once-cell` explicitly if you also use `asyncband::once::OnceCell`.
+* The `shutdown` feature no longer enables `latch` or `waitgroup`. Enable `latch` or `waitgroup` explicitly if you also use `asyncband::latch` or `asyncband::waitgroup`.
 * Require `K: UnwindSafe` and `V: UnwindSafe` for `UnwindSafe`, and `K: RefUnwindSafe + UnwindSafe` and `V: RefUnwindSafe + UnwindSafe` for `RefUnwindSafe`, on `once::OnceMap` and `singleflight::Group`. Wrap non-unwind-safe keys or values in `std::panic::AssertUnwindSafe` when crossing `catch_unwind` boundaries.
 
 ### Notable changes

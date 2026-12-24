@@ -54,28 +54,15 @@
 //! ```
 
 use std::fmt;
-use std::mem;
-use std::ops::Deref;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::Ordering;
-use std::task::Context;
-use std::task::Poll;
 
-use crate::internal::mutex::Mutex;
-use crate::internal::wakerset::WakerSet;
-use crate::internal::wakerset::WakerToken;
-
-#[cfg(test)]
-mod tests;
+use crate::internal::latch;
 
 /// A one-shot countdown that can wake any number of waiting tasks.
 ///
 /// See the [module level documentation](self) for more.
 pub struct Latch {
-    state: AtomicU32,
-    waiters: Mutex<WakerSet>,
+    latch: latch::Latch,
 }
 
 impl fmt::Debug for Latch {
@@ -91,8 +78,7 @@ impl Latch {
     /// already-complete latch.
     pub const fn new(count: u32) -> Self {
         Self {
-            state: AtomicU32::new(count),
-            waiters: Mutex::new(WakerSet::new()),
+            latch: latch::Latch::new(count),
         }
     }
 
@@ -107,7 +93,7 @@ impl Latch {
     /// assert_eq!(latch.count(), 5);
     /// ```
     pub fn count(&self) -> u32 {
-        self.state.load(Ordering::Acquire)
+        self.latch.count()
     }
 
     /// Decrements the latch count by one, waking up all pending tasks if the counter reaches zero.
@@ -124,7 +110,7 @@ impl Latch {
     /// assert_eq!(latch.count(), 1);
     /// ```
     pub fn count_down(&self) {
-        self.arrive(1);
+        self.latch.count_down();
     }
 
     /// Decrements the latch count by `n`, waking up all waiting tasks if the counter reaches zero.
@@ -144,32 +130,7 @@ impl Latch {
     /// assert_eq!(latch.count(), 0);
     /// ```
     pub fn arrive(&self, n: u32) {
-        if n == 0 {
-            return;
-        }
-        let mut cnt = self.count();
-        loop {
-            if cnt == 0 {
-                return;
-            }
-
-            let new_cnt = cnt.saturating_sub(n);
-            match self.state.compare_exchange_weak(
-                cnt,
-                new_cnt,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    if new_cnt == 0 {
-                        let wakers = mem::take(&mut *self.waiters.lock());
-                        wakers.wake_all();
-                    }
-                    return;
-                }
-                Err(observed) => cnt = observed,
-            }
-        }
+        self.latch.arrive(n);
     }
 
     /// Checks whether the countdown has reached zero without waiting.
@@ -192,10 +153,7 @@ impl Latch {
     /// assert_eq!(latch.try_wait(), Ok(()));
     /// ```
     pub fn try_wait(&self) -> Result<(), u32> {
-        match self.count() {
-            0 => Ok(()),
-            count => Err(count),
-        }
+        self.latch.try_wait()
     }
 
     /// Waits until the countdown reaches zero.
@@ -218,11 +176,7 @@ impl Latch {
     /// # }
     /// ```
     pub async fn wait(&self) {
-        LatchWait {
-            latch: self,
-            token: None,
-        }
-        .await;
+        self.latch.wait().await;
     }
 
     /// Waits until the countdown reaches zero while owning this [`Arc`].
@@ -250,65 +204,6 @@ impl Latch {
     /// # }
     /// ```
     pub async fn wait_owned(self: Arc<Self>) {
-        LatchWait {
-            latch: self,
-            token: None,
-        }
-        .await;
-    }
-
-    fn poll_wait(&self, token: &mut Option<WakerToken>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.try_wait().is_ok() {
-            // The zero transition owns detaching every registration. Avoid taking the waiter lock
-            // again when the completed future is dropped.
-            *token = None;
-            return Poll::Ready(());
-        }
-
-        let mut waiters = self.waiters.lock();
-        if self.count() == 0 {
-            // A concurrent zero transition detaches the registrations under this same lock.
-            *token = None;
-            return Poll::Ready(());
-        }
-
-        let retired_waker = waiters.register(token, cx.waker());
-        drop(waiters);
-        drop(retired_waker);
-        Poll::Pending
-    }
-
-    fn unregister_waiter(&self, token: &mut Option<WakerToken>) {
-        let mut waiters = self.waiters.lock();
-        if self.count() == 0 {
-            // The terminal zero transition owns this registration or has already detached it.
-            return;
-        }
-
-        let removed_waker = waiters.unregister(token);
-        drop(waiters);
-        drop(removed_waker);
-    }
-}
-
-struct LatchWait<L: Deref<Target = Latch>> {
-    latch: L,
-    token: Option<WakerToken>,
-}
-
-impl<L: Deref<Target = Latch> + Unpin> Future for LatchWait<L> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
-        this.latch.poll_wait(&mut this.token, cx)
-    }
-}
-
-impl<L: Deref<Target = Latch>> Drop for LatchWait<L> {
-    fn drop(&mut self) {
-        if self.token.is_some() && self.latch.count() != 0 {
-            self.latch.unregister_waiter(&mut self.token);
-        }
+        self.latch.wait().await;
     }
 }

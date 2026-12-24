@@ -69,9 +69,9 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
-use crate::latch::Latch;
-use crate::waitgroup::Wait;
-use crate::waitgroup::WaitGroup;
+use crate::internal::latch::Latch;
+use crate::internal::waitgroup::Wait;
+use crate::internal::waitgroup::WaitGroup;
 
 /// Creates a graceful shutdown coordinator and an initial completion guard.
 ///
