@@ -38,6 +38,7 @@ All significant changes to this project will be documented in this file.
 ### New features
 
 * Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped.
+* Add `disconnected` to `mpmc::{BoundedSender, UnboundedSender}` and `spmc::{BoundedSender, UnboundedSender}` to wait asynchronously until every receiver has been dropped.
 
 ### Improvements
 

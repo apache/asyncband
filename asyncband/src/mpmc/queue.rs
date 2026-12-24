@@ -16,8 +16,10 @@
 // under the License.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::future::poll_fn;
 use std::mem;
+use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -28,6 +30,8 @@ use crate::internal::retry_waiter::RetryWaiter;
 use crate::internal::segmented_queue::SegmentedQueue;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
+use crate::internal::wakerset::WakerSet;
+use crate::internal::wakerset::WakerToken;
 use crate::mpmc::RecvError;
 use crate::mpmc::SendError;
 use crate::mpmc::TryRecvError;
@@ -49,6 +53,7 @@ struct State<T> {
     receivers: usize,
     recv_waiters: WaitList<RetryWaiter>,
     send_waiters: WaitList<GrantWaiter>,
+    disconnect_waiters: Option<Box<WakerSet>>,
 }
 
 impl<T> State<T> {
@@ -124,6 +129,7 @@ impl<T> Shared<T> {
                 receivers: 1,
                 recv_waiters: WaitList::new(),
                 send_waiters: WaitList::new(),
+                disconnect_waiters: None,
             }),
         }
     }
@@ -153,7 +159,7 @@ impl<T> Shared<T> {
     }
 
     pub fn drop_receiver(&self) {
-        let (discarded, mut waiters) = {
+        let (discarded, mut waiters, disconnect_waiters) = {
             let mut state = self.state.lock();
             state.receivers -= 1;
             if state.receivers != 0 {
@@ -162,13 +168,57 @@ impl<T> Shared<T> {
             (
                 mem::replace(&mut state.values, SegmentedQueue::new()),
                 mem::replace(&mut state.send_waiters, WaitList::new()),
+                state.disconnect_waiters.take(),
             )
         };
-        // Notify blocked senders before destroying buffered values, whose destructors may panic.
+        // Notify blocked senders and disconnect waiters before destroying buffered values, whose
+        // destructors may panic.
         while let Some(waker) = waiters.take_waiting_waker() {
             waker.wake();
         }
+        if let Some(disconnect_waiters) = disconnect_waiters {
+            disconnect_waiters.wake_all();
+        }
         drop(discarded);
+    }
+
+    pub fn disconnected(&self) -> Disconnected<'_, T> {
+        Disconnected {
+            shared: self,
+            token: None,
+        }
+    }
+
+    pub fn poll_disconnected(
+        &self,
+        token: &mut Option<WakerToken>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        let mut state = self.state.lock();
+        if state.receivers == 0 {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let retired = state
+            .disconnect_waiters
+            .get_or_insert_default()
+            .register(token, cx.waker());
+        drop(state);
+        drop(retired);
+        Poll::Pending
+    }
+
+    pub fn cancel_disconnect_waiter(&self, token: WakerToken) {
+        let mut state = self.state.lock();
+        if state.receivers == 0 {
+            return;
+        }
+        let retired = state
+            .disconnect_waiters
+            .as_mut()
+            .map(|waiters| waiters.remove(token));
+        drop(state);
+        drop(retired);
     }
 
     pub fn has_senders(&self) -> bool {
@@ -375,5 +425,28 @@ impl<T> Drop for Recv<'_, T> {
             waker.wake();
         }
         drop(retired);
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct Disconnected<'a, T> {
+    shared: &'a Shared<T>,
+    token: Option<WakerToken>,
+}
+
+impl<T> Future for Disconnected<'_, T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        this.shared.poll_disconnected(&mut this.token, cx)
+    }
+}
+
+impl<T> Drop for Disconnected<'_, T> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.shared.cancel_disconnect_waiter(token);
+        }
     }
 }

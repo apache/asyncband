@@ -32,6 +32,8 @@ use crate::internal::retry_waiter::RetryWaiter;
 use crate::internal::ring::RingSlots;
 use crate::internal::waitlist::WaitList;
 use crate::internal::waitlist::WaiterId;
+use crate::internal::wakerset::WakerSet;
+use crate::internal::wakerset::WakerToken;
 use crate::spmc::RecvError;
 use crate::spmc::SendError;
 use crate::spmc::TryRecvError;
@@ -53,6 +55,7 @@ struct Consumer {
     receivers: usize,
     recv_waiters: WaitList<RetryWaiter>,
     send_waker: Option<Waker>,
+    disconnect_waiters: Option<Box<WakerSet>>,
 }
 
 /// The exclusive sender borrow serializes publication. Receivers share one lock for the
@@ -89,6 +92,7 @@ impl<T> Shared<T> {
                 receivers: 1,
                 recv_waiters: WaitList::new(),
                 send_waker: None,
+                disconnect_waiters: None,
             })),
             reclaimed: CachePadded(AtomicUsize::new(0)),
             slots: RingSlots::new(capacity),
@@ -187,7 +191,7 @@ impl<T> Shared<T> {
     }
 
     pub fn drop_receiver(&self) {
-        let (head, tail, wake) = {
+        let (head, tail, wake, disconnect_waiters) = {
             let mut consumer = self.consumer.lock();
             consumer.receivers -= 1;
             if consumer.receivers != 0 {
@@ -198,15 +202,60 @@ impl<T> Shared<T> {
                 mem::replace(&mut consumer.head, tail),
                 tail,
                 consumer.send_waker.take(),
+                consumer.disconnect_waiters.take(),
             )
         };
+        // Notify a blocked sender and disconnect waiters before destroying buffered values, whose
+        // destructors may panic.
         if let Some(waker) = wake {
             waker.wake();
+        }
+        if let Some(disconnect_waiters) = disconnect_waiters {
+            disconnect_waiters.wake_all();
         }
         // SAFETY: Close acquired the final published range, and no receiver remains. We
         // deliberately leave reclaimed unchanged. A racing producer can only write a free
         // slot outside this range and will recover its value when publication fails.
         unsafe { self.slots.drop_range(head, tail) };
+    }
+
+    pub fn poll_disconnected(
+        &self,
+        token: &mut Option<WakerToken>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        if !self.has_receivers() {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let mut consumer = self.consumer.lock();
+        if consumer.receivers == 0 {
+            *token = None;
+            return Poll::Ready(());
+        }
+        let retired = consumer
+            .disconnect_waiters
+            .get_or_insert_default()
+            .register(token, cx.waker());
+        drop(consumer);
+        drop(retired);
+        Poll::Pending
+    }
+
+    pub fn cancel_disconnect_waiter(&self, token: WakerToken) {
+        if !self.has_receivers() {
+            return;
+        }
+        let mut consumer = self.consumer.lock();
+        if consumer.receivers == 0 {
+            return;
+        }
+        let retired = consumer
+            .disconnect_waiters
+            .as_mut()
+            .map(|waiters| waiters.remove(token));
+        drop(consumer);
+        drop(retired);
     }
 
     /// # Safety
