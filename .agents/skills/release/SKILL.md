@@ -92,9 +92,9 @@ git push https://github.com/apache/asyncband.git "${RC_TAG}"
 Follow both workflows for this tag:
 
 - `Release` checks the `${VERSION}` Cargo package.
-- `Compose source release` builds `apache-asyncband-${VERSION}-src.tar.gz` and its checksum. After a `release` environment reviewer listed in `.asf.yaml` approves its job, which the release manager can do when listed there, it signs with the automated project key and uploads the archive, `.asc`, and `.sha512` to ATR project `asyncband`, version `${VERSION}`.
+- `Compose source release` builds `apache-asyncband-${VERSION}-src.tar.gz` and generates its Cargo dependency SBOM, `apache-asyncband-${VERSION}-src.tar.gz.cdx.json`, from the archive. A `release` environment reviewer listed in `.asf.yaml` approves the signing job (the release manager can do this when listed). The job signs both files with the automated project key and uploads each with its own `.asc` and `.sha512` to ATR project `asyncband`, version `${VERSION}`.
 
-Open the candidate in [ATR](https://releases.apache.org/projects/asyncband), inspect its checks, and record its URL, ATR revision, workflow run, and SHA-512 in the issue. Download that revision and complete [verification](references/verification.md) and `license-audit` on the actual distributions before voting. The `release_verifier` and `license_auditor` agents can perform these checks independently; reuse completed checks for the same candidate.
+Open the candidate in [ATR](https://releases.apache.org/projects/asyncband), confirm ATR pairs the SBOM with the archive, and inspect its checks. Record the URL, ATR revision, workflow run, and both SHA-512 digests in the issue. Download that revision and complete [verification](references/verification.md) and `license-audit` on the actual distributions before voting. The `release_verifier` and `license_auditor` agents can perform these checks independently; reuse completed checks for the same candidate.
 
 ## 5. Vote and publish through ATR
 

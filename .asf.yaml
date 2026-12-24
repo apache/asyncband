@@ -60,7 +60,7 @@ project:
       The release candidate is based on commit:
       {{COMMIT}}
 
-      Source artifacts and ATR checks:
+      Source archive, Cargo dependency SBOM, and ATR checks:
       {{REVIEW_URL}}
 
       File manifest with checksums:
@@ -72,8 +72,8 @@ project:
       KEYS:
       {{KEYS_FILE}}
 
-      The source archive is built by a GitHub Actions workflow and signed
-      with the project's automated release signing key:
+      GitHub Actions builds the archive and SBOM and signs both with
+      the project's automated release signing key:
       023A 42E7 299A 010F EE7A E021 393A FB9D 52BB 37B8
       {{FIRST_ROUND_THREAD}}
       Please vote:
@@ -104,7 +104,8 @@ project:
 
       {{DOWNLOAD_PAGE}}
 
-      The source release, signatures, and checksums are also available at:
+      The source archive, Cargo dependency SBOM, signatures, and
+      checksums are also available at:
 
       {{DOWNLOAD_URL}}
 
