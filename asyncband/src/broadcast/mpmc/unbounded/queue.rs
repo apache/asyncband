@@ -480,6 +480,88 @@ pub struct Subscription<T> {
 impl<T> UnwindSafe for Subscription<T> {}
 impl<T> RefUnwindSafe for Subscription<T> {}
 
+struct DrainGuard<'a, T> {
+    shared: &'a Shared<T>,
+    cursor: u64,
+    end: u64,
+    seg: Option<Arc<Segment<T>>>,
+    reclaimed: u64,
+}
+
+impl<T> DrainGuard<'_, T> {
+    fn flush_reclaimed(&mut self) {
+        if self.reclaimed != 0 {
+            self.shared
+                .reclaimed
+                .fetch_add(self.reclaimed, Ordering::Release);
+            self.reclaimed = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn reclaim_slot(shared: &Shared<T>, slot: &MsgSlot<T>) -> Option<Arc<T>> {
+        let mut slot_state = slot.state.load(Ordering::Acquire);
+        if slot_state == 0 {
+            slot_state = shared.wait_for_inflight_slot(slot);
+        }
+        // SAFETY: `slot_state` is non-zero and loaded with `Acquire`, and this dropped
+        // receiver owned one unread share of `slot`.
+        unsafe { slot.reclaim_unread(slot_state) }
+    }
+
+    fn drain(&mut self) {
+        let shared = self.shared;
+        let inline_end = self.end.min(INLINE_CAP as u64);
+        if self.cursor < inline_end {
+            let start = self.cursor as usize;
+            let stop = inline_end as usize;
+            for slot in &shared.first_slots[start..stop] {
+                let msg = Self::reclaim_slot(shared, slot);
+                // Advance before dropping the payload so unwinding resumes at the next unread slot.
+                self.cursor += 1;
+                if let Some(msg) = msg {
+                    self.reclaimed += 1;
+                    drop(msg);
+                }
+            }
+        }
+
+        while self.cursor < self.end {
+            // The last payload in the previous segment may have unwound before this handoff.
+            if self
+                .seg
+                .as_deref()
+                .is_some_and(|seg| self.cursor - seg.base >= SEG_CAP as u64)
+            {
+                self.seg = self.seg.take().map(|s| s.next_or_init(shared));
+                self.flush_reclaimed();
+            }
+            let seg = self
+                .seg
+                .as_deref()
+                .expect("backlog past inline segment requires allocated heap segment");
+            let start = (self.cursor - seg.base) as usize;
+            let stop = (self.end - seg.base).min(SEG_CAP as u64) as usize;
+            for slot in &seg.slots[start..stop] {
+                let msg = Self::reclaim_slot(shared, slot);
+                self.cursor += 1;
+                if let Some(msg) = msg {
+                    self.reclaimed += 1;
+                    drop(msg);
+                }
+            }
+        }
+        self.seg = None;
+        self.flush_reclaimed();
+    }
+}
+
+impl<T> Drop for DrainGuard<'_, T> {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
 #[repr(C)]
 pub struct Shared<T> {
     live_receivers: AtomicUsize,
@@ -1049,55 +1131,31 @@ impl<T> Shared<T> {
             }
             (end, old_anchor, old_first)
         };
+        drop((old_anchor, old_first));
 
-        // Deferring the last unread payload's destructor need not allocate a vector.
-        let mut first_reclaimed = None;
-        let mut rest = Vec::new();
         if sub.cursor < end {
-            let mut active_seg = if sub.cursor < INLINE_CAP as u64 {
-                None
-            } else {
-                cur_seg.take()
-            };
-            while sub.cursor < end {
-                let slot = if sub.cursor < INLINE_CAP as u64 {
-                    &self.first_slots[sub.cursor as usize]
-                } else {
-                    let seg = active_seg.get_or_insert_with(|| {
-                        cur_seg
-                            .take()
-                            .expect("backlog past inline segment requires allocated heap segment")
-                    });
-                    &seg.slots[(sub.cursor - seg.base) as usize]
-                };
-                let mut slot_state = slot.state.load(Ordering::Acquire);
-                if slot_state == 0 {
-                    slot_state = self.wait_for_inflight_slot(slot);
+            let cursor = sub.cursor;
+            sub.cursor = end;
+            // A single inline slot leaves no cleanup to resume if its payload unwinds.
+            if end <= INLINE_CAP as u64 && cursor + 1 == end {
+                let slot = &self.first_slots[cursor as usize];
+                if let Some(msg) = DrainGuard::reclaim_slot(self, slot) {
+                    self.reclaimed.fetch_add(1, Ordering::Release);
+                    drop(msg);
                 }
-                // SAFETY: `slot_state` is non-zero and loaded with `Acquire`, and this dropped
-                // receiver owned one unread share of `slot`.
-                if let Some(msg) = unsafe { slot.reclaim_unread(slot_state) } {
-                    if first_reclaimed.is_none() {
-                        first_reclaimed = Some(msg);
-                    } else {
-                        rest.push(msg);
-                    }
-                }
-                sub.cursor += 1;
-                if sub.cursor < end && (sub.cursor as usize & SEG_MASK) == 0 {
-                    active_seg = active_seg.map(|s| s.next_or_init(self));
-                }
+                return;
             }
-            drop(active_seg);
+            let mut guard = DrainGuard {
+                shared: self,
+                cursor,
+                end,
+                seg: cur_seg,
+                reclaimed: 0,
+            };
+            guard.drain();
+        } else {
+            drop(cur_seg);
         }
-        if first_reclaimed.is_some() {
-            self.reclaimed
-                .fetch_add(1 + rest.len() as u64, Ordering::Release);
-        }
-
-        // Release all segment memory before running payload destructors, which may unwind.
-        drop((cur_seg, old_anchor, old_first));
-        drop((first_reclaimed, rest));
     }
 
     #[inline(always)]
