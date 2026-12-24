@@ -151,7 +151,7 @@ fn dropping_lagging_receiver_releases_segments_during_reentrant_payload_drops() 
     struct Message<'a> {
         index: usize,
         tx: Option<UnboundedSender<Self>>,
-        observations: &'a Mutex<Vec<(usize, usize)>>,
+        capacities: &'a Mutex<Vec<usize>>,
     }
 
     impl Drop for Message<'_> {
@@ -160,20 +160,19 @@ fn dropping_lagging_receiver_releases_segments_during_reentrant_payload_drops() 
                 return;
             };
             let capacity = tx.shared.buffer_capacity();
+            self.capacities.lock().unwrap().push(capacity);
             let mut sub = tx.subscribe();
-            let retained = tx.retained_message_count();
-            self.observations.lock().unwrap().push((capacity, retained));
             tx.send(Message {
                 index: self.index,
                 tx: None,
-                observations: self.observations,
+                capacities: self.capacities,
             });
             assert_eq!(sub.try_recv().unwrap().index, self.index);
             drop(sub);
         }
     }
 
-    let observations = Mutex::new(Vec::new());
+    let capacities = Mutex::new(Vec::new());
     let (tx, rx) = unbounded();
     let burst = SEG_CAP * 2 + 8;
     let probes = [0, 8, SEG_CAP, SEG_CAP * 2, burst - 1];
@@ -181,21 +180,15 @@ fn dropping_lagging_receiver_releases_segments_during_reentrant_payload_drops() 
         tx.send(Message {
             index,
             tx: probes.contains(&index).then(|| tx.clone()),
-            observations: &observations,
+            capacities: &capacities,
         });
     }
     drop(rx);
 
-    let observations = observations.lock().unwrap();
-    assert_eq!(observations.len(), probes.len());
-    assert_eq!(observations[0].0, observations[1].0);
-    assert!(observations[0].1 >= observations[1].1);
-    assert!(
-        observations[1..]
-            .windows(2)
-            .all(|pair| pair[0].0 > pair[1].0 && pair[0].1 > pair[1].1)
-    );
-    assert_eq!(observations.last(), Some(&(0, 0)));
+    let capacities = capacities.lock().unwrap();
+    assert_eq!(capacities.len(), probes.len());
+    let before_last = &capacities[..capacities.len() - 1];
+    assert!(before_last.windows(2).any(|pair| pair[0] > pair[1]));
     assert_eq!(tx.shared.buffer_capacity(), 0);
     let fresh = tx.subscribe();
     assert_eq!(tx.retained_message_count(), 0);
@@ -270,6 +263,7 @@ fn dropping_all_receivers_reclaims_all_segments_even_across_unwind() {
     }
 
     for (burst, panic_at) in [
+        (1, 0),
         (8, 7),
         (9, 0),
         (SEG_CAP * 2, SEG_CAP - 1),

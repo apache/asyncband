@@ -490,12 +490,11 @@ struct DrainGuard<'a, T> {
 
 impl<T> DrainGuard<'_, T> {
     fn flush_reclaimed(&mut self) {
-        let reclaimed = self.reclaimed;
-        if reclaimed != 0 {
-            self.reclaimed = 0;
+        if self.reclaimed != 0 {
             self.shared
                 .reclaimed
-                .fetch_add(reclaimed, Ordering::Release);
+                .fetch_add(self.reclaimed, Ordering::Release);
+            self.reclaimed = 0;
         }
     }
 
@@ -522,59 +521,38 @@ impl<T> DrainGuard<'_, T> {
                 self.cursor += 1;
                 if let Some(msg) = msg {
                     self.reclaimed += 1;
-                    if self.cursor == self.end {
-                        self.flush_reclaimed();
-                    }
                     drop(msg);
                 }
-            }
-            if self.cursor == self.end {
-                self.flush_reclaimed();
-                return;
             }
         }
 
         while self.cursor < self.end {
-            let last_msg = {
-                let seg = self
-                    .seg
-                    .as_deref()
-                    .expect("backlog past inline segment requires allocated heap segment");
-                let start = (self.cursor - seg.base) as usize;
-                let stop = (self.end - seg.base).min(SEG_CAP as u64) as usize;
-                let (last, prefix) = seg.slots[start..stop]
-                    .split_last()
-                    .expect("active drain segment must contain at least one unread slot");
-                let mut cursor = self.cursor;
-                let mut reclaimed = self.reclaimed;
-                for slot in prefix {
-                    let msg = Self::reclaim_slot(shared, slot);
-                    cursor += 1;
-                    if let Some(msg) = msg {
-                        reclaimed += 1;
-                        self.cursor = cursor;
-                        self.reclaimed = reclaimed;
-                        drop(msg);
-                    }
-                }
-                let last_msg = Self::reclaim_slot(shared, last);
-                cursor += 1;
-                if last_msg.is_some() {
-                    reclaimed += 1;
-                }
-                self.cursor = cursor;
-                self.reclaimed = reclaimed;
-                last_msg
-            };
-
-            if self.cursor == self.end {
-                self.seg = None;
-            } else {
+            // The last payload in the previous segment may have unwound before this handoff.
+            if self
+                .seg
+                .as_deref()
+                .is_some_and(|seg| self.cursor - seg.base >= SEG_CAP as u64)
+            {
                 self.seg = self.seg.take().map(|s| s.next_or_init(shared));
+                self.flush_reclaimed();
             }
-            self.flush_reclaimed();
-            drop(last_msg);
+            let seg = self
+                .seg
+                .as_deref()
+                .expect("backlog past inline segment requires allocated heap segment");
+            let start = (self.cursor - seg.base) as usize;
+            let stop = (self.end - seg.base).min(SEG_CAP as u64) as usize;
+            for slot in &seg.slots[start..stop] {
+                let msg = Self::reclaim_slot(shared, slot);
+                self.cursor += 1;
+                if let Some(msg) = msg {
+                    self.reclaimed += 1;
+                    drop(msg);
+                }
+            }
         }
+        self.seg = None;
+        self.flush_reclaimed();
     }
 }
 
@@ -1158,6 +1136,15 @@ impl<T> Shared<T> {
         if sub.cursor < end {
             let cursor = sub.cursor;
             sub.cursor = end;
+            // A single inline slot leaves no cleanup to resume if its payload unwinds.
+            if end <= INLINE_CAP as u64 && cursor + 1 == end {
+                let slot = &self.first_slots[cursor as usize];
+                if let Some(msg) = DrainGuard::reclaim_slot(self, slot) {
+                    self.reclaimed.fetch_add(1, Ordering::Release);
+                    drop(msg);
+                }
+                return;
+            }
             let mut guard = DrainGuard {
                 shared: self,
                 cursor,
