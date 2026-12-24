@@ -542,28 +542,68 @@ impl<T> Shared<T> {
     }
 
     pub fn drop_receiver(&self, head: u64) {
-        let (final_tail, recv_waker, mut waiters, disconnect_waiters) = {
-            let mut control = self.endpoint.control.lock();
-            control.rx_alive = false;
-            // Seal `acquired` and `tail` under `control` before storing `rx_alive = false` so no
-            // concurrent send on a non-full channel can report `Full` during teardown, and any
-            // caller observing disconnection immediately observes `has_receiver() == false`.
-            let p = &*self.producer;
-            p.acquired.fetch_or(ACQ_CLOSED_BIT, Ordering::SeqCst);
-            p.acquired.fetch_and(!ACQ_WAITERS_BIT, Ordering::SeqCst);
-            self.rx_state.fetch_and(!RX_WAITERS_BIT, Ordering::SeqCst);
-            let final_tail = p.tail.fetch_or(CLOSED_BIT, Ordering::AcqRel) & TICKET_MASK;
-            if size_of::<T>() == 0 {
-                p.tail.fetch_and(!RX_WAITING_BIT, Ordering::Release);
-            }
-            control.recv_slot_ticket = None;
-            let recv_waker = control.recv_waker.take();
-            let waiters = mem::replace(&mut control.send_waiters, WaitList::new());
-            let disconnect_waiters = control.disconnect_waiters.take();
-            self.endpoint.rx_alive.store(false, Ordering::Release);
-            (final_tail, recv_waker, waiters, disconnect_waiters)
-        };
+        let (final_tail, recv_waker, waiters, disconnect_waiters) = self.seal_receiver();
+        Self::wake_sealed_waiters(recv_waker, waiters, disconnect_waiters);
 
+        let mut guard = DrainGuard {
+            shared: self,
+            cursor: head,
+            end: final_tail,
+        };
+        guard.drain();
+    }
+
+    /// Closes the receiver and moves values accepted before closure into a `Vec`.
+    pub fn collect_receiver(&self, head: u64) -> Vec<T> {
+        let (final_tail, recv_waker, waiters, disconnect_waiters) = self.seal_receiver();
+        Self::wake_sealed_waiters(recv_waker, waiters, disconnect_waiters);
+
+        let mut values = Vec::with_capacity((final_tail - head) as usize);
+        for ticket in head..final_tail {
+            let base = self
+                .claim_read_slot(ticket)
+                .expect("queued value must be readable after sealing");
+            // SAFETY: `claim_read_slot` confirmed readiness of `base` at `ticket`.
+            values.push(unsafe { self.read_claimed_slot_with(base, |value| value) });
+        }
+        self.ring.dealloc_slots();
+        values
+    }
+
+    fn seal_receiver(
+        &self,
+    ) -> (
+        u64,
+        Option<Waker>,
+        WaitList<GrantWaiter>,
+        Option<Box<WakerSet>>,
+    ) {
+        let mut control = self.endpoint.control.lock();
+        control.rx_alive = false;
+        // Seal `acquired` and `tail` under `control` before storing `rx_alive = false` so no
+        // concurrent send on a non-full channel can report `Full` during teardown, and any
+        // caller observing disconnection immediately observes `has_receiver() == false`.
+        let p = &*self.producer;
+        p.acquired.fetch_or(ACQ_CLOSED_BIT, Ordering::SeqCst);
+        p.acquired.fetch_and(!ACQ_WAITERS_BIT, Ordering::SeqCst);
+        self.rx_state.fetch_and(!RX_WAITERS_BIT, Ordering::SeqCst);
+        let final_tail = p.tail.fetch_or(CLOSED_BIT, Ordering::AcqRel) & TICKET_MASK;
+        if size_of::<T>() == 0 {
+            p.tail.fetch_and(!RX_WAITING_BIT, Ordering::Release);
+        }
+        control.recv_slot_ticket = None;
+        let recv_waker = control.recv_waker.take();
+        let waiters = mem::replace(&mut control.send_waiters, WaitList::new());
+        let disconnect_waiters = control.disconnect_waiters.take();
+        self.endpoint.rx_alive.store(false, Ordering::Release);
+        (final_tail, recv_waker, waiters, disconnect_waiters)
+    }
+
+    fn wake_sealed_waiters(
+        recv_waker: Option<Waker>,
+        mut waiters: WaitList<GrantWaiter>,
+        disconnect_waiters: Option<Box<WakerSet>>,
+    ) {
         // Notify blocked senders and disconnect waiters before destroying buffered values, whose
         // destructors may panic.
         while let Some(waker) = waiters.take_waiting_waker() {
@@ -573,13 +613,6 @@ impl<T> Shared<T> {
             disconnect_waiters.wake_all();
         }
         drop((waiters, recv_waker));
-
-        let mut guard = DrainGuard {
-            shared: self,
-            cursor: head,
-            end: final_tail,
-        };
-        guard.drain();
     }
 
     #[inline]
