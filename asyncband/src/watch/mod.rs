@@ -25,8 +25,11 @@
 //!
 //! [`Receiver::get`] returns a clone of the current value without marking its version observed.
 //! [`Receiver::recv`] waits for an unseen version, then returns an owning clone and marks that
-//! version observed. Callers can use an [`Arc`] as the watched value when cloning the underlying
-//! state would be expensive.
+//! version observed. Only these owning reads require `T: Clone`; channel construction,
+//! publication, and change notifications work with any `T`, and callers can use an [`Arc`] as
+//! the watched value when cloning the underlying state would be expensive. Because the channel
+//! never exposes shared references to the retained value, [`Sender`] and [`Receiver`] are
+//! `Send` and `Sync` whenever `T: Send`.
 //!
 //! # Publication model
 //!
@@ -41,11 +44,6 @@
 //!
 //! If all senders are dropped after publishing a final unseen value, each receiver can still
 //! observe that value once before [`RecvError::Disconnected`] is reported.
-//!
-//! # Thread safety
-//!
-//! [`Sender`] and [`Receiver`] are `Send` and `Sync` only when `T: Send + Sync`, matching the
-//! other shared-read primitives.
 //!
 //! # Examples
 //!
@@ -65,7 +63,6 @@
 
 use std::fmt;
 use std::future::Future;
-use std::marker::PhantomData;
 use std::mem;
 use std::pin::Pin;
 use std::process;
@@ -115,7 +112,6 @@ pub fn channel<T>(initial: T) -> (Sender<T>, Receiver<T>) {
             value: initial,
             version: 0,
         }),
-        thread_safety: PhantomData,
     });
     let sender = Sender {
         shared: shared.clone(),
@@ -171,11 +167,6 @@ struct Shared<T> {
     receivers: AtomicUsize,
     waiters: Mutex<WakerSet>,
     slot: Mutex<Slot<T>>,
-    // Require `T: Send + Sync` for cross-thread endpoints, matching the shared-read primitives;
-    // the exclusive slot mutex alone would make `Shared` `Sync` for any `T: Send`. Test builds do
-    // not report the unread field, so `expect` would be unfulfilled there.
-    #[allow(dead_code)]
-    thread_safety: PhantomData<std::sync::RwLock<T>>,
 }
 
 struct Slot<T> {
@@ -542,29 +533,4 @@ impl<T> Drop for Change<'_, T> {
         }
         self.shared.unregister_change(self.seen, &mut self.token);
     }
-}
-
-#[cfg(doctest)]
-mod compile_fail_tests {
-    /// ```compile_fail
-    /// use std::cell::Cell;
-    ///
-    /// use asyncband::watch;
-    ///
-    /// fn assert_send<T: Send>() {}
-    ///
-    /// assert_send::<watch::Sender<Cell<u8>>>();
-    /// ```
-    struct SenderRequiresSyncPayload;
-
-    /// ```compile_fail
-    /// use std::cell::Cell;
-    ///
-    /// use asyncband::watch;
-    ///
-    /// fn assert_sync<T: Sync>() {}
-    ///
-    /// assert_sync::<watch::Receiver<Cell<u8>>>();
-    /// ```
-    struct ReceiverRequiresSyncPayload;
 }
