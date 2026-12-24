@@ -85,13 +85,73 @@ fn in_flight_creation_reserves_capacity_against_other_replenishers() {
     let mut first = pin!(pool.replenish_to(3));
     assert!(poll_once(first.as_mut()).is_pending());
     assert_eq!(manager.created(), 2);
+    assert_eq!(ready(pool.replenish_to(3)), Ok(1));
+    assert_eq!(manager.created(), 3);
     assert_eq!(ready(pool.replenish_to(3)), Ok(0));
-    assert_eq!(manager.created(), 2);
 
     creation.send(Ok(())).unwrap();
-    assert_eq!(poll_once(first.as_mut()), Poll::Ready(Ok(2)));
+    assert_eq!(poll_once(first.as_mut()), Poll::Ready(Ok(1)));
+    assert_eq!(manager.created(), 3);
     assert_eq!(pool.status().current_size, 3);
     assert_eq!(pool.status().idle_count, 3);
+}
+
+#[test]
+fn replenishment_refills_concurrent_checkouts_up_to_the_target_count() {
+    let manager = Manager::default();
+    let pool = Pool::new(PoolConfig::new(4), manager.clone());
+    assert_eq!(ready(pool.replenish_to(1)), Ok(1));
+
+    let first_creation = manager.pause_create();
+    let second_creation = manager.pause_create();
+    let mut replenish = pin!(pool.replenish_to(2));
+    assert!(poll_once(replenish.as_mut()).is_pending());
+    let first = ready(pool.get()).unwrap();
+    first_creation.send(Ok(())).unwrap();
+    assert!(poll_once(replenish.as_mut()).is_pending());
+    let second = ready(pool.get()).unwrap();
+    second_creation.send(Ok(())).unwrap();
+
+    assert_eq!(ready(replenish), Ok(2));
+    assert_eq!(manager.created(), 3);
+    assert_eq!(pool.status().current_size, 3);
+    assert_eq!(pool.status().idle_count, 1);
+    drop((first, second));
+}
+
+#[test]
+fn checkouts_use_capacity_not_reserved_by_an_in_flight_replenishment() {
+    for succeeds in [true, false] {
+        let manager = Manager::default();
+        let pool = Pool::new(PoolConfig::new(2), manager.clone());
+        let creation = manager.pause_create();
+        let mut replenish = pin!(pool.replenish_to(2));
+        assert!(poll_once(replenish.as_mut()).is_pending());
+
+        let acquired = ready(pool.get()).unwrap();
+        assert_eq!(manager.created(), 2);
+        assert_eq!(pool.status().current_size, 1);
+        assert!(poll_once(pin!(pool.get())).is_pending());
+
+        let (outcome, expected) = if succeeds {
+            (Ok(()), Ok(1))
+        } else {
+            (Err(ManagerError), Err(ManagerError))
+        };
+        creation.send(outcome).unwrap();
+        assert_eq!(ready(replenish), expected);
+        let replenished = usize::from(succeeds);
+        let status = pool.status();
+        assert_eq!(status.current_size, 1 + replenished);
+        assert_eq!(status.idle_count, replenished);
+
+        drop(acquired);
+        let active: Vec<_> = (0..2).map(|_| ready(pool.get()).unwrap()).collect();
+        assert_eq!(pool.status().current_size, 2);
+        assert!(poll_once(pin!(pool.get())).is_pending());
+        drop(active);
+        assert_eq!(pool.status().idle_count, 2);
+    }
 }
 
 #[test]
@@ -150,7 +210,7 @@ fn replenished_object_wakes_a_checkout_waiting_for_capacity() {
 }
 
 #[test]
-fn cancellation_keeps_finished_objects_and_releases_unfilled_reservations() {
+fn cancellation_keeps_finished_objects_and_releases_the_in_flight_slot() {
     for completed in [0, 1] {
         let manager = Manager::default();
         for _ in 0..completed {
@@ -163,7 +223,7 @@ fn cancellation_keeps_finished_objects_and_releases_unfilled_reservations() {
         assert_eq!(pool.status().current_size, completed);
         assert_eq!(pool.status().idle_count, completed);
 
-        let mut active: Vec<_> = (0..completed).map(|_| ready(pool.get()).unwrap()).collect();
+        let mut active: Vec<_> = (0..2).map(|_| ready(pool.get()).unwrap()).collect();
         let (waker, wakes) = WakeCounter::new();
         let mut checkout = pin!(pool.get());
         assert!(poll_with(checkout.as_mut(), &waker).is_pending());
@@ -172,9 +232,6 @@ fn cancellation_keeps_finished_objects_and_releases_unfilled_reservations() {
         assert!(wakes.count() > 0);
         let acquired = expect_ready(poll_with(checkout.as_mut(), &waker)).unwrap();
         active.push(acquired);
-        for _ in active.len()..3 {
-            active.push(ready(pool.get()).unwrap());
-        }
         assert_eq!(pool.status().current_size, 3);
         assert_eq!(pool.status().idle_count, 0);
         assert!(manager.detached().is_empty());
