@@ -156,17 +156,13 @@ github:
   environments:
     release:
       required_reviewers:
-        - id: jbonofre
-          type: User
-        - id: Xuanwo
-          type: User
         - id: tisonkun
-          type: User
-        - id: PragmaTwice
           type: User
         - id: orthur2
           type: User
         - id: QwQBiG
+          type: User
+        - id: nanami-0713
           type: User
       wait_timer: 0
       prevent_self_review: false
