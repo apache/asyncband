@@ -156,13 +156,7 @@ github:
   environments:
     release:
       required_reviewers:
-        - id: jbonofre
-          type: User
-        - id: Xuanwo
-          type: User
         - id: tisonkun
-          type: User
-        - id: PragmaTwice
           type: User
         - id: orthur2
           type: User
