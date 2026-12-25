@@ -17,7 +17,7 @@
 
 [package]
 name = "asyncband"
-version = "0.8.1"
+version = "0.9.0"
 
 categories = ["asynchronous", "concurrency"]
 description = "Apache Asyncband™: Composable, runtime-agnostic concurrency building blocks for async Rust."

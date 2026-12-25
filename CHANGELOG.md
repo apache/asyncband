@@ -23,6 +23,8 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.9.0
+
 ### Breaking changes
 
 * Change `Semaphore::try_acquire_owned`, `Mutex::try_lock_owned`, and `RwLock::{try_read_owned, try_write_owned}` to take `&Arc<Self>` and clone the `Arc` only on success. Call them directly on the `Arc` and update wrappers or function pointers that require the old `Arc<Self>` receiver.
