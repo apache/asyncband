@@ -49,7 +49,7 @@ async fn test_guard_filter_map_failure() {
     let mutex = Mutex::new(data);
     let guard = mutex.lock().await;
 
-    let result = MutexGuard::filter_map(guard, |vec| vec.get_mut(0));
+    let result = MutexGuard::filter_map(guard, |vec| vec.first_mut());
     assert!(result.is_err());
 
     if let Err(mut original_guard) = result {
@@ -66,7 +66,7 @@ async fn test_owned_guard_filter_map_failure() {
     let mutex = Arc::new(Mutex::new(data));
     let guard = mutex.clone().lock_owned().await;
 
-    let result = OwnedMutexGuard::filter_map(guard, |vec| vec.get_mut(0));
+    let result = OwnedMutexGuard::filter_map(guard, |vec| vec.first_mut());
     assert!(result.is_err());
 
     if let Err(mut original_guard) = result {
