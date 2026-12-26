@@ -247,6 +247,10 @@ pub struct RwLockUpgradableReadGuard<'a, T: ?Sized> {
     reservation: ReadAccess<&'a Reservation>,
 }
 
+// SAFETY: `&RwLockUpgradableReadGuard<'_, T>` exposes only `&T` and provides no `&RwLock<T>`
+// accessor. Upgrading consumes the guard, so sharing it across threads is safe when `T: Sync`.
+unsafe impl<T: ?Sized + Sync> Sync for RwLockUpgradableReadGuard<'_, T> {}
+
 impl<T: ?Sized> Deref for RwLockUpgradableReadGuard<'_, T> {
     type Target = T;
 
@@ -392,6 +396,15 @@ mod compile_fail_tests {
     /// assert_send::<RwLockUpgradableReadGuard<'_, Cell<u8>>>();
     /// ```
     struct UpgradableGuardRequiresSync;
+
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::rwlock::RwLockUpgradableReadGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<RwLockUpgradableReadGuard<'_, Cell<u8>>>();
+    /// ```
+    struct SharingUpgradableGuardRequiresSyncValue;
 
     /// ```compile_fail,E0505
     /// use asyncband::rwlock::RwLockUpgradableReadGuard;

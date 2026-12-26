@@ -223,6 +223,32 @@ mod compile_fail_tests {
 
     /// ```compile_fail,E0277
     /// use std::cell::Cell;
+    /// use asyncband::rwlock::RwLockWriteGuard;
+    ///
+    /// fn assert_sync<T: Sync>() {}
+    /// assert_sync::<RwLockWriteGuard<'_, Cell<u8>>>();
+    /// ```
+    struct SharingWriteGuardRequiresSyncValue;
+
+    /// ```compile_fail,E0277
+    /// use asyncband::rwlock::RwLockWriteGuard;
+    ///
+    /// fn assert_send<T: Send>() {}
+    /// assert_send::<RwLockWriteGuard<'_, std::sync::MutexGuard<'static, ()>>>();
+    /// ```
+    struct MovingWriteGuardRequiresSendValue;
+
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
+    /// use asyncband::rwlock::RwLockWriteGuard;
+    ///
+    /// fn assert_send<T: Send>() {}
+    /// assert_send::<RwLockWriteGuard<'_, Cell<u8>>>();
+    /// ```
+    struct MovingWriteGuardRequiresSyncValue;
+
+    /// ```compile_fail,E0277
+    /// use std::cell::Cell;
     /// use asyncband::rwlock::MappedRwLockWriteGuard;
     ///
     /// fn assert_sync<T: Sync>() {}

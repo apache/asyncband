@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Improvements
+
+* Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
+
 ## v0.9.0
 
 ### Breaking changes
