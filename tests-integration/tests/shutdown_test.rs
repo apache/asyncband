@@ -19,6 +19,7 @@ use std::future::pending;
 use std::pin::pin;
 
 use asyncband::blocking::FutureExt;
+use asyncband::cancellation::CancellationSource;
 use asyncband::shutdown::*;
 use tests_integration::TestTask;
 use tests_integration::poll_once;
@@ -114,31 +115,31 @@ fn test_shutdown_requested_owned_does_not_capture_self() {
 }
 
 #[test]
-fn test_watch_does_not_block_completion() {
+fn test_token_does_not_block_completion() {
     let (shutdown, guard) = new();
-    let watch = guard.into_watch();
+    let token = guard.into_token();
 
     FutureExt::block_on(shutdown);
-    assert!(watch.is_shutdown_requested());
+    assert!(token.is_cancelled());
 }
 
 #[test]
 fn test_dropping_unpolled_shutdown_does_not_request_shutdown() {
     let (shutdown, guard) = new();
-    let watch = guard.watch();
+    let token = guard.token();
 
     drop(shutdown);
-    assert!(!watch.is_shutdown_requested());
+    assert!(!token.is_cancelled());
 }
 
 #[test]
 fn test_polling_shutdown_requests_and_waits_for_completion() {
     let (shutdown, guard) = new();
-    let watch = guard.watch();
+    let token = guard.token();
     let mut shutdown = pin!(shutdown);
 
     assert!(poll_once(shutdown.as_mut()).is_pending());
-    assert!(watch.is_shutdown_requested());
+    assert!(token.is_cancelled());
 
     drop(guard);
     assert!(poll_once(shutdown.as_mut()).is_ready());
@@ -148,25 +149,44 @@ fn test_polling_shutdown_requests_and_waits_for_completion() {
 #[test]
 fn test_dropping_polled_shutdown_keeps_request_sticky() {
     let (shutdown, guard) = new();
-    let watch = guard.watch();
+    let token = guard.token();
 
     {
         let mut shutdown = pin!(shutdown);
         assert!(poll_once(shutdown.as_mut()).is_pending());
     }
 
-    assert!(watch.is_shutdown_requested());
+    assert!(token.is_cancelled());
 }
 
 #[test]
-fn test_watch_observes_shutdown_request() {
+fn test_token_observes_shutdown_request() {
     let (shutdown, guard) = new();
-    let watch = guard.watch();
-    let mut observer = TestTask::new(async move { watch.shutdown_requested().await });
+    let token = guard.token();
+    let mut observer = TestTask::new(async move { token.cancelled().await });
     assert!(observer.poll().is_pending());
     drop(guard);
 
     FutureExt::block_on(shutdown);
     assert!(observer.is_woken());
     assert!(observer.poll().is_ready());
+}
+
+#[test]
+fn test_child_scopes_follow_shutdown_without_delaying_completion() {
+    let (shutdown, guard) = new();
+    let request = CancellationSource::with_parent(&shutdown.token());
+    let mut request_wait = TestTask::new(request.token().cancelled_owned());
+    assert!(request_wait.poll().is_pending());
+
+    let mut shutdown = TestTask::new(shutdown);
+    assert!(shutdown.poll().is_pending());
+    assert!(request.is_cancelled());
+    assert!(request_wait.is_woken());
+    assert!(request_wait.poll().is_ready());
+
+    // The live child scope does not participate in shutdown completion.
+    drop(guard);
+    assert!(shutdown.is_woken());
+    assert!(shutdown.poll().is_ready());
 }

@@ -29,6 +29,8 @@ use std::sync::Arc;
 
 use asyncband::barrier::Barrier;
 use asyncband::broadcast;
+use asyncband::cancellation::CancellationSource;
+use asyncband::cancellation::CancellationToken;
 use asyncband::completion;
 use asyncband::condvar::Condvar;
 use asyncband::event::AutoResetEvent;
@@ -61,9 +63,9 @@ use asyncband::rwlock::RwLockUpgradableReadGuard;
 use asyncband::rwlock::RwLockWriteGuard;
 use asyncband::rwlock::UpgradableRwLock;
 use asyncband::semaphore::Semaphore;
+use asyncband::shutdown;
 use asyncband::shutdown::Shutdown;
 use asyncband::shutdown::ShutdownGuard;
-use asyncband::shutdown::ShutdownWatch;
 use asyncband::singleflight;
 use asyncband::spmc;
 use asyncband::waitgroup::Wait;
@@ -110,7 +112,6 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<Semaphore>();
     assert_send_and_sync::<Shutdown>();
     assert_send_and_sync::<ShutdownGuard>();
-    assert_send_and_sync::<ShutdownWatch>();
     assert_send_and_sync::<WaitGroup>();
     assert_send_and_sync::<Mutex<i64>>();
     assert_send_and_sync::<MutexGuard<'_, i64>>();
@@ -328,7 +329,6 @@ fn public_types_are_unpin() {
     assert_unpin::<Semaphore>();
     assert_unpin::<Shutdown>();
     assert_unpin::<ShutdownGuard>();
-    assert_unpin::<ShutdownWatch>();
     assert_unpin::<WaitGroup>();
     assert_unpin::<Wait>();
     assert_unpin::<Mutex<i64>>();
@@ -515,6 +515,23 @@ fn channel_endpoints_and_permits_preserve_traits_for_send_payloads() {
     assert_channel_family!(broadcast::mpmc, i32);
     assert_channel_family!(broadcast::mpmc, &'static mut i32);
     assert_channel_family!(broadcast::mpmc, PhantomPinned);
+}
+
+#[test]
+fn cancellation_handles_and_waits_are_thread_and_unwind_safe() {
+    fn assert_traits<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>() {}
+    fn assert_traits_value<T: Send + Sync + Unpin + UnwindSafe + RefUnwindSafe>(_: T) {}
+
+    assert_traits::<CancellationSource>();
+    assert_traits::<CancellationToken>();
+
+    let token = CancellationSource::new().token();
+    assert_traits_value(token.cancelled());
+    assert_traits_value(token.cancelled_owned());
+
+    let (_shutdown, guard) = shutdown::new();
+    assert_traits_value(guard.shutdown_requested());
+    assert_traits_value(guard.shutdown_requested_owned());
 }
 
 #[test]

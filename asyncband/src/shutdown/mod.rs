@@ -22,7 +22,8 @@
 //! * [`Shutdown`] can request shutdown and wait for all guards to be dropped.
 //! * [`ShutdownGuard`] keeps shutdown completion pending until it is dropped and can observe the
 //!   shutdown request.
-//! * [`ShutdownWatch`] can observe the shutdown request without delaying completion.
+//! * [`CancellationToken`] can observe the shutdown request without delaying completion, and can
+//!   derive child cancellation scopes with [`CancellationSource::with_parent`].
 //!
 //! [`Shutdown`] is cloneable, allowing multiple control handles to request shutdown or wait for
 //! completion. [`ShutdownGuard`] is also cloneable; each clone keeps completion pending
@@ -65,11 +66,11 @@
 use std::future::Future;
 use std::future::IntoFuture;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
-use crate::latch::Latch;
+use crate::cancellation::CancellationSource;
+use crate::cancellation::CancellationToken;
 use crate::waitgroup::Wait;
 use crate::waitgroup::WaitGroup;
 
@@ -77,14 +78,14 @@ use crate::waitgroup::WaitGroup;
 ///
 /// See the [module level documentation](self) for more.
 pub fn new() -> (Shutdown, ShutdownGuard) {
-    let latch = Arc::new(Latch::new(1));
+    let token = CancellationSource::new().token();
     let wg = WaitGroup::new();
     let shutdown = Shutdown {
-        latch: latch.clone(),
+        token: token.clone(),
         wait: wg.clone().into_future(),
     };
     let guard = ShutdownGuard {
-        watch: ShutdownWatch { latch },
+        token,
         wait_group: wg,
     };
     (shutdown, guard)
@@ -129,17 +130,43 @@ pub fn new() -> (Shutdown, ShutdownGuard) {
 #[must_use = "shutdown is not requested unless this handle is polled or request_shutdown is called"]
 #[derive(Debug, Clone)]
 pub struct Shutdown {
-    latch: Arc<Latch>,
+    token: CancellationToken,
     wait: Wait,
 }
 
 impl Shutdown {
-    /// Requests shutdown for all [`ShutdownGuard`] and [`ShutdownWatch`] handles.
+    /// Requests shutdown for all [`ShutdownGuard`] and [`CancellationToken`] handles.
     ///
     /// The request is sticky and this method is idempotent. Current and future observers from this
-    /// pair will see the request.
+    /// pair will see the request, including child scopes derived from its tokens.
     pub fn request_shutdown(&self) {
-        self.latch.count_down();
+        self.token.cancel();
+    }
+
+    /// Returns a token that observes the shutdown request without participating in completion.
+    ///
+    /// Use the token to derive child cancellation scopes with
+    /// [`CancellationSource::with_parent`]: requesting shutdown cancels them, while cancelling a
+    /// child does not request shutdown. Neither the token nor its children delay completion.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::cancellation::CancellationSource;
+    /// use asyncband::shutdown;
+    ///
+    /// let (shutdown, guard) = shutdown::new();
+    /// let request = CancellationSource::with_parent(&shutdown.token());
+    ///
+    /// request.cancel();
+    /// assert!(!guard.is_shutdown_requested());
+    ///
+    /// let request = CancellationSource::with_parent(&shutdown.token());
+    /// shutdown.request_shutdown();
+    /// assert!(request.is_cancelled());
+    /// ```
+    pub fn token(&self) -> CancellationToken {
+        self.token.clone()
     }
 }
 
@@ -159,7 +186,7 @@ impl Future for Shutdown {
 #[must_use = "dropping the guard releases its hold on shutdown completion"]
 #[derive(Debug, Clone)]
 pub struct ShutdownGuard {
-    watch: ShutdownWatch,
+    token: CancellationToken,
     #[expect(
         dead_code,
         reason = "keeps shutdown completion pending until this guard is dropped"
@@ -168,22 +195,22 @@ pub struct ShutdownGuard {
 }
 
 impl ShutdownGuard {
-    /// Returns a handle that observes the shutdown request without participating in completion.
+    /// Returns a token that observes the shutdown request without participating in completion.
     ///
-    /// The returned handle does not delay shutdown completion, but this guard still does. Use
-    /// [`into_watch`](Self::into_watch) to stop keeping completion pending.
-    pub fn watch(&self) -> ShutdownWatch {
-        self.watch.clone()
+    /// The returned token does not delay shutdown completion, but this guard still does. Use
+    /// [`into_token`](Self::into_token) to stop keeping completion pending.
+    pub fn token(&self) -> CancellationToken {
+        self.token.clone()
     }
 
-    /// Converts this guard into a watch that does not delay completion.
-    pub fn into_watch(self) -> ShutdownWatch {
-        self.watch
+    /// Converts this guard into a token that does not delay completion.
+    pub fn into_token(self) -> CancellationToken {
+        self.token
     }
 
     /// Returns whether shutdown has been requested.
     pub fn is_shutdown_requested(&self) -> bool {
-        self.watch.is_shutdown_requested()
+        self.token.is_cancelled()
     }
 
     /// Waits until shutdown is requested.
@@ -192,8 +219,8 @@ impl ShutdownGuard {
     ///
     /// Dropping a pending future removes only this wait. It does not request shutdown or clear an
     /// existing request.
-    pub async fn shutdown_requested(&self) {
-        self.watch.shutdown_requested().await;
+    pub fn shutdown_requested(&self) -> impl Future<Output = ()> {
+        self.token.cancelled()
     }
 
     /// Returns a future that observes a shutdown request without borrowing this handle.
@@ -204,44 +231,7 @@ impl ShutdownGuard {
     ///
     /// Dropping the future removes only this wait. It does not request shutdown or clear an
     /// existing request.
-    pub fn shutdown_requested_owned(&self) -> impl Future<Output = ()> + 'static {
-        self.watch.shutdown_requested_owned()
-    }
-}
-
-/// Observes graceful shutdown requests without participating in completion.
-///
-/// See the [module level documentation](self) for more.
-#[derive(Debug, Clone)]
-pub struct ShutdownWatch {
-    latch: Arc<Latch>,
-}
-
-impl ShutdownWatch {
-    /// Returns whether shutdown has been requested.
-    pub fn is_shutdown_requested(&self) -> bool {
-        self.latch.try_wait().is_ok()
-    }
-
-    /// Waits until shutdown is requested.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping a pending future removes only this wait. It does not request shutdown or clear an
-    /// existing request.
-    pub async fn shutdown_requested(&self) {
-        self.latch.wait().await;
-    }
-
-    /// Returns a future that observes a shutdown request without borrowing this handle.
-    ///
-    /// The future retains the request state but does not keep shutdown completion pending.
-    ///
-    /// # Cancellation
-    ///
-    /// Dropping the future removes only this wait. It does not request shutdown or clear an
-    /// existing request.
-    pub fn shutdown_requested_owned(&self) -> impl Future<Output = ()> + 'static {
-        self.latch.clone().wait_owned()
+    pub fn shutdown_requested_owned(&self) -> impl Future<Output = ()> + 'static + use<> {
+        self.token.cancelled_owned()
     }
 }

@@ -32,6 +32,8 @@ All significant changes to this project will be documented in this file.
 * The `pool` feature no longer enables `semaphore`. Enable both features if you also use `asyncband::semaphore`.
 * The `once-map` and `singleflight` features no longer enable `once-cell`. Enable `once-cell` explicitly if you also use `asyncband::once::OnceCell`.
 * Require `K: UnwindSafe` and `V: UnwindSafe` for `UnwindSafe`, and `K: RefUnwindSafe + UnwindSafe` and `V: RefUnwindSafe + UnwindSafe` for `RefUnwindSafe`, on `once::OnceMap` and `singleflight::Group`. Wrap non-unwind-safe keys or values in `std::panic::AssertUnwindSafe` when crossing `catch_unwind` boundaries.
+* Replace `shutdown::ShutdownWatch` with `cancellation::CancellationToken`: rename `ShutdownGuard::{watch, into_watch}` to `ShutdownGuard::{token, into_token}`, and `ShutdownWatch::{is_shutdown_requested, shutdown_requested, shutdown_requested_owned}` to `CancellationToken::{is_cancelled, cancelled, cancelled_owned}`.
+* The `shutdown` feature now enables `cancellation` instead of `latch`. Enable `latch` explicitly if you also use `asyncband::latch`.
 
 ### Notable changes
 
@@ -41,10 +43,12 @@ All significant changes to this project will be documented in this file.
 
 * Add `disconnected` to `mpsc::BoundedSender` and `mpsc::UnboundedSender` to wait asynchronously until the receiver has been dropped.
 * Add `disconnected` to `mpmc::{BoundedSender, UnboundedSender}` and `spmc::{BoundedSender, UnboundedSender}` to wait asynchronously until every receiver has been dropped.
+* Add the `cancellation` feature with `CancellationSource` to request cooperative cancellation, cloneable read-only `CancellationToken` observers, and `CancellationSource::with_parent` to create child scopes that are cancelled with their parent. Add `Shutdown::token` so a shutdown request also cancels child scopes derived from it.
 
 ### Improvements
 
 * Make `mpsc::UnboundedReceiver::recv` futures `Unpin`.
+* Make `ShutdownGuard::{shutdown_requested, shutdown_requested_owned}` futures `Unpin`.
 * Make `LazyCell::from_future` `const fn` so lazy cells built from `const`-constructible futures can be initialized in `static` items and `const` contexts.
 * Make `pool::bounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `pool::unbounded::PoolConfig::{new, with_queue_strategy, with_recycle_cancelled_strategy}`, `OnceMap::with_hasher`, `singleflight::Group::with_hasher`, `Mutex::get_mut`, `RwLock::get_mut`, `UpgradableRwLock::get_mut`, `MutexGuard::mutex`, `OwnedMutexGuard::mutex`, `BarrierWaitResult::is_leader`, `PhaserParticipant::phaser`, `SemaphorePermit::permits`, `OwnedSemaphorePermit::permits`, `pool::ObjectStatus::{created, last_used, recycle_count}`, `pool::{bounded, unbounded}::Object::status`, `broadcast::mpmc::TrySendError::as_inner`, `{mpmc, mpsc, spmc}::{SendError, TrySendError}::as_inner`, and `watch::SendError::as_inner` `const fn` so they can be used in `const` and `static` contexts.
 * Relax `Sync` trait bounds on `oneshot::Sender`, `RwLockReadGuard`, `MappedRwLockWriteGuard`, and `OwnedMappedMutexGuard` so they can be shared across threads without unnecessary `Send` or `Sync` bounds on their inner or projected types.
