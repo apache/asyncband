@@ -421,6 +421,44 @@ fn bounded_completed_receives_free_exact_capacity_under_concurrent_try_sends() {
 }
 
 #[test]
+fn bounded_senders_do_not_report_full_after_completed_receives() {
+    const MESSAGES_PER_SENDER: usize = if cfg!(miri) { 16 } else { 4_096 };
+
+    let (tx, mut rx) = mpsc::bounded(2);
+    let received: [_; 2] = array::from_fn(|_| AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for (sender, received) in received.iter().enumerate() {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                for sent in 0..MESSAGES_PER_SENDER {
+                    // Once this sender's previous message is received, the other sender holds at
+                    // most one of the two slots, so `Full` cannot be correct.
+                    while received.load(Ordering::Acquire) != sent {
+                        thread::yield_now();
+                    }
+                    if sent % 2 == 0 {
+                        tx.try_send(sender).unwrap();
+                    } else {
+                        tx.try_reserve().unwrap().send(sender).unwrap();
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        loop {
+            match rx.try_recv() {
+                Ok(sender) => {
+                    received[sender].fetch_add(1, Ordering::Release);
+                }
+                Err(TryRecvError::Empty) => thread::yield_now(),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    });
+}
+
+#[test]
 fn bounded_dropped_granted_permit_synchronizes_slot_reuse() {
     let target_reuses = if cfg!(miri) { 2 } else { 64 };
     let mut reuses = 0;

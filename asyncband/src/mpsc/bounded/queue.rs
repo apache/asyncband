@@ -665,10 +665,12 @@ impl<T> Shared<T> {
             }
             // `Acquire` synchronizes with `release_capacity` and `cancel_waiter_id` when a
             // directly granted permit is dropped without advancing `rx_state` or `cached_rx_rel`.
+            // `Release` publishes the receives that happened before this claim, so a sender that
+            // counts it in `try_acquire_slow` also sees them and cannot report a spurious `Full`.
             match self.producer.acquired.compare_exchange_weak(
                 raw_acq,
                 raw_acq + 1,
-                Ordering::Acquire,
+                Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return Ok(()),
@@ -689,10 +691,11 @@ impl<T> Shared<T> {
         } else {
             Ordering::Acquire
         };
+        // `AcqRel` for the same reasons as the claim in `try_acquire_capacity`.
         let cas_succ = if SEQCST {
             Ordering::SeqCst
         } else {
-            Ordering::Acquire
+            Ordering::AcqRel
         };
         loop {
             let true_rx = self.rx_state.load(load_ord) & RX_REL_MASK;
