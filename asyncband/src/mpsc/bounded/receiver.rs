@@ -17,7 +17,9 @@
 
 use std::fmt;
 use std::future::Future;
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
+use std::ptr;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -29,7 +31,8 @@ use crate::mpsc::bounded::queue::Shared;
 /// The receiving endpoint of a bounded mpsc channel.
 ///
 /// Instances are created by the [`bounded`](crate::mpsc::bounded) function. Dropping the receiver
-/// discards queued values and causes pending `send` and `reserve` operations to fail.
+/// discards queued values and causes pending `send` and `reserve` operations to fail. Use
+/// [`close`](Self::close) to stop senders and recover values accepted before closure.
 pub struct BoundedReceiver<T> {
     shared: Arc<Shared<T>>,
     head: u64,
@@ -50,6 +53,38 @@ impl<T> Drop for BoundedReceiver<T> {
 impl<T> BoundedReceiver<T> {
     pub(crate) fn new(shared: Arc<Shared<T>>) -> Self {
         Self { shared, head: 0 }
+    }
+
+    /// Closes the channel and returns values accepted before closure in FIFO order.
+    ///
+    /// New sends and reservations fail, and pending `send` and `reserve` operations complete with
+    /// [`SendError`](crate::mpsc::SendError). A [`Permit`](crate::mpsc::Permit) acquired before
+    /// closure returns its value from [`Permit::send`](crate::mpsc::Permit::send). Consuming the
+    /// receiver avoids leaving a closed endpoint behind.
+    ///
+    /// If a sender has claimed the next queue slot but has not finished copying its value, this
+    /// method waits for that write to finish before returning.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use asyncband::mpsc;
+    ///
+    /// let (tx, rx) = mpsc::bounded(3);
+    /// tx.try_send("first").unwrap();
+    /// tx.try_send("second").unwrap();
+    ///
+    /// let recovered = rx.close();
+    /// assert_eq!(recovered, ["first", "second"]);
+    /// assert!(tx.is_disconnected());
+    /// ```
+    #[must_use = "the recovered values are dropped immediately if the result is unused"]
+    pub fn close(self) -> Vec<T> {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, and its fields are moved out exactly once.
+        let shared = unsafe { ptr::read(&this.shared) };
+        let head = this.head;
+        shared.collect_receiver(head)
     }
 
     /// Receives the next queued value without waiting for future sends, freeing one capacity slot.

@@ -68,7 +68,8 @@ impl<T> BoundedSender<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] containing the unsent value if the receiver has been dropped.
+    /// Returns [`SendError`] containing the unsent value if the receiver has been dropped or
+    /// closed.
     ///
     /// # Cancellation
     ///
@@ -98,8 +99,8 @@ impl<T> BoundedSender<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`]`(())` if the receiver has been dropped. A successful reservation
-    /// can still fail to send if disconnection happens before [`Permit::send`].
+    /// Returns [`SendError`]`(())` if the receiver has been dropped or closed. A successful
+    /// reservation can still fail to send if disconnection happens before [`Permit::send`].
     ///
     /// # Cancellation
     ///
@@ -143,7 +144,7 @@ impl<T> BoundedSender<T> {
     /// # Errors
     ///
     /// Returns [`TrySendError::Full`] if capacity is unavailable, or
-    /// [`TrySendError::Disconnected`] if the receiver has been dropped. Errors carry `()`
+    /// [`TrySendError::Disconnected`] if the receiver has been dropped or closed. Errors carry `()`
     /// because no message has been supplied.
     #[inline]
     pub fn try_reserve(&self) -> Result<Permit<'_, T>, TrySendError<()>> {
@@ -163,8 +164,8 @@ impl<T> BoundedSender<T> {
     /// # Errors
     ///
     /// Returns [`TrySendError::Full`] if capacity is unavailable, or
-    /// [`TrySendError::Disconnected`] if the receiver has been dropped. Both errors contain the
-    /// unsent value; nothing is enqueued on error.
+    /// [`TrySendError::Disconnected`] if the receiver has been dropped or closed. Both errors
+    /// contain the unsent value; nothing is enqueued on error.
     ///
     /// # Examples
     ///
@@ -201,12 +202,13 @@ impl<T> BoundedSender<T> {
         }
     }
 
-    /// Returns `true` if the receiver has been dropped.
+    /// Returns `true` if the receiver has been dropped or closed.
     ///
     /// Once this returns `true`, every later [`send`](Self::send), [`try_send`](Self::try_send),
     /// [`reserve`](Self::reserve) or [`try_reserve`](Self::try_reserve) fails with a disconnection
     /// error, as does [`Permit::send`] on a permit reserved earlier. A `false` result can be
-    /// outdated as soon as it is returned, because the receiver may be dropped concurrently.
+    /// outdated as soon as it is returned, because the receiver may be dropped or closed
+    /// concurrently.
     ///
     /// # Examples
     ///
@@ -223,7 +225,7 @@ impl<T> BoundedSender<T> {
         !self.shared.has_receiver()
     }
 
-    /// Waits until the receiver has been dropped.
+    /// Waits until the receiver has been dropped or closed.
     ///
     /// Completes immediately if [`is_disconnected`](Self::is_disconnected) is already `true`.
     /// Subsequent calls, as well as polling the returned future again after [`Poll::Ready`],
@@ -291,7 +293,8 @@ impl<T> Permit<'_, T> {
     ///
     /// # Errors
     ///
-    /// Returns [`SendError`] containing the unsent value if the receiver has been dropped.
+    /// Returns [`SendError`] containing the unsent value if the receiver has been dropped or
+    /// closed.
     #[inline]
     pub fn send(self, value: T) -> Result<(), SendError<T>> {
         let shared = self.shared;

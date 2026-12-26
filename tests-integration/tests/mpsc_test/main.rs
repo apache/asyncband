@@ -34,6 +34,7 @@ use tests_integration::poll_with;
 // disconnection waits, and reservations.
 mod backpressure;
 mod callbacks;
+mod close;
 mod concurrency;
 mod disconnected;
 mod reservation;
