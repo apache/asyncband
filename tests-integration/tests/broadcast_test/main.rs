@@ -16,4 +16,5 @@
 // under the License.
 
 mod bounded;
+mod spmc;
 mod unbounded;

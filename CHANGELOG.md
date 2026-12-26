@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### New features
+
+* Add `broadcast::spmc::unbounded` for lossless unbounded broadcasts with a non-cloneable sender that requires exclusive access to publish.
+
 ## v0.9.0
 
 ### Breaking changes
