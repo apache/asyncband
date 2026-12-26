@@ -565,10 +565,13 @@ impl<T> Drop for DrainGuard<'_, T> {
 #[repr(C)]
 pub struct Shared<T> {
     live_receivers: AtomicUsize,
-    inline_subs: AtomicUsize,
+    /// References to `first_next`: one per inline receiver, plus one for publishers while they pin
+    /// no `anchor_seg`. Dropping the last one releases `first_next`, just as dropping the last
+    /// `Arc` of a heap segment releases its `next`.
+    first_next_refs: AtomicUsize,
     senders: AtomicUsize,
-    has_heap_segs: AtomicBool,
     detached_slot: MsgSlot<T>,
+    /// The heap segment that follows the inline slots, as `next` does for other segments.
     first_next: Mutex<Option<Arc<Segment<T>>>>,
     #[cfg(test)]
     live_slots: Arc<AtomicUsize>,
@@ -607,9 +610,8 @@ impl<T> Shared<T> {
     pub fn channel() -> (Arc<Self>, Subscription<T>) {
         let shared = Arc::new(Self {
             live_receivers: AtomicUsize::new(1),
-            inline_subs: AtomicUsize::new(1),
+            first_next_refs: AtomicUsize::new(2),
             senders: AtomicUsize::new(1),
-            has_heap_segs: AtomicBool::new(false),
             detached_slot: MsgSlot::empty(),
             first_next: Mutex::new(None),
             #[cfg(test)]
@@ -669,9 +671,20 @@ impl<T> Shared<T> {
     #[inline]
     fn first_heap_or_init(&self) -> Arc<Segment<T>> {
         let mut guard = self.first_next.lock();
-        let seg = guard.get_or_insert_with(|| self.alloc_segment(0)).clone();
-        self.has_heap_segs.store(true, Ordering::SeqCst);
-        seg
+        guard.get_or_insert_with(|| self.alloc_segment(0)).clone()
+    }
+
+    /// Releases one reference to `first_next`. If it was the last one, returns the segment for the
+    /// caller to drop outside `state`.
+    #[inline]
+    fn release_first_next(&self) -> Option<Arc<Segment<T>>> {
+        let prev = self.first_next_refs.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "a caller must own one `first_next` reference");
+        if prev == 1 {
+            self.first_next.lock().take()
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -684,7 +697,9 @@ impl<T> Shared<T> {
     pub fn drop_sender(&self) {
         if self.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.wake.notify_if_waiting();
-            if self.has_heap_segs.load(Ordering::SeqCst) {
+            // Heap segments exist only once the inline slots are used up. Before that `first_next`
+            // is empty, so the publishers' reference to it need not be released.
+            if self.tail.load(Ordering::Acquire) >= INLINE_CAP as u64 {
                 self.release_tail_on_disconnect();
             }
         }
@@ -693,21 +708,15 @@ impl<T> Shared<T> {
     #[cold]
     #[inline(never)]
     fn release_tail_on_disconnect(&self) {
-        let (old_anchor, old_first) = {
-            let mut state = self.state.write();
-            self.tail_ptr.store(ptr::null_mut(), Ordering::Release);
-            let old_anchor = state.anchor_seg.take();
-            let mut first_guard = self.first_next.lock();
-            let old_first = if self.inline_subs.load(Ordering::SeqCst) == 0 {
-                first_guard.take()
-            } else {
-                None
-            };
-            let has_first = first_guard.is_some();
-            drop(first_guard);
-            self.has_heap_segs.store(has_first, Ordering::Release);
-            (old_anchor, old_first)
+        let mut state = self.state.write();
+        self.tail_ptr.store(ptr::null_mut(), Ordering::Release);
+        let old_anchor = state.anchor_seg.take();
+        let old_first = if old_anchor.is_none() {
+            self.release_first_next()
+        } else {
+            None
         };
+        drop(state);
         drop((old_anchor, old_first));
     }
 
@@ -974,18 +983,10 @@ impl<T> Shared<T> {
         }
         let new_anchor = walked.clone();
 
-        // Publish non-null `tail_ptr` (`SeqCst`) before checking `inline_subs` (`SeqCst`) so a
-        // concurrent `advance_receiver_seg` clearing the last inline subscriber cannot miss both
-        // `tail_ptr != null` and our `first_next` cleanup.
         self.tail_ptr
-            .store(Arc::as_ptr(&new_anchor).cast_mut(), Ordering::SeqCst);
+            .store(Arc::as_ptr(&new_anchor).cast_mut(), Ordering::Release);
         state.anchor_seg = Some(new_anchor);
-        self.has_heap_segs.store(true, Ordering::SeqCst);
-        let old_first = if self.inline_subs.load(Ordering::SeqCst) == 0 {
-            self.first_next.lock().take()
-        } else {
-            None
-        };
+        let old_first = self.release_first_next();
         drop(state);
         drop(old_first);
     }
@@ -993,20 +994,14 @@ impl<T> Shared<T> {
     pub fn subscribe(&self) -> Subscription<T> {
         let mut state = self.state.write();
         let start = self.tail.load(Ordering::Relaxed);
-        if start >= INLINE_CAP as u64 {
-            // Publish `has_heap_segs = true` (`SeqCst`) before reading `senders` so a racing
-            // last-sender `drop_sender` cannot skip `release_tail_on_disconnect`.
-            self.has_heap_segs.store(true, Ordering::SeqCst);
-        }
-        if self.senders.load(Ordering::SeqCst) == 0 {
-            if state.anchor_seg.is_none() && self.first_next.lock().is_none() {
-                self.has_heap_segs.store(false, Ordering::Release);
-            }
+        // If the last sender drops after this check, it waits for `state` and then releases any
+        // anchor installed below.
+        if self.is_disconnected() {
             return self.detached_subscription(start);
         }
 
         let (seg, slot_ptr, old_anchor, old_first) = if start < INLINE_CAP as u64 {
-            self.inline_subs.fetch_add(1, Ordering::AcqRel);
+            self.first_next_refs.fetch_add(1, Ordering::Relaxed);
             (None, self.first_slot_ptr(start as usize), None, None)
         } else {
             let target_base = start & !(SEG_MASK as u64);
@@ -1017,12 +1012,9 @@ impl<T> Shared<T> {
                 // (even if `target_base > 0`) so existing receivers stay on one connected chain.
                 let mut first_guard = self.first_next.lock();
                 if let Some(first) = first_guard.as_ref() {
-                    if self.inline_subs.load(Ordering::Acquire) > 0 {
-                        first.clone()
-                    } else {
-                        first_guard.take().expect("checked Some above")
-                    }
-                } else if self.inline_subs.load(Ordering::Acquire) > 0 {
+                    first.clone()
+                } else if self.first_next_refs.load(Ordering::Acquire) > 1 {
+                    // Inline receivers will reach this segment through `first_next`.
                     first_guard.insert(self.alloc_segment(0)).clone()
                 } else {
                     self.alloc_segment(target_base)
@@ -1037,14 +1029,11 @@ impl<T> Shared<T> {
                 .as_ref()
                 .is_none_or(|existing| cur.base > existing.base)
             {
-                // Pair `SeqCst` publication of `tail_ptr` with `inline_subs` load so a concurrent
-                // `advance_receiver_seg` dropping the last inline subscriber always cleans up
-                // `first_next` if we observe `inline_subs > 0`.
                 self.tail_ptr
-                    .store(Arc::as_ptr(&cur).cast_mut(), Ordering::SeqCst);
+                    .store(Arc::as_ptr(&cur).cast_mut(), Ordering::Release);
                 let old_anchor = state.anchor_seg.replace(cur.clone());
-                let old_first = if self.inline_subs.load(Ordering::SeqCst) == 0 {
-                    self.first_next.lock().take()
+                let old_first = if old_anchor.is_none() {
+                    self.release_first_next()
                 } else {
                     None
                 };
@@ -1077,18 +1066,9 @@ impl<T> Shared<T> {
         if self.is_detached(sub) {
             return;
         }
-        // Fast path: disconnected and already caught up (e.g. `cancel_pending`, fanout drop).
-        if self.is_disconnected()
-            && self.tail.load(Ordering::Acquire) == sub.cursor
-            && (sub.seg.is_some() || !self.has_heap_segs.load(Ordering::Acquire))
-        {
-            sub.slot_ptr = NonNull::from(&self.detached_slot);
-            let seg = sub.seg.take();
-            if seg.is_none() {
-                self.inline_subs.fetch_sub(1, Ordering::AcqRel);
-            }
-            self.live_receivers.fetch_sub(1, Ordering::AcqRel);
-            drop(seg);
+        // Fast path: disconnected and already caught up, so there are no unread slots to reclaim.
+        if self.is_disconnected() && self.tail.load(Ordering::Acquire) == sub.cursor {
+            self.detach_disconnected_sub(sub);
             return;
         }
 
@@ -1099,35 +1079,26 @@ impl<T> Shared<T> {
             let mut state = self.state.write();
             let end = self.tail.load(Ordering::Relaxed);
             if was_inline && end > INLINE_CAP as u64 {
-                // Clone `first_next` before decrementing `inline_subs` so a concurrent
-                // disconnected `advance_receiver_seg` cannot observe `inline_subs == 0` and take
-                // `first_next` out from under this drop.
+                // Clone `first_next` before releasing this receiver's reference to it.
                 cur_seg = self.first_next.lock().clone();
             }
             let prev_live = self.live_receivers.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev_live > 0, "a live receiver must own one receiver count");
-            let remaining_live = prev_live - 1;
-            let inline_after = if was_inline {
-                self.inline_subs.fetch_sub(1, Ordering::AcqRel) - 1
-            } else {
-                self.inline_subs.load(Ordering::Acquire)
-            };
             let mut old_anchor = None;
-            let mut old_first = None;
-            if remaining_live == 0 && self.has_heap_segs.load(Ordering::Acquire) {
+            let mut old_first = if was_inline {
+                self.release_first_next()
+            } else {
+                None
+            };
+            if prev_live == 1 && end >= INLINE_CAP as u64 {
+                // No receiver is left to read any segment, so release them all. Publishers that
+                // lose their anchor refer to `first_next` again.
                 self.tail_ptr.store(ptr::null_mut(), Ordering::Release);
                 old_anchor = state.anchor_seg.take();
-                old_first = self.first_next.lock().take();
-                self.has_heap_segs.store(false, Ordering::Release);
-            } else if remaining_live != 0
-                && was_inline
-                && inline_after == 0
-                && (state.anchor_seg.is_some() || self.is_disconnected())
-            {
-                old_first = self.first_next.lock().take();
-                if state.anchor_seg.is_none() {
-                    self.has_heap_segs.store(false, Ordering::Release);
+                if old_anchor.is_some() {
+                    self.first_next_refs.fetch_add(1, Ordering::Relaxed);
                 }
+                old_first = old_first.or_else(|| self.first_next.lock().take());
             }
             (end, old_anchor, old_first)
         };
@@ -1313,12 +1284,11 @@ impl<T> Shared<T> {
         let prev_seg = sub.seg.take();
         sub.slot_ptr = NonNull::from(&self.detached_slot);
         self.live_receivers.fetch_sub(1, Ordering::AcqRel);
-        let old_first =
-            if prev_seg.is_none() && self.inline_subs.fetch_sub(1, Ordering::AcqRel) == 1 {
-                self.first_next.lock().take()
-            } else {
-                None
-            };
+        let old_first = if prev_seg.is_none() {
+            self.release_first_next()
+        } else {
+            None
+        };
         drop((prev_seg, old_first));
     }
 
@@ -1387,21 +1357,7 @@ impl<T> Shared<T> {
         sub.slot_ptr = Segment::slot_ptr(&next, INLINE_CAP);
         sub.seg = Some(next);
 
-        if self.inline_subs.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // Never block inside `poll_recv`. Once all senders are gone or `tail_ptr` is non-null
-            // (published under `WriteGuard` after draining any publisher that observed a null
-            // `tail_ptr`), no publisher or subscriber reads `first_next` again. Pairing `SeqCst`
-            // here with `tail_ptr.store(SeqCst)` + `inline_subs.load(SeqCst)` in
-            // `maybe_advance_anchor` and `subscribe` guarantees `first_next` is always cleared.
-            let old_first = if self.senders.load(Ordering::SeqCst) == 0
-                || !self.tail_ptr.load(Ordering::SeqCst).is_null()
-            {
-                self.first_next.lock().take()
-            } else {
-                None
-            };
-            drop(old_first);
-        }
+        drop(self.release_first_next());
     }
 
     #[cfg(test)]
@@ -1419,7 +1375,9 @@ impl<T> Shared<T> {
 
     #[cfg(test)]
     pub fn buffer_capacity(&self) -> usize {
-        let inline_active = self.inline_subs.load(Ordering::Acquire) > 0
+        let publisher_refs =
+            usize::from(!self.is_disconnected() && self.tail_ptr.load(Ordering::Acquire).is_null());
+        let inline_active = self.first_next_refs.load(Ordering::Acquire) > publisher_refs
             && self.live_receivers.load(Ordering::Acquire) > 0;
         usize::from(inline_active) * INLINE_CAP + self.live_slots.load(Ordering::Acquire)
     }
@@ -1578,7 +1536,8 @@ mod tests {
         }
 
         // Hold a publisher `ReadGuard` while the sole inline receiver steps past slot 7 so
-        // `state.try_write()` would fail; `first_next` must still be cleared via `tail_ptr`.
+        // `state.try_write()` would fail. That receiver holds the last reference to `first_next`
+        // and must still clear it.
         let publisher_read = shared.state.read(0);
         assert_eq!(*shared.try_recv(&mut sub).unwrap().msg, INLINE_CAP - 1);
         assert!(shared.first_next.lock().is_none());
