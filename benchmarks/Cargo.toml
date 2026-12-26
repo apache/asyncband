@@ -32,8 +32,6 @@ tokio = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-async-broadcast = { workspace = true }
-async-channel = { workspace = true }
 asyncband = { workspace = true, features = [
   "barrier",
   "blocking",
@@ -60,10 +58,13 @@ asyncband = { workspace = true, features = [
   "waitgroup",
   "watch",
 ] }
-crossfire = { workspace = true }
-flume = { workspace = true, features = ["async"] }
-kanal = { workspace = true }
-tokio-util = { workspace = true, features = ["rt"] }
+
+async-broadcast = { version = "0.7.2" }
+async-channel = { version = "2.5.0" }
+crossfire = { version = "3.1.23" }
+flume = { version = "0.12.0", default-features = false, features = ["async"] }
+kanal = { version = "0.1.1" }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 
 [lib]
 bench = false

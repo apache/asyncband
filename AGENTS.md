@@ -33,6 +33,12 @@ For architectural direction and design principles, see [DESIGN.md](DESIGN.md). F
 | `examples`          | Standalone runnable end-to-end scenarios; see [examples/AGENTS.md](examples/AGENTS.md).              |
 | `xtask` (`x`)       | Workspace automation entrypoint exposed via the `cargo x` alias defined in `.cargo/config.toml`.     |
 
+## Cargo Dependencies
+
+Use inline tables for dependencies. Give registry crates a three-part version such as `name = { version = "1.2.3" }` and let `Cargo.lock` record the exact resolution. Inherit shared dependencies with `name = { workspace = true }`.
+
+Keep crates used only for peer comparisons in the `[dev-dependencies]` section of `benchmarks/Cargo.toml`. Group them after the inherited dependencies, separated by a blank line. Sort each group by crate name.
+
 ## Workflows
 
 Use `cargo x` as the single entrypoint for repository checks and automation (read `cargo x --help` and `<subcommand> --help` for options):
