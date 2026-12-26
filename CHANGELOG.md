@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+* Remove the `shutdown` feature and module. To [drain participating tasks](examples/src/drain_sessions.rs), enable `latch` and `waitgroup`, signal a shared `Latch::new(1)` with `count_down()`, then await a `WaitGroup` cloned only by participants.
+
 ### Improvements
 
 * Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
