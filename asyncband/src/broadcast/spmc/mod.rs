@@ -24,7 +24,6 @@
 mod unbounded;
 pub use self::unbounded::UnboundedSender;
 pub use self::unbounded::unbounded;
-
 pub use crate::broadcast::mpmc::RecvError;
 pub use crate::broadcast::mpmc::TryRecvError;
 pub use crate::broadcast::mpmc::UnboundedReceiver;

@@ -301,7 +301,10 @@ fn movable_public_types_are_send() {
 fn shared_public_types_are_sync() {
     fn assert_sync<T: Sync>() {}
 
+    assert_sync::<completion::Completer<Rc<u8>>>();
     assert_sync::<oneshot::Sender<Rc<u8>>>();
+    assert_sync::<RwLockWriteGuard<'_, std::sync::MutexGuard<'static, ()>>>();
+    assert_sync::<RwLockUpgradableReadGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_sync::<MappedRwLockWriteGuard<'_, std::sync::MutexGuard<'static, ()>>>();
     assert_sync::<OwnedMappedMutexGuard<i32, std::sync::MutexGuard<'static, ()>>>();
 }
