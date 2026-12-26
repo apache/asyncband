@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### New features
+
+* Add `broadcast::spmc::unbounded` for lossless unbounded broadcasts with a non-cloneable sender that requires exclusive access to publish.
+
 ### Improvements
 
 * Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
