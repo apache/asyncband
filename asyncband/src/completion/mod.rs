@@ -112,6 +112,9 @@ impl Error for Abandoned {}
 ///
 /// This type deliberately does not implement [`Clone`], and [`complete`](Self::complete) consumes
 /// it. Dropping it before completion abandons the primitive and wakes all pending observers.
+///
+/// You can share `&Completer<T>` across threads to call [`is_disconnected`](Self::is_disconnected)
+/// for any `T`. Moving the completer itself to another thread requires `T: Send`.
 #[must_use = "dropping the completer abandons the completion"]
 pub struct Completer<T> {
     shared: Weak<Shared<T>>,
@@ -123,7 +126,11 @@ pub struct Completer<T> {
 // also permits the shared allocation and its value to be destroyed by the completing thread if its
 // temporary strong reference is the last one.
 unsafe impl<T: Send> Send for Completer<T> {}
-unsafe impl<T: Send> Sync for Completer<T> {}
+
+// SAFETY: `Debug` reads no fields, and `is_disconnected` only reads the atomic strong count via
+// `Weak::strong_count`. These operations never upgrade the weak reference, access `T`, or transfer
+// ownership.
+unsafe impl<T> Sync for Completer<T> {}
 
 impl<T> fmt::Debug for Completer<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -300,4 +307,16 @@ impl<T> Drop for Wait<'_, T> {
         drop(waiters);
         drop(waker);
     }
+}
+
+#[cfg(doctest)]
+mod compile_fail_tests {
+    /// ```compile_fail,E0277
+    /// use std::rc::Rc;
+    /// use asyncband::completion::Completer;
+    ///
+    /// fn assert_send<T: Send>() {}
+    /// assert_send::<Completer<Rc<u8>>>();
+    /// ```
+    struct MovingCompleterRequiresSendPayload;
 }

@@ -18,6 +18,7 @@
 use std::cell::Cell;
 use std::pin::pin;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
@@ -68,6 +69,26 @@ fn completer_transfers_a_send_only_value_between_threads() {
 
     assert_eq!(FutureExt::block_on(completion.wait()).unwrap().get(), 7);
     worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn shared_completer_observes_disconnection_with_a_non_send_payload() {
+    let (completer, completion) = completion::new::<Rc<u8>>();
+    let barrier = Barrier::new(2);
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let before_drop = completer.is_disconnected();
+            barrier.wait();
+            barrier.wait();
+            assert!(!before_drop);
+            assert!(completer.is_disconnected());
+        });
+
+        barrier.wait();
+        drop(completion);
+        barrier.wait();
+    });
 }
 
 #[test]
