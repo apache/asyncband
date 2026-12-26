@@ -26,11 +26,14 @@ rust-version.workspace = true
 asyncband = { workspace = true, features = [
   "completion",
   "event",
+  "latch",
   "lazy-cell",
+  "mpsc",
   "once-cell",
+  "oneshot",
   "phaser",
   "pool",
-  "shutdown",
+  "waitgroup",
   "watch",
 ] }
 tokio = { workspace = true, features = [
@@ -67,6 +70,18 @@ path = "src/lazy_cell_boxed_vs_inline.rs"
 [[example]]
 name = "graceful_shutdown"
 path = "src/graceful_shutdown.rs"
+
+[[example]]
+name = "drain_sessions"
+path = "src/drain_sessions.rs"
+
+[[example]]
+name = "cancel_request"
+path = "src/cancel_request.rs"
+
+[[example]]
+name = "component_failure"
+path = "src/component_failure.rs"
 
 [[example]]
 name = "shared_completion"

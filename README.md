@@ -63,7 +63,7 @@ Public paths stay direct—such as `asyncband::mutex`, `asyncband::pool`, and `a
 
 ## Examples
 
-Runnable examples live in the [`examples`](examples) workspace crate. They demonstrate how to choose and compose Asyncband primitives in complete programs.
+Runnable examples live in the [`examples`](examples) workspace crate. See how to [stop one worker](examples/src/graceful_shutdown.rs), [drain sessions before closing a journal](examples/src/drain_sessions.rs), [cancel a request on disconnect](examples/src/cancel_request.rs), or [stop sibling tasks after a failure](examples/src/component_failure.rs).
 
 ## Benchmarks
 
@@ -84,7 +84,6 @@ Use `cargo x bench` to run fixed workloads measured in milliseconds. See the [be
 |                      | [`Latch`](https://docs.rs/asyncband/*/asyncband/latch/struct.Latch.html)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                            |
 |                      | [`Phaser`](https://docs.rs/asyncband/*/asyncband/phaser/struct.Phaser.html)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                    |
 |                      | [`WaitGroup`](https://docs.rs/asyncband/*/asyncband/waitgroup/struct.WaitGroup.html)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                          |
-|                      | [`Shutdown`](https://docs.rs/asyncband/*/asyncband/shutdown/struct.Shutdown.html)               | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                            |
 | Work coalescing      | [`Once`](https://docs.rs/asyncband/*/asyncband/once/struct.Once.html)                           | `once`         | Complete one asynchronous initialization; cancelled or panicked attempts may be retried.                      |
 |                      | [`OnceCell`](https://docs.rs/asyncband/*/asyncband/once/struct.OnceCell.html)                   | `once-cell`    | Store one value from an access-time initializer; failed, cancelled, or panicked attempts may be retried.      |
 |                      | [`LazyCell`](https://docs.rs/asyncband/*/asyncband/once/struct.LazyCell.html)                   | `lazy-cell`    | Initialize one value with a stored function and resume the same in-flight future after caller cancellation.   |
