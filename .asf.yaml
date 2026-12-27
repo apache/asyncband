@@ -190,13 +190,22 @@ github:
           app_slug: github-actions
       required_status_checks_strict: false
     - name: release-tags
-      type: tag
-      branches:
-        includes:
-          - "v*.*.*"
-        excludes: []
-      restrict_deletion: true
-      restrict_force_push: true
+      target: tag
+      enforcement: active
+      conditions:
+        ref_name:
+          include:
+            - "refs/tags/v*.*.*"
+          exclude: []
+      bypass_actors:
+        - actor_id: 4
+          actor_type: RepositoryRole
+          bypass_mode: always
+      rules:
+        - type: creation
+        - type: update
+        - type: deletion
+        - type: non_fast_forward
 
 notifications:
   commits: commits@asyncband.apache.org
