@@ -24,7 +24,7 @@ under the License.
 
 # Release Apache Asyncband
 
-Use the release tracking issue to coordinate the release. The normal path assumes that signing, GitHub environments, ATR, and crates.io Trusted Publishing are already configured: GitHub builds and stages the candidate; ATR runs the votes and publishes the approved source; the final Git tag publishes the convenience crate.
+Use the release tracking issue to coordinate the release. The normal path assumes that signing, GitHub environments, ATR, and crates.io Trusted Publishing are already configured: GitHub builds and stages the candidate and, after `release` environment approval, publishes the `X.Y.Z-rc.N` pre-release convenience crate for testing; ATR runs the votes and publishes the approved source; the final Git tag publishes the stable convenience crate.
 
 Follow the steps below for a new release, or resume from the tracking issue and current GitHub/ATR state. For an independent candidate check, use [verification](references/verification.md).
 
@@ -78,7 +78,7 @@ gpg --list-secret-keys --with-fingerprint '<asf-id>@apache.org'
 SIGNING_KEY_FINGERPRINT='<primary key fingerprint>'
 ```
 
-Set `RC` to the next unused positive candidate number. The package and ATR version remain `${VERSION}`; only the Git tag carries the RC suffix:
+Set `RC` to the next unused positive candidate number. The package version in `RELEASE_COMMIT` and the ATR version remain `${VERSION}`, while the Git tag and the crates.io pre-release package carry the RC suffix:
 
 ```shell
 RC_TAG="v${VERSION}-rc.${RC}"
@@ -91,10 +91,10 @@ git push https://github.com/apache/asyncband.git "${RC_TAG}"
 
 Follow both workflows for this tag:
 
-- `Release` checks the `${VERSION}` Cargo package.
+- `Release` (`.github/workflows/release.yml`) checks packaging with `${VERSION}-rc.${RC}` in an ephemeral workflow checkout without altering `RELEASE_COMMIT`, then awaits `release` environment approval to publish the pre-release convenience package `asyncband@${VERSION}-rc.${RC}` to crates.io for testing (the source archive on ATR remains the official voted artifact).
 - `Compose source release` builds `apache-asyncband-${VERSION}-src.tar.gz` and generates its Cargo dependency SBOM, `apache-asyncband-${VERSION}-src.tar.gz.cdx.json`, from the archive. A `release` environment reviewer listed in `.asf.yaml` approves the signing job (the release manager can do this when listed). The job signs both files with the automated project key and uploads each with its own `.asc` and `.sha512` to ATR project `asyncband`, version `${VERSION}`.
 
-Open the candidate in [ATR](https://releases.apache.org/projects/asyncband), confirm ATR pairs the SBOM with the archive, and inspect its checks. Record the URL, ATR revision, workflow run, and both SHA-512 digests in the issue. Download that revision and complete [verification](references/verification.md) and `license-audit` on the actual distributions before voting. The `release_verifier` and `license_auditor` agents can perform these checks independently; reuse completed checks for the same candidate.
+Open the candidate in [ATR](https://releases.apache.org/projects/asyncband), confirm ATR pairs the SBOM with the archive, inspect its checks, and verify `asyncband@${VERSION}-rc.${RC}` on crates.io and docs.rs. Record the URL, ATR revision, workflow runs, and both SHA-512 digests in the issue. Download that revision and complete [verification](references/verification.md) and `license-audit` on the actual distributions before voting. The `release_verifier` and `license_auditor` agents can perform these checks independently; reuse completed checks for the same candidate.
 
 ## 5. Vote and publish through ATR
 
@@ -121,6 +121,6 @@ Have a `release` environment reviewer approve the final tag's deployment in `rel
 
 ## Resume or recover
 
-Use the issue's frozen commit and candidate revision rather than the latest `main`. Reuse an existing tag after checking its signature and target. For uncertain uploads, votes, or publications, inspect ATR and the destination before repeating an action; signing/upload retries can create a new signature and revision. See [ATR recovery](references/atr.md#recover-without-replacing-voted-files). For a failed crates.io run, check whether that version already exists before retrying; a published package is immutable.
+Use the issue's frozen commit and candidate revision rather than the latest `main`. Reuse an existing tag after checking its signature and target. For uncertain uploads, votes, or publications, inspect ATR and the destination before repeating an action; signing/upload retries can create a new signature and revision. See [ATR recovery](references/atr.md#recover-without-replacing-voted-files). For a failed crates.io run, check whether that version already exists before retrying; a published package is immutable. If a published pre-release candidate has a defect that would harm testers, yank it with `cargo yank --version "${VERSION}-rc.${RC}" asyncband`; never yank a final release merely because a newer release exists.
 
 Consult [infrastructure](references/infrastructure.md) for setup or access failures. Resolve repository paths from the caller's supplied repository root.

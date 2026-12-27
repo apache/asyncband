@@ -31,4 +31,4 @@ Check Asyncband's committee status and voting settings in ATR, and compare its s
 
 ## crates.io publication
 
-Check the final tag's run of `.github/workflows/release.yml` and its `release` environment approval. For an authentication failure, confirm that the crate's Trusted Publisher matches repository `apache/asyncband`, workflow `release.yml`, and environment `release`. See [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing).
+Check the RC or final tag's run of `.github/workflows/release.yml` and its `release` environment approval (`publish` runs only in `apache/asyncband` for valid `vX.Y.Z-rc.N` or `vX.Y.Z` tags; `workflow_dispatch` runs `check` only). For an authentication failure, confirm that the crate's Trusted Publisher matches repository `apache/asyncband`, workflow `release.yml`, and environment `release`. See [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing).
