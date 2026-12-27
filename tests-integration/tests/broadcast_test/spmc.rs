@@ -35,6 +35,37 @@ async fn receivers_keep_independent_lossless_subscriptions() {
     assert_eq!(second.try_recv(), Err(TryRecvError::Empty));
 }
 
+#[tokio::test]
+async fn receiver_wrapper_preserves_cloned_reads_and_disconnect_errors() {
+    let (mut sender, mut receiver) = spmc::unbounded();
+    sender.send(String::from("first"));
+    assert_eq!(receiver.try_recv_cloned().unwrap(), "first");
+
+    sender.send(String::from("last"));
+    drop(sender);
+
+    assert_eq!(receiver.recv_cloned().await.unwrap(), "last");
+    assert_eq!(receiver.recv().await, Err(spmc::RecvError::Disconnected));
+}
+
+#[test]
+fn receiver_resubscribe_skips_backlog_and_reports_state() {
+    let (mut sender, mut receiver) = spmc::unbounded();
+    assert!(receiver.is_empty());
+    assert!(!receiver.is_disconnected());
+
+    sender.send(1);
+    let mut fresh = receiver.resubscribe();
+    assert_eq!(fresh.try_recv(), Err(TryRecvError::Empty));
+
+    sender.send(2);
+    drop(sender);
+    assert!(fresh.is_disconnected());
+    assert!(!fresh.is_empty());
+    assert_eq!(*fresh.try_recv().unwrap(), 2);
+    assert_eq!(*receiver.try_recv().unwrap(), 1);
+}
+
 #[test]
 fn discarded_values_are_not_replayed_and_buffered_values_drain_on_disconnect() {
     let (mut sender, receiver) = spmc::unbounded();

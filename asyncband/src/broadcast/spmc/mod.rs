@@ -21,9 +21,13 @@
 //! [`crate::broadcast::mpmc::unbounded`], with one non-cloneable sender whose synchronous send
 //! method requires exclusive access.
 
+mod error;
+pub use self::error::RecvError;
+pub use self::error::TryRecvError;
+
+mod receiver;
+pub use self::receiver::UnboundedReceiver;
+
 mod unbounded;
 pub use self::unbounded::UnboundedSender;
 pub use self::unbounded::unbounded;
-pub use crate::broadcast::mpmc::RecvError;
-pub use crate::broadcast::mpmc::TryRecvError;
-pub use crate::broadcast::mpmc::UnboundedReceiver;

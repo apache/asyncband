@@ -18,6 +18,7 @@
 use std::fmt;
 
 use crate::broadcast::mpmc;
+use crate::broadcast::spmc::UnboundedReceiver;
 
 /// Creates an unbounded single-producer broadcast channel and its first receiver.
 ///
@@ -33,35 +34,15 @@ use crate::broadcast::mpmc;
 /// publisher.send("ready");
 /// assert_eq!(*receiver.try_recv().unwrap(), "ready");
 /// ```
-pub fn unbounded<T>() -> (UnboundedSender<T>, mpmc::UnboundedReceiver<T>) {
+pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let (sender, receiver) = mpmc::unbounded();
-    (UnboundedSender { sender }, receiver)
+    (UnboundedSender { sender }, UnboundedReceiver::new(receiver))
 }
 
 /// A non-cloneable publishing handle for an unbounded broadcast channel.
 ///
 /// Sending requires exclusive access to this sender. Once it is dropped, receivers can drain
 /// their remaining values and then observe disconnection.
-///
-/// # Examples
-///
-/// This sender cannot be used through a shared reference:
-///
-/// ```compile_fail
-/// use asyncband::broadcast::spmc::UnboundedSender;
-///
-/// fn publish(sender: &UnboundedSender<u8>) {
-///     sender.send(1);
-/// }
-/// ```
-///
-/// It also does not implement [`Clone`]:
-///
-/// ```compile_fail
-/// fn require_clone<T: Clone>() {}
-///
-/// require_clone::<asyncband::broadcast::spmc::UnboundedSender<()>>();
-/// ```
 pub struct UnboundedSender<T> {
     sender: mpmc::UnboundedSender<T>,
 }
@@ -102,7 +83,26 @@ impl<T> UnboundedSender<T> {
     ///
     /// Values already in the backlog are not visible to the new receiver.
     #[must_use = "the receiver is dropped immediately if it is not retained"]
-    pub fn subscribe(&self) -> mpmc::UnboundedReceiver<T> {
-        self.sender.subscribe()
+    pub fn subscribe(&self) -> UnboundedReceiver<T> {
+        UnboundedReceiver::new(self.sender.subscribe())
     }
+}
+
+#[cfg(doctest)]
+mod compile_fail_tests {
+    /// ```compile_fail,E0596
+    /// use asyncband::broadcast::spmc::UnboundedSender;
+    ///
+    /// fn publish(sender: &UnboundedSender<u8>) {
+    ///     sender.send(1);
+    /// }
+    /// ```
+    struct SenderRequiresExclusiveAccess;
+
+    /// ```compile_fail,E0277
+    /// fn require_clone<T: Clone>() {}
+    ///
+    /// require_clone::<asyncband::broadcast::spmc::UnboundedSender<()>>();
+    /// ```
+    struct SenderIsNotClone;
 }
