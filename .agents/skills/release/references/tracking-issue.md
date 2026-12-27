@@ -54,7 +54,7 @@ Set `RUNBOOK_COMMIT` to the full SHA of the upstream commit containing the runbo
 ## Candidate
 
 - **RC / signed tag:** pending
-- **Compose run and attempt / package-check run:** pending
+- **Compose run and attempt / Release run:** pending
 - **ATR candidate URL / revision:** pending
 - **Source SHA-512:** pending
 - **SBOM SHA-512:** pending
@@ -62,7 +62,7 @@ Set `RUNBOOK_COMMIT` to the full SHA of the upstream commit containing the runbo
 
 Checklist:
 
-- [ ] Push the signed RC tag at the frozen commit; confirm both release workflows and ATR upload.
+- [ ] Push the signed RC tag at the frozen commit; confirm both release workflows, ATR upload, and `release`-approved crates.io pre-release publication (`<VERSION>-rc.<RC>` on crates.io and docs.rs).
 - [ ] Verify both signatures and checksums on the downloaded ATR revision. Check source contents against the RC commit, the Cargo dependency SBOM, the build, and packaging.
 - [ ] Independently reproduce the archive and SBOM on trusted hardware and record both matching SHA-512 digests.
 - [ ] Complete the license review of the actual source archive and Cargo distribution; address ATR findings.
@@ -79,7 +79,7 @@ Checklist:
 - [ ] Start the PMC vote in ATR; record the vote link and closing time.
 - [ ] After the required duration and binding votes, resolve the PMC vote as Passed in ATR; record its result.
 - [ ] Confirm ATR publishes the voted revision to ASF distribution; record the SVN revision and download URL.
-- [ ] Push the signed final tag at the approved commit and approve/verify crates.io publication.
+- [ ] Push the signed final tag at the approved commit and approve/verify stable crates.io publication (`<VERSION>`).
 - [ ] Verify the published archive, SBOM, signatures, and checksums against the voted revision. Check crates.io and docs.rs.
 - [ ] Update the website Downloads and landing pages to this release (following `apache/asyncband-site` `AGENTS.md`). Confirm the live Downloads page links to the SBOM, its signature, and its checksum alongside the archive.
 - [ ] Send the announcement through ATR and record its archive link.
