@@ -665,3 +665,90 @@ fn resubscribe_racing_last_sender_drop_reclaims_heap_segments() {
         assert_eq!(shared.buffer_capacity(), 0);
     }
 }
+
+#[test]
+fn subscribing_at_a_boundary_shares_segments_with_an_inline_receiver() {
+    for sent in [8, SEG_CAP] {
+        let (tx, mut rx_inline) = unbounded();
+        for i in 0..sent {
+            tx.send(i);
+        }
+        let mut late = tx.subscribe();
+        for i in 0..sent {
+            assert_eq!(*rx_inline.try_recv().unwrap(), i);
+        }
+        // Separate chains would retain a segment each.
+        assert!(tx.shared.buffer_capacity() <= SEG_CAP);
+
+        tx.send(sent);
+        assert_eq!(*rx_inline.try_recv().unwrap(), sent);
+        assert_eq!(*late.try_recv().unwrap(), sent);
+    }
+}
+
+#[test]
+fn subscribing_after_every_receiver_left_retains_only_the_tail_segment() {
+    // Publishers pin their first segment with the ninth message.
+    for sent in [8, 9] {
+        let (tx, rx) = unbounded();
+        for i in 0..sent {
+            tx.send(i);
+        }
+        drop(rx);
+
+        let mut rx = tx.subscribe();
+        for i in 0..SEG_CAP * 3 {
+            tx.send(i);
+            assert_eq!(*rx.try_recv().unwrap(), i);
+        }
+        assert_eq!(tx.shared.buffer_capacity(), SEG_CAP);
+    }
+}
+
+#[test]
+fn last_inline_receiver_drop_reclaims_first_segment() {
+    let (tx, mut rx_advance) = unbounded();
+    let rx_inline = tx.subscribe();
+    for i in 0..8 {
+        tx.send(i);
+        assert_eq!(*rx_advance.try_recv().unwrap(), i);
+    }
+    // Reading the last inline slot allocated the first heap segment.
+    assert_eq!(tx.shared.buffer_capacity(), SEG_CAP);
+
+    drop(rx_advance);
+    drop(rx_inline);
+    assert_eq!(tx.shared.buffer_capacity(), 0);
+}
+
+#[test]
+fn last_sender_drop_racing_first_segment_allocation_reclaims_it() {
+    let rounds = if cfg!(miri) { 16 } else { 128 };
+    for _ in 0..rounds {
+        let (tx, mut rx_advance) = unbounded();
+        let rx_inline = tx.subscribe();
+        for i in 0..8 {
+            tx.send(i);
+        }
+        for i in 0..7 {
+            assert_eq!(*rx_advance.try_recv().unwrap(), i);
+        }
+
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                // Reading the last inline slot allocates the first heap segment. Dropping the last
+                // inline receiver then races the last sender to release it.
+                assert_eq!(*rx_advance.try_recv().unwrap(), 7);
+                drop(rx_inline);
+            });
+            start.wait();
+            drop(tx);
+        });
+
+        // The disconnected receiver handle is still alive; no heap segment may remain retained.
+        assert_eq!(rx_advance.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(rx_advance.shared.buffer_capacity(), 0);
+    }
+}
