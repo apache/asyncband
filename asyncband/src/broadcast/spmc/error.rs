@@ -18,19 +18,11 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::broadcast::mpmc;
-
 /// Returned by [`UnboundedReceiver::recv`](crate::broadcast::spmc::UnboundedReceiver::recv) and [`UnboundedReceiver::recv_cloned`](crate::broadcast::spmc::UnboundedReceiver::recv_cloned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvError {
     /// All senders have been dropped, and this receiver has no remaining messages.
     Disconnected,
-}
-
-impl From<mpmc::RecvError> for RecvError {
-    fn from(_: mpmc::RecvError) -> Self {
-        Self::Disconnected
-    }
 }
 
 impl fmt::Display for RecvError {
@@ -48,15 +40,6 @@ pub enum TryRecvError {
     Empty,
     /// All senders have been dropped, and this receiver has no remaining messages.
     Disconnected,
-}
-
-impl From<mpmc::TryRecvError> for TryRecvError {
-    fn from(error: mpmc::TryRecvError) -> Self {
-        match error {
-            mpmc::TryRecvError::Empty => Self::Empty,
-            mpmc::TryRecvError::Disconnected => Self::Disconnected,
-        }
-    }
 }
 
 impl fmt::Display for TryRecvError {

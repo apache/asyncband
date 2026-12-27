@@ -54,7 +54,7 @@ impl<T> UnboundedReceiver<T> {
     ///
     /// Polling the returned future after it has returned panics.
     pub async fn recv(&mut self) -> Result<Arc<T>, RecvError> {
-        self.receiver.recv().await.map_err(RecvError::from)
+        self.receiver.recv().await.map_err(map_recv_error)
     }
 
     /// Waits for this receiver's next value and returns it as an owned `T`.
@@ -80,7 +80,7 @@ impl<T> UnboundedReceiver<T> {
         self.receiver
             .recv_cloned()
             .await
-            .map_err(RecvError::from)
+            .map_err(map_recv_error)
     }
 
     /// Attempts to take this receiver's next value without waiting for new messages, as the channel's shared [`Arc`]`<T>`.
@@ -91,7 +91,7 @@ impl<T> UnboundedReceiver<T> {
     ///
     /// Returns [`TryRecvError::Empty`] when no message is available but the sender remains. Returns [`TryRecvError::Disconnected`] once the sender has been dropped and this receiver has consumed its remaining messages.
     pub fn try_recv(&mut self) -> Result<Arc<T>, TryRecvError> {
-        self.receiver.try_recv().map_err(TryRecvError::from)
+        self.receiver.try_recv().map_err(map_try_recv_error)
     }
 
     /// Attempts to take this receiver's next value without waiting for new messages and returns it as an owned `T`.
@@ -111,7 +111,7 @@ impl<T> UnboundedReceiver<T> {
     {
         self.receiver
             .try_recv_cloned()
-            .map_err(TryRecvError::from)
+            .map_err(map_try_recv_error)
     }
 
     /// Creates a new subscription positioned after all values already published to the channel.
@@ -147,5 +147,16 @@ impl<T> UnboundedReceiver<T> {
 
     pub(crate) fn new(receiver: mpmc::UnboundedReceiver<T>) -> Self {
         Self { receiver }
+    }
+}
+
+fn map_recv_error(_: mpmc::RecvError) -> RecvError {
+    RecvError::Disconnected
+}
+
+fn map_try_recv_error(error: mpmc::TryRecvError) -> TryRecvError {
+    match error {
+        mpmc::TryRecvError::Empty => TryRecvError::Empty,
+        mpmc::TryRecvError::Disconnected => TryRecvError::Disconnected,
     }
 }
