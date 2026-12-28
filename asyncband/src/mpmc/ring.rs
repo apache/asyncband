@@ -23,6 +23,7 @@
 // Upstream source:
 // https://github.com/crossbeam-rs/crossbeam/blob/2920c984290229ab4e0ca0452ef09e48a82063f3/crossbeam-channel/src/flavors/array.rs
 
+use std::future::Future;
 use std::future::poll_fn;
 use std::mem;
 use std::panic::RefUnwindSafe;
@@ -297,12 +298,12 @@ impl<T> Shared<T> {
         }
     }
 
-    pub async fn reserve(&self) -> Result<(), SendError<()>> {
+    pub fn reserve(&self) -> impl Future<Output = Result<(), SendError<()>>> {
         let mut reserve = Reserve {
             shared: self,
             waiter: None,
         };
-        poll_fn(|cx| reserve.poll(cx)).await
+        poll_fn(move |cx| reserve.poll(cx))
     }
 
     /// # Safety
