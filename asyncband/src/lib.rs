@@ -79,6 +79,7 @@
 //! |                      | [`mpmc`]                                       | `mpmc`         | Distribute each value to exactly one of multiple competing receivers.                                         |
 //! |                      | [`mpsc`]                                       | `mpsc`         | Send each value from multiple producers to one receiver with bounded backpressure or an unbounded queue.      |
 //! |                      | [`spmc`]                                       | `spmc`         | Distribute work from one exclusive sender to multiple competing receivers, with bounded or unbounded storage. |
+//! |                      | [`rendezvous`]                                 | `rendezvous`   | Synchronize competing producers and consumers with zero-capacity direct handoff.                              |
 //! |                      | [`broadcast`]                                  | `broadcast`    | Deliver every value to active receivers with bounded backpressure or unbounded retention.                     |
 //! |                      | [`watch`]                                      | `watch`        | Publish the latest state from one or more senders; receivers independently coalesce intermediate updates.     |
 //! | Object reuse         | [`pool`]                                       | `pool`         | Reuse objects through bounded or unbounded pool variants.                                                     |
@@ -158,6 +159,8 @@ pub mod oneshot;
 pub mod phaser;
 #[cfg(feature = "pool")]
 pub mod pool;
+#[cfg(feature = "rendezvous")]
+pub mod rendezvous;
 #[cfg(feature = "rwlock")]
 pub mod rwlock;
 #[cfg(feature = "semaphore")]

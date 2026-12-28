@@ -54,3 +54,10 @@ This document states the high-level architectural direction for Apache Asyncband
 
 - Share internal abstractions around common invariants and state machines rather than superficial code similarity.
 - Prefer cleaner state representations and ownership boundaries that eliminate edge cases at the root over defensive glue layers.
+
+## Unbuffered Rendezvous Handoff
+
+- Expose zero-capacity direct handoff as a dedicated `rendezvous` primitive rather than allowing capacity zero on buffered queues, because unbuffered channels have distinct disconnection, cancellation, and non-waiting semantics and carry no queued backlog or reservable capacity.
+- Use receiver-driven confirmed handoff: a pending `send` retains ownership of its value in the wait queue and completes only after a receiver actually takes that value via `recv` or `try_recv`, rather than transferring eagerly into a suspended receiver's slot. This preserves strict zero buffering, guarantees that dropping a pending `recv` future never discards a message, and ensures `send` returns `Ok(())` only after delivery has occurred.
+- Provide `try_recv` while omitting `try_send`, `reserve`, and `is_empty`: a waiting `send` already owns its value for immediate synchronous receipt, whereas a parked `recv` future is not executing and cannot accept a synchronous `try_send` without introducing hidden buffering or silent message loss on cancellation; zero capacity leaves no buffer slot to reserve and no queued backlog for `is_empty` to report.
+- Support cloneable MPMC endpoints with FIFO sender handoff and retry-based receiver notifications, and keep an already-delivered send completing with `Ok(())` even if the final receiver drops before that send future is polled again.

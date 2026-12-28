@@ -51,6 +51,7 @@ use asyncband::phaser::PhaserParticipants;
 use asyncband::pool;
 use asyncband::pool::ManageObject;
 use asyncband::pool::ObjectStatus;
+use asyncband::rendezvous;
 use asyncband::rwlock::MappedRwLockReadGuard;
 use asyncband::rwlock::MappedRwLockWriteGuard;
 use asyncband::rwlock::OwnedMappedRwLockWriteGuard;
@@ -177,6 +178,13 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<spmc::UnboundedReceiver<Cell<u8>>>();
     assert_send_and_sync::<spmc::BoundedSender<Cell<u8>>>();
     assert_send_and_sync::<spmc::BoundedReceiver<Cell<u8>>>();
+    assert_send_and_sync::<rendezvous::SendError<i64>>();
+    assert_send_and_sync::<rendezvous::RecvError>();
+    assert_send_and_sync::<rendezvous::TryRecvError>();
+    assert_send_and_sync::<rendezvous::Sender<i64>>();
+    assert_send_and_sync::<rendezvous::Receiver<i64>>();
+    assert_send_and_sync::<rendezvous::Sender<Cell<u8>>>();
+    assert_send_and_sync::<rendezvous::Receiver<Cell<u8>>>();
     assert_send_and_sync::<watch::Sender<i64>>();
     assert_send_and_sync::<watch::Receiver<i64>>();
     assert_send_and_sync::<watch::Sender<Cell<u8>>>();
@@ -252,6 +260,11 @@ fn movable_public_types_are_send() {
     assert_send_value(bounded_sender.reserve());
     assert_send_value(bounded_sender.disconnected());
     assert_send_value(bounded_receiver.recv());
+
+    let (rendezvous_sender, rendezvous_receiver) = rendezvous::channel::<Cell<u8>>();
+    assert_send_value(rendezvous_sender.send(Cell::new(0)));
+    assert_send_value(rendezvous_sender.disconnected());
+    assert_send_value(rendezvous_receiver.recv());
 
     let (broadcast_unbounded_tx, mut broadcast_unbounded_rx) = broadcast::mpmc::unbounded::<i64>();
     assert_send_value(broadcast_unbounded_rx.recv());
@@ -388,6 +401,11 @@ fn public_types_are_unpin() {
     assert_unpin::<spmc::BoundedSender<i64>>();
     assert_unpin::<spmc::BoundedReceiver<i64>>();
     assert_unpin::<spmc::Permit<'_, i64>>();
+    assert_unpin::<rendezvous::SendError<i64>>();
+    assert_unpin::<rendezvous::RecvError>();
+    assert_unpin::<rendezvous::TryRecvError>();
+    assert_unpin::<rendezvous::Sender<i64>>();
+    assert_unpin::<rendezvous::Receiver<i64>>();
     assert_unpin::<watch::Sender<i64>>();
     assert_unpin::<watch::Receiver<i64>>();
     assert_unpin::<watch::SendError<i64>>();
@@ -422,6 +440,14 @@ fn public_types_are_unpin() {
     assert_unpin_value(spmc_unbounded_tx.disconnected());
     let (spmc_unbounded_rc_tx, _spmc_unbounded_rc_rx) = spmc::unbounded::<Rc<u8>>();
     assert_unpin_value(spmc_unbounded_rc_tx.disconnected());
+
+    let (rendezvous_tx, rendezvous_rx) = rendezvous::channel::<PhantomPinned>();
+    assert_unpin_value(rendezvous_tx.send(PhantomPinned));
+    assert_unpin_value(rendezvous_tx.disconnected());
+    assert_unpin_value(rendezvous_rx.recv());
+    let (rendezvous_rc_tx, rendezvous_rc_rx) = rendezvous::channel::<Rc<u8>>();
+    assert_unpin_value(rendezvous_rc_tx.disconnected());
+    assert_unpin_value(rendezvous_rc_rx.recv());
 
     let (broadcast_tx, mut broadcast_rx) = broadcast::mpmc::unbounded::<PinnedClone>();
     let mut broadcast_rx2 = broadcast_tx.subscribe();
@@ -507,6 +533,8 @@ fn channel_endpoints_and_permits_preserve_traits_for_send_payloads() {
             assert_channel_family!(mpsc, $payload);
             assert_channel_family!(mpmc, $payload);
             assert_channel_family!(spmc, $payload);
+            assert_traits::<rendezvous::Sender<$payload>>();
+            assert_traits::<rendezvous::Receiver<$payload>>();
         };
     }
 
