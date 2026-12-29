@@ -194,7 +194,9 @@ impl DrainGate {
     }
 
     fn try_acquire_unit(&self) -> Option<()> {
-        let mut state = self.state.load(Ordering::Acquire);
+        // Admission publishes no caller data. Every mutation of `state` is an RMW, so a
+        // Relaxed CAS preserves the release sequence for `is_drained` and `wait`.
+        let mut state = self.state.load(Ordering::Relaxed);
         loop {
             if state & CLOSED != 0 {
                 return None;
@@ -205,8 +207,8 @@ impl DrainGate {
             match self.state.compare_exchange_weak(
                 state,
                 next,
-                Ordering::Acquire,
-                Ordering::Acquire,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => return Some(()),
                 Err(observed) => state = observed,
