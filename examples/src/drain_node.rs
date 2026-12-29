@@ -18,58 +18,39 @@
 //! Withdraw a node from a cluster. Reject new local writes immediately, but let a peer
 //! finish dispatching writes from its cached route. Both paths feed the same worker.
 
-use std::sync::Mutex;
+use std::sync::Arc;
 
+use asyncband::gate::DrainGate;
+use asyncband::gate::OwnedGateGuard;
 use asyncband::mpsc;
 use asyncband::oneshot;
-use asyncband::waitgroup::Wait;
-use asyncband::waitgroup::WaitGroup;
-
-struct Admission(Mutex<Option<WaitGroup>>);
-
-impl Admission {
-    fn new() -> Self {
-        Self(Mutex::new(Some(WaitGroup::new())))
-    }
-
-    fn enter(&self) -> Option<WaitGroup> {
-        // Checking the gate and registering a write must be atomic with respect to close().
-        self.0.lock().unwrap().clone()
-    }
-
-    fn close(&self) -> Wait {
-        // Take the root handle now. Waiting for existing writes can happen later.
-        let group = self.0.lock().unwrap().take().expect("already closed");
-        group.into_future()
-    }
-}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let local = Admission::new();
-    let peers = Admission::new();
+    let local = Arc::new(DrainGate::new());
+    let peers = Arc::new(DrainGate::new());
     let (writes, queue) = mpsc::bounded(1);
     let (stop, stopping) = oneshot::channel();
     let worker = tokio::spawn(commit_writes(queue, stopping));
 
-    // The guard travels with the write, even if its client disconnects after enqueueing.
-    let guard = local.enter().unwrap();
+    // The queued write holds the guard until commit, even if the client disconnects.
+    let guard = local.enter_owned().unwrap();
     writes.send(("local", guard)).await.unwrap();
 
-    let local_drained = local.close();
-    assert!(local.enter().is_none());
+    local.close();
+    assert!(local.enter_owned().is_none());
 
     // The peer acknowledges withdrawal once its last dispatch reaches our queue.
     // That acknowledgement can arrive before the worker commits the write.
     let withdraw = async {
-        let guard = peers.enter().expect("peer route still active");
+        let guard = peers.enter_owned().expect("peer route still active");
         writes.send(("forwarded", guard)).await.unwrap();
     };
-    tokio::join!(local_drained, withdraw);
+    tokio::join!(local.wait(), withdraw);
 
-    let peers_drained = peers.close();
-    assert!(peers.enter().is_none());
-    peers_drained.await;
+    peers.close();
+    assert!(peers.enter_owned().is_none());
+    peers.wait().await;
     // Idle handlers can keep sender clones alive after both gates have closed.
     stop.send(()).unwrap();
 
@@ -79,7 +60,7 @@ async fn main() {
 }
 
 async fn commit_writes(
-    mut queue: mpsc::BoundedReceiver<(&'static str, WaitGroup)>,
+    mut queue: mpsc::BoundedReceiver<(&'static str, OwnedGateGuard)>,
     stopping: oneshot::Receiver<()>,
 ) -> Vec<&'static str> {
     let mut stopping = stopping.into_future();
