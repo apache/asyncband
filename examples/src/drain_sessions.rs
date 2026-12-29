@@ -56,7 +56,7 @@ async fn main() {
     }
 
     // Only the accept loop can register sessions. It has stopped, so no new session can
-    // race the drain. A wait group tracks lifetimes, not task results.
+    // race the drain. See `drain_node` for admission from concurrent callers.
     stop.count_down();
     sessions.await;
     journal.send(Record::Offline).await.unwrap();

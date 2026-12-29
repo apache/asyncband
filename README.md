@@ -63,7 +63,11 @@ Public paths stay direct—such as `asyncband::mutex`, `asyncband::pool`, and `a
 
 ## Examples
 
-Runnable examples live in the [`examples`](examples) workspace crate. See how to [stop one worker](examples/src/graceful_shutdown.rs), [drain sessions before closing a journal](examples/src/drain_sessions.rs), [cancel a request on disconnect](examples/src/cancel_request.rs), or [stop sibling tasks after a failure](examples/src/component_failure.rs).
+The [`examples`](examples) crate includes runnable shutdown recipes.
+
+- [Stop a worker between batches](examples/src/graceful_shutdown.rs) or [cancel a blocked request on disconnect](examples/src/cancel_request.rs).
+- [Drain sessions before closing a journal](examples/src/drain_sessions.rs) or [stop local and forwarded writes in stages](examples/src/drain_node.rs).
+- [Keep a lease alive through listener shutdown](examples/src/server_lifecycle.rs) or [stop sibling tasks after a failure](examples/src/component_failure.rs).
 
 ## Benchmarks
 

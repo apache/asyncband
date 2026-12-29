@@ -25,7 +25,7 @@ All significant changes to this project will be documented in this file.
 
 ### Breaking changes
 
-* Remove the `shutdown` feature and module. To [drain participating tasks](examples/src/drain_sessions.rs), enable `latch` and `waitgroup`, signal a shared `Latch::new(1)` with `count_down()`, then await a `WaitGroup` cloned only by participants.
+* Remove the `shutdown` feature and module. To [drain participating tasks](examples/src/drain_sessions.rs), enable `latch` and `waitgroup`. Create `stop = Arc::new(Latch::new(1))`, pass `stop.clone().wait_owned()` to [observers](examples/src/server_lifecycle.rs), and give a `WaitGroup` clone to each task that must finish. Call `stop.count_down()` and then await the group.
 
 ### Improvements
 
