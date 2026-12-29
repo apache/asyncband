@@ -52,7 +52,6 @@ asyncband = { workspace = true, features = [
   "pool",
   "rwlock",
   "semaphore",
-  "shutdown",
   "singleflight",
   "spmc",
   "waitgroup",

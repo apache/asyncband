@@ -28,7 +28,6 @@ use asyncband::event::ManualResetEvent;
 use asyncband::latch::Latch;
 use asyncband::mutex::Mutex;
 use asyncband::phaser::Phaser;
-use asyncband::shutdown;
 use asyncband::waitgroup::WaitGroup;
 use benchmarks::harness::Runner;
 use benchmarks::implementations;
@@ -315,32 +314,4 @@ pub fn register(runner: &mut Runner) {
             drop(runtime);
         }),
     );
-
-    runner.local("shutdown/signal-and-join-4", 2_300_000, |bencher| {
-        let mut cx = bench_context();
-        bencher.bench_local(|| {
-            let (shutdown, g0) = shutdown::new();
-            let g1 = g0.clone();
-            let g2 = g0.clone();
-            let g3 = g0.clone();
-            {
-                let [f0, f1, f2, f3] = [
-                    g0.shutdown_requested(),
-                    g1.shutdown_requested(),
-                    g2.shutdown_requested(),
-                    g3.shutdown_requested(),
-                ];
-                let mut watchers = [pin!(f0), pin!(f1), pin!(f2), pin!(f3)];
-                for watcher in &mut watchers {
-                    poll_pending(watcher.as_mut(), &mut cx);
-                }
-                shutdown.request_shutdown();
-                for watcher in &mut watchers {
-                    poll_pinned_ready(watcher.as_mut(), &mut cx);
-                }
-            }
-            drop((g0, g1, g2, g3));
-            poll_ready(shutdown, &mut cx);
-        });
-    });
 }

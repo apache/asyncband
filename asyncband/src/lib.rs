@@ -68,7 +68,6 @@
 //! |                      | [`Latch`](latch::Latch)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                            |
 //! |                      | [`Phaser`](phaser::Phaser)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                    |
 //! |                      | [`WaitGroup`](waitgroup::WaitGroup)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                          |
-//! |                      | [`Shutdown`](shutdown::Shutdown)               | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                            |
 //! | Work coalescing      | [`Once`](once::Once)                           | `once`         | Complete one asynchronous initialization; cancelled or panicked attempts may be retried.                      |
 //! |                      | [`OnceCell`](once::OnceCell)                   | `once-cell`    | Store one value from an access-time initializer; failed, cancelled, or panicked attempts may be retried.      |
 //! |                      | [`LazyCell`](once::LazyCell)                   | `lazy-cell`    | Initialize one value with a stored function and resume the same in-flight future after caller cancellation.   |
@@ -162,8 +161,6 @@ pub mod pool;
 pub mod rwlock;
 #[cfg(feature = "semaphore")]
 pub mod semaphore;
-#[cfg(feature = "shutdown")]
-pub mod shutdown;
 #[cfg(feature = "singleflight")]
 pub mod singleflight;
 #[cfg(feature = "spmc")]

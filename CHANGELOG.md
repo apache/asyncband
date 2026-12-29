@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+* Remove the `shutdown` feature and module. To [drain participating tasks](examples/src/drain_sessions.rs), enable `latch` and `waitgroup`. Create `stop = Arc::new(Latch::new(1))`, pass `stop.clone().wait_owned()` to [observers](examples/src/server_lifecycle.rs), and give a `WaitGroup` clone to each task that must finish. Call `stop.count_down()` and then await the group.
+
 ### Improvements
 
 * Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
