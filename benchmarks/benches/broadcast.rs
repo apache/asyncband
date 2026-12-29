@@ -33,14 +33,14 @@ use benchmarks::runtime::multi_thread;
 use benchmarks::runtime::run_broadcast_batch;
 
 trait BroadcastPeer {
-    type Tx: Send + Sync + Clone + 'static;
+    type Tx: Send + Sync + 'static;
     type Rx: Send + 'static;
 
     fn channel(capacity: usize) -> (Self::Tx, Self::Rx);
 
     fn subscribe(tx: &Self::Tx) -> Self::Rx;
 
-    fn try_send(tx: &Self::Tx, value: usize);
+    fn try_send(tx: &mut Self::Tx, value: usize);
 
     fn try_recv(rx: &mut Self::Rx) -> usize;
 
@@ -72,7 +72,7 @@ impl BroadcastPeer for AsyncbandBounded {
     }
 
     #[inline]
-    fn try_send(tx: &Self::Tx, value: usize) {
+    fn try_send(tx: &mut Self::Tx, value: usize) {
         tx.try_send(value).unwrap();
     }
 
@@ -118,7 +118,7 @@ impl BroadcastPeer for AsyncbandUnbounded {
     }
 
     #[inline]
-    fn try_send(tx: &Self::Tx, value: usize) {
+    fn try_send(tx: &mut Self::Tx, value: usize) {
         tx.send(value);
     }
 
@@ -128,6 +128,45 @@ impl BroadcastPeer for AsyncbandUnbounded {
     }
 
     async fn send_range(tx: Self::Tx, start: usize, end: usize) {
+        for value in start..end {
+            tx.send(value);
+        }
+    }
+
+    async fn recv_exact(mut rx: Self::Rx, count: usize) -> usize {
+        let mut sum = 0usize;
+        for _ in 0..count {
+            sum = sum.wrapping_add(*rx.recv().await.unwrap());
+        }
+        sum
+    }
+}
+
+struct AsyncbandSpmc;
+
+impl BroadcastPeer for AsyncbandSpmc {
+    type Tx = asyncband::broadcast::spmc::UnboundedSender<usize>;
+    type Rx = asyncband::broadcast::spmc::UnboundedReceiver<usize>;
+
+    fn channel(_capacity: usize) -> (Self::Tx, Self::Rx) {
+        asyncband::broadcast::spmc::unbounded()
+    }
+
+    fn subscribe(tx: &Self::Tx) -> Self::Rx {
+        tx.subscribe()
+    }
+
+    #[inline]
+    fn try_send(tx: &mut Self::Tx, value: usize) {
+        tx.send(value);
+    }
+
+    #[inline]
+    fn try_recv(rx: &mut Self::Rx) -> usize {
+        *rx.try_recv().unwrap()
+    }
+
+    async fn send_range(mut tx: Self::Tx, start: usize, end: usize) {
         for value in start..end {
             tx.send(value);
         }
@@ -157,7 +196,7 @@ impl BroadcastPeer for AsyncBroadcast {
     }
 
     #[inline]
-    fn try_send(tx: &Self::Tx, value: usize) {
+    fn try_send(tx: &mut Self::Tx, value: usize) {
         tx.try_broadcast(value).unwrap();
     }
 
@@ -205,7 +244,7 @@ impl BroadcastPeer for AsyncBroadcastShared {
     }
 
     #[inline]
-    fn try_send(tx: &Self::Tx, value: usize) {
+    fn try_send(tx: &mut Self::Tx, value: usize) {
         tx.try_broadcast(Arc::new(value)).unwrap();
     }
 
@@ -244,7 +283,7 @@ impl BroadcastPeer for Tokio {
     }
 
     #[inline]
-    fn try_send(tx: &Self::Tx, value: usize) {
+    fn try_send(tx: &mut Self::Tx, value: usize) {
         tx.send(value).unwrap();
     }
 
@@ -285,7 +324,7 @@ impl BroadcastPeer for TokioShared {
     }
 
     #[inline]
-    fn try_send(tx: &Self::Tx, value: usize) {
+    fn try_send(tx: &mut Self::Tx, value: usize) {
         tx.send(Arc::new(value)).unwrap();
     }
 
@@ -310,10 +349,10 @@ impl BroadcastPeer for TokioShared {
 }
 
 fn bench_try_fanout_4<B: BroadcastPeer>(bencher: benchmarks::harness::Bencher<'_>) {
-    let (tx, r0) = B::channel(BOUNDED_CAPACITY);
+    let (mut tx, r0) = B::channel(BOUNDED_CAPACITY);
     let mut receivers = [r0, B::subscribe(&tx), B::subscribe(&tx), B::subscribe(&tx)];
     bencher.bench_local(|| {
-        B::try_send(&tx, black_box(1usize));
+        B::try_send(&mut tx, black_box(1usize));
         let mut sum = 0usize;
         for rx in &mut receivers {
             sum = sum.wrapping_add(B::try_recv(rx));
@@ -343,7 +382,13 @@ pub fn register(runner: &mut Runner) {
         "broadcast/bounded/try-fanout-4",
         6_500_000,
         implementations!(
-            [AsyncbandBounded, AsyncbandUnbounded, AsyncBroadcast, Tokio],
+            [
+                AsyncbandBounded,
+                AsyncbandUnbounded,
+                AsyncbandSpmc,
+                AsyncBroadcast,
+                Tokio,
+            ],
             |B, bencher| bench_try_fanout_4::<B>(bencher)
         ),
     );
@@ -366,8 +411,8 @@ pub fn register(runner: &mut Runner) {
         "broadcast/bounded/backpressure-handoff",
         6_000_000,
         implementations!([AsyncbandBounded, AsyncBroadcast], |B, bencher| {
-            let (tx, mut rx) = B::channel(1);
-            B::try_send(&tx, 0usize);
+            let (mut tx, mut rx) = B::channel(1);
+            B::try_send(&mut tx, 0usize);
             let mut cx = bench_context();
             bencher.bench_local(|| {
                 let mut send = pin!(B::send(&tx, black_box(1usize)));
@@ -456,7 +501,13 @@ pub fn register(runner: &mut Runner) {
         "broadcast/no-backpressure/tasks-1p4r",
         350,
         implementations!(
-            [AsyncbandBounded, AsyncbandUnbounded, Tokio, AsyncBroadcast],
+            [
+                AsyncbandBounded,
+                AsyncbandUnbounded,
+                AsyncbandSpmc,
+                Tokio,
+                AsyncBroadcast,
+            ],
             |B, bencher| bench_no_backpressure_tasks_1p4r::<B>(bencher)
         ),
     );

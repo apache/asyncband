@@ -18,3 +18,4 @@
 //! Broadcast channels grouped by producer topology.
 
 pub mod mpmc;
+pub mod spmc;
