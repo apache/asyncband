@@ -23,7 +23,7 @@ Following [Benchmark In Milliseconds](https://matklad.github.io/2026/10/05/bench
 
 ## Timing Contract
 
-`Bencher` times only the measured operation loop or barrier-gated parallel window. Runtime worker creation and teardown and reusable fixture setup happen outside the clock, whereas single-use primitives (such as `oneshot`, `Latch`, `Once`, `OnceCell`, `Completion`, `WaitGroup`, `Shutdown`) and per-batch task spawns execute inside the timed round as part of their workload contract, while each repetition still starts from fresh state. Hand-polled scenarios stack-pin waiter futures with `std::pin::pin!`, and wakeup scenarios poll all woken waiters to `Poll::Ready` unless cancellation itself is under test.
+`Bencher` times only the measured operation loop or barrier-gated parallel window. Runtime worker creation and teardown and reusable fixture setup happen outside the clock, whereas single-use primitives (such as `oneshot`, `Latch`, `Once`, `OnceCell`, `Completion`, `WaitGroup`) and per-batch task spawns execute inside the timed round as part of their workload contract, while each repetition still starts from fresh state. Hand-polled scenarios stack-pin waiter futures with `std::pin::pin!`, and wakeup scenarios poll all woken waiters to `Poll::Ready` unless cancellation itself is under test.
 
 ## Suite Roles
 
