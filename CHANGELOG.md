@@ -23,6 +23,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### New features
+
+* Add the opt-in `gate` feature with `gate::DrainGate`, `gate::GateGuard`, and `gate::OwnedGateGuard` to close work admission atomically and wait asynchronously until all in-flight guards are dropped.
+
 ### Improvements
 
 * Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
