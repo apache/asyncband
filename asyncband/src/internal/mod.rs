@@ -33,6 +33,7 @@ use std::task::Waker;
     feature = "once-map",
     feature = "phaser",
     feature = "pool",
+    feature = "rendezvous",
     feature = "rwlock",
     feature = "semaphore",
     feature = "singleflight",
@@ -75,6 +76,7 @@ pub mod grant_waiter;
     feature = "once-map",
     feature = "phaser",
     feature = "pool",
+    feature = "rendezvous",
     feature = "rwlock",
     feature = "semaphore",
     feature = "singleflight",
@@ -103,7 +105,12 @@ pub mod once_cell;
 #[allow(dead_code)]
 pub mod once_state;
 
-#[cfg(any(feature = "broadcast", feature = "mpmc", feature = "spmc"))]
+#[cfg(any(
+    feature = "broadcast",
+    feature = "mpmc",
+    feature = "rendezvous",
+    feature = "spmc",
+))]
 // Channel families use different subsets of single- and batch-wakeup helpers.
 #[allow(dead_code)]
 pub mod retry_waiter;
@@ -151,6 +158,7 @@ pub mod value_cell;
     feature = "once-cell",
     feature = "once-map",
     feature = "pool",
+    feature = "rendezvous",
     feature = "rwlock",
     feature = "semaphore",
     feature = "singleflight",
@@ -176,6 +184,7 @@ pub mod waitlist;
     feature = "once-map",
     feature = "phaser",
     feature = "pool",
+    feature = "rendezvous",
     feature = "rwlock",
     feature = "semaphore",
     feature = "singleflight",
@@ -200,6 +209,7 @@ pub mod waker_batch;
     feature = "once-cell",
     feature = "once-map",
     feature = "phaser",
+    feature = "rendezvous",
     feature = "singleflight",
     feature = "spmc",
     feature = "waitgroup",

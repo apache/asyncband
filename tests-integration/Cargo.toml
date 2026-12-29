@@ -41,6 +41,7 @@ asyncband = { workspace = true, features = [
   "oneshot",
   "phaser",
   "pool",
+  "rendezvous",
   "rwlock",
   "semaphore",
   "shutdown",
