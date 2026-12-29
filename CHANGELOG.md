@@ -27,6 +27,10 @@ All significant changes to this project will be documented in this file.
 
 * Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
 
+### Bug fixes
+
+* Avoid returning `Full` from `mpsc::BoundedSender::{try_send, try_reserve}` when multiple senders compete while capacity is still available.
+
 ## v0.9.0 (2026-12-28)
 
 ### Breaking changes
