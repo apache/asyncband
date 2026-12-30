@@ -18,6 +18,7 @@
 use std::future::Future;
 use std::future::IntoFuture;
 use std::hint::black_box;
+use std::pin::Pin;
 use std::pin::pin;
 
 use asyncband::barrier;
@@ -25,6 +26,7 @@ use asyncband::completion;
 use asyncband::condvar::Condvar;
 use asyncband::event::AutoResetEvent;
 use asyncband::event::ManualResetEvent;
+use asyncband::gate::DrainGate;
 use asyncband::latch::Latch;
 use asyncband::mutex::Mutex;
 use asyncband::phaser::Phaser;
@@ -166,6 +168,23 @@ pub fn register(runner: &mut Runner) {
             });
         }),
     );
+
+    runner.local("gate/drain-4-observers", 3_400_000, |bencher| {
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            let gate = DrainGate::new();
+            let guard = gate.enter().expect("new gate should be open");
+            let mut observers = [gate.wait(), gate.wait(), gate.wait(), gate.wait()];
+            for observer in &mut observers {
+                poll_pending(Pin::new(observer), &mut cx);
+            }
+            gate.close();
+            drop(guard);
+            for observer in &mut observers {
+                poll_pinned_ready(Pin::new(observer), &mut cx);
+            }
+        });
+    });
 
     runner.local("latch/countdown-4-waiters", 3_300_000, |bencher| {
         let mut cx = bench_context();

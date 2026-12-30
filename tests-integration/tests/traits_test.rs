@@ -33,6 +33,9 @@ use asyncband::completion;
 use asyncband::condvar::Condvar;
 use asyncband::event::AutoResetEvent;
 use asyncband::event::ManualResetEvent;
+use asyncband::gate::DrainGate;
+use asyncband::gate::GateGuard;
+use asyncband::gate::OwnedGateGuard;
 use asyncband::latch::Latch;
 use asyncband::mpmc;
 use asyncband::mpsc;
@@ -103,6 +106,9 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<OnceCell<u32>>();
     assert_send_and_sync::<OnceMap<String, u32>>();
     assert_send_and_sync::<singleflight::Group<String, u32>>();
+    assert_send_and_sync::<DrainGate>();
+    assert_send_and_sync::<GateGuard<'_>>();
+    assert_send_and_sync::<OwnedGateGuard>();
     assert_send_and_sync::<Latch>();
     assert_send_and_sync::<Semaphore>();
     assert_send_and_sync::<WaitGroup>();
@@ -191,6 +197,10 @@ fn movable_public_types_are_send() {
     assert_send::<oneshot::Receiver<i64>>();
     assert_send::<oneshot::Recv<i64>>();
     assert_send::<pool::unbounded::Object<Cell<u8>>>();
+
+    let gate = Arc::new(DrainGate::new());
+    assert_send_value(gate.wait());
+    assert_send_value(Arc::clone(&gate).wait_owned());
 
     let lock = UpgradableRwLock::new(0);
     assert_send_value(lock.read());
@@ -314,6 +324,9 @@ fn public_types_are_unpin() {
     assert_unpin::<completion::Completer<i64>>();
     assert_unpin::<completion::Completion<i64>>();
     assert_unpin::<completion::Abandoned>();
+    assert_unpin::<DrainGate>();
+    assert_unpin::<GateGuard<'_>>();
+    assert_unpin::<OwnedGateGuard>();
     assert_unpin::<Latch>();
     assert_unpin::<LazyCell<u32, Ready<u32>>>();
     assert_unpin::<Once>();
@@ -383,6 +396,10 @@ fn public_types_are_unpin() {
     assert_unpin::<watch::Receiver<i64>>();
     assert_unpin::<watch::SendError<i64>>();
     assert_unpin::<watch::RecvError>();
+
+    let gate = Arc::new(DrainGate::new());
+    assert_unpin_value(gate.wait());
+    assert_unpin_value(Arc::clone(&gate).wait_owned());
 
     let (bounded_tx, mut bounded_rx) = mpsc::bounded::<PhantomPinned>(1);
     assert_unpin_value(bounded_tx.send(PhantomPinned));

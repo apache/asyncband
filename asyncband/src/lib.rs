@@ -65,6 +65,7 @@
 //! |                      | [`Barrier`](barrier::Barrier)                  | `barrier`      | Synchronize a fixed number of participants at a reusable rendezvous.                                          |
 //! |                      | [`ManualResetEvent`](event::ManualResetEvent)  | `event`        | Signal current and future waits until explicitly reset.                                                       |
 //! |                      | [`AutoResetEvent`](event::AutoResetEvent)      | `event`        | Retain one signal and release one waiter per consumed signal.                                                 |
+//! |                      | [`DrainGate`](gate::DrainGate)                 | `gate`         | Close admission atomically and wait until all in-flight guards are dropped.                                   |
 //! |                      | [`Latch`](latch::Latch)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                            |
 //! |                      | [`Phaser`](phaser::Phaser)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                    |
 //! |                      | [`WaitGroup`](waitgroup::WaitGroup)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                          |
@@ -136,6 +137,8 @@ pub mod completion;
 pub mod condvar;
 #[cfg(feature = "event")]
 pub mod event;
+#[cfg(feature = "gate")]
+pub mod gate;
 #[cfg(feature = "latch")]
 pub mod latch;
 #[cfg(feature = "mpmc")]
