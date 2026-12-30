@@ -20,6 +20,7 @@ use std::future::Future;
 use std::future::pending;
 use std::future::poll_fn;
 use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -40,15 +41,16 @@ fn wait_timeout_polls_before_checking_the_deadline() {
     assert_eq!(async { 42 }.wait_timeout(Duration::ZERO), Some(42));
     assert_eq!(pending::<()>().wait_timeout(Duration::ZERO), None);
 
-    let (completion, mut future, polls) = controlled_future();
-    assert_eq!((&mut future).wait_timeout(Duration::ZERO), None);
+    let (completion, future, polls) = controlled_future();
+    let mut future = pin!(async move { future.await * 2 });
+    assert_eq!(future.as_mut().wait_timeout(Duration::ZERO), None);
     polls.recv_timeout(TEST_WATCHDOG).unwrap();
 
     let producer = thread::spawn(move || {
         polls.recv().unwrap();
         completion.complete(7);
     });
-    assert_eq!(future.block_on(), 7);
+    assert_eq!(future.block_on(), 14);
     producer.join().unwrap();
 }
 

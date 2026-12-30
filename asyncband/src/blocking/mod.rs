@@ -99,8 +99,9 @@ pub trait FutureExt: IntoFuture {
     /// # Cancellation
     ///
     /// On timeout, the supplied future is dropped. Its own cancellation contract determines which
-    /// effects remain. Passing a mutable reference to a retained future allows that future to be
-    /// polled again after the timeout.
+    /// effects remain. To keep a future for later polling, pass `&mut future` if it implements
+    /// [`Unpin`]. For an async block or other future that requires pinning, pin it first with
+    /// [`pin!`](std::pin::pin) or [`Box::pin`], then pass `future.as_mut()`.
     fn wait_timeout(self, timeout: Duration) -> Option<Self::Output>
     where
         Self: Sized,
