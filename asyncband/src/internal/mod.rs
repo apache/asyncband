@@ -46,7 +46,12 @@ use std::task::Waker;
 #[allow(dead_code)]
 pub mod arena;
 
-#[cfg(any(feature = "mpmc", feature = "mpsc", feature = "spmc"))]
+#[cfg(any(
+    feature = "broadcast",
+    feature = "mpmc",
+    feature = "mpsc",
+    feature = "spmc"
+))]
 pub mod cache_padded;
 
 #[cfg(any(feature = "once-map", feature = "singleflight"))]

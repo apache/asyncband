@@ -30,7 +30,7 @@ use crate::test_support::WakeCounter;
 #[should_panic(expected = "broadcast channel version counter overflowed")]
 fn send_panics_on_version_overflow() {
     let (tx, _) = bounded(1);
-    tx.shared.inner.lock().log.set_tail(u64::MAX);
+    tx.shared.set_tail(u64::MAX);
     let _ = tx.try_send(());
 }
 
@@ -38,11 +38,16 @@ fn send_panics_on_version_overflow() {
 fn overflow_drops_payload_outside_the_channel_lock() {
     for has_receiver in [false, true] {
         let (tx, _) = bounded(1);
-        tx.shared.inner.lock().log.set_tail(u64::MAX);
+        tx.shared.set_tail(u64::MAX);
         let _receiver = has_receiver.then(|| tx.subscribe());
         let shared = tx.shared.clone();
         common::tests::assert_overflow_drops_unlocked(
-            move || shared.inner.try_lock().map(|inner| inner.log.retained()),
+            move || {
+                shared.control.try_lock().map(|control| {
+                    usize::try_from(control.committed - shared.reclaimed.load(Ordering::Acquire))
+                        .unwrap()
+                })
+            },
             |value| {
                 let _ = tx.try_send(value);
             },
@@ -53,7 +58,7 @@ fn overflow_drops_payload_outside_the_channel_lock() {
 #[test]
 fn full_channel_rejects_the_value_at_the_last_version() {
     let (tx, _) = bounded(1);
-    tx.shared.inner.lock().log.set_tail(u64::MAX - 1);
+    tx.shared.set_tail(u64::MAX - 1);
     let _receiver = tx.subscribe();
     tx.try_send(1).unwrap();
     assert!(matches!(tx.try_send(2), Err(TrySendError::Full(2))));
@@ -63,7 +68,7 @@ fn full_channel_rejects_the_value_at_the_last_version() {
 fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
     let (tx, rx) = bounded(1);
     drop(rx);
-    tx.shared.inner.lock().log.set_tail(u64::MAX);
+    tx.shared.set_tail(u64::MAX);
     let _receiver = tx.subscribe();
 
     let permit = tx.try_reserve().unwrap();
@@ -79,10 +84,13 @@ fn overflow_in_permit_and_pending_send_releases_slot_unlocked() {
     let shared = tx.shared.clone();
     common::tests::assert_overflow_drops_unlocked(
         move || {
-            shared
-                .inner
-                .try_lock()
-                .map(|inner| inner.log.retained() + inner.send_waiters.reserved)
+            shared.control.try_lock().map(|control| {
+                usize::try_from(
+                    control.committed - shared.reclaimed.load(Ordering::Acquire)
+                        + control.reserved as u64,
+                )
+                .unwrap()
+            })
         },
         |value| permit.send(Some(value)),
     );

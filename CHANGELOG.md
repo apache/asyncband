@@ -38,6 +38,7 @@ All significant changes to this project will be documented in this file.
 ### Performance improvements
 
 * Shrink the futures returned by `pool::bounded::Pool::get` and `pool::unbounded::Pool::get`, especially for large pooled objects.
+* Speed up `broadcast::mpmc::bounded` across concurrent task workloads, shared and cloned fan-out, and blocked-producer handoffs. Channels preallocate per-slot synchronization state for their configured capacity, increasing baseline memory.
 
 ### Bug fixes
 
