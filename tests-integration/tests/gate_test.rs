@@ -50,6 +50,10 @@ fn closing_an_empty_gate_wakes_all_waiters_once() {
     assert!(poll_with(Pin::new(&mut first), &waker).is_pending());
     assert!(poll_with(Pin::new(&mut second), &waker).is_pending());
 
+    drop(gate.enter().unwrap());
+    assert_eq!(wakes.count(), 0);
+    assert!(poll_with(Pin::new(&mut first), &waker).is_pending());
+
     assert!(gate.close());
     assert!(!gate.close());
     assert_eq!(wakes.count(), 2);
