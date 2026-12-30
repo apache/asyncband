@@ -462,10 +462,12 @@ fn once_and_singleflight_types_propagate_unwind_safety() {
 
     macro_rules! assert_traits {
         ($ty:ty, $unwind:literal, $ref_unwind:literal) => {
-            const _: () = assert!(matches!(
-                (Check::<$ty>::UNWIND_SAFE, Check::<$ty>::REF_UNWIND_SAFE),
-                ($unwind, $ref_unwind)
-            ));
+            let _: () = const {
+                assert!(matches!(
+                    (Check::<$ty>::UNWIND_SAFE, Check::<$ty>::REF_UNWIND_SAFE),
+                    ($unwind, $ref_unwind)
+                ));
+            };
         };
     }
 
