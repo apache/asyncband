@@ -63,6 +63,7 @@
 //! |                      | [`Condvar`](condvar::Condvar)                  | `condvar`      | Wait for notifications while releasing a mutex.                                                               |
 //! | Coordination         | [`Semaphore`](semaphore::Semaphore)            | `semaphore`    | Limit concurrent work by acquiring permits.                                                                   |
 //! |                      | [`Barrier`](barrier::Barrier)                  | `barrier`      | Synchronize a fixed number of participants at a reusable rendezvous.                                          |
+//! |                      | [`cancellation`]                               | `cancellation` | Request cooperative cancellation that cascades from parent scopes to child scopes.                            |
 //! |                      | [`ManualResetEvent`](event::ManualResetEvent)  | `event`        | Signal current and future waits until explicitly reset.                                                       |
 //! |                      | [`AutoResetEvent`](event::AutoResetEvent)      | `event`        | Retain one signal and release one waiter per consumed signal.                                                 |
 //! |                      | [`DrainGate`](gate::DrainGate)                 | `gate`         | Close admission atomically and wait until all in-flight guards are dropped.                                   |
@@ -131,6 +132,8 @@ pub mod barrier;
 pub mod blocking;
 #[cfg(feature = "broadcast")]
 pub mod broadcast;
+#[cfg(feature = "cancellation")]
+pub mod cancellation;
 #[cfg(feature = "completion")]
 pub mod completion;
 #[cfg(feature = "condvar")]
