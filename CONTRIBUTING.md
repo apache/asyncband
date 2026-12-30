@@ -38,7 +38,7 @@ We recommend [rustup](https://rustup.rs/) to install Rust. On Linux or macOS:
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-On Windows, download `rustup-init.exe` from [win.rustup.rs](https://win.rustup.rs/x86_64).
+On Windows, download and run `rustup-init.exe` from [rustup.rs](https://rustup.rs/). If you use the MSVC toolchain, let rustup install its prerequisites or install the **Desktop development with C++** workload in Visual Studio Build Tools. The [rustup guide to MSVC prerequisites](https://rust-lang.github.io/rustup/installation/windows-msvc.html) covers the linker and Windows SDK setup.
 
 The workspace declares its minimum supported Rust version (MSRV) via `rust-version` in the root `Cargo.toml`; CI verifies it explicitly. Any toolchain at or above the MSRV works for building, testing, and benchmarking.
 
