@@ -25,7 +25,7 @@ All significant changes to this project will be documented in this file.
 
 ### Breaking changes
 
-* Remove the `shutdown` feature and module. To [drain participating tasks](examples/src/drain_sessions.rs), enable `latch` and `waitgroup`. Create `stop = Arc::new(Latch::new(1))`, pass `stop.clone().wait_owned()` to [observers](examples/src/server_lifecycle.rs), and give a `WaitGroup` clone to each task that must finish. Call `stop.count_down()` and then await the group. When concurrent work admission must stop atomically at shutdown, use [`gate::DrainGate`](examples/src/drain_node.rs) instead of `WaitGroup`.
+* Remove the `shutdown` feature and module. Use `latch::Latch` and `waitgroup::WaitGroup` to signal shutdown and wait for participating tasks to finish, or `gate::DrainGate` instead of `WaitGroup` when concurrent work admission must close atomically before draining.
 
 ### New features
 
