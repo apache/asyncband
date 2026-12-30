@@ -257,6 +257,10 @@ impl Drop for GateGuard<'_> {
 }
 
 /// An admission that owns an [`Arc`] to its gate and releases one unit of work on drop.
+///
+/// This guard does not implement [`Clone`] so that [`DrainGate::in_flight`] cannot increase
+/// after [`DrainGate::close`]. If admitted work spawns subtasks, wrap the guard in an [`Arc`]
+/// to keep the same admission alive across them without calling [`DrainGate::enter`] again.
 #[must_use = "dropping the guard releases the admission"]
 pub struct OwnedGateGuard {
     gate: Arc<DrainGate>,
