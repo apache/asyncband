@@ -29,6 +29,9 @@ use std::sync::Arc;
 
 use asyncband::barrier::Barrier;
 use asyncband::broadcast;
+use asyncband::cancellation;
+use asyncband::cancellation::CancellationSource;
+use asyncband::cancellation::CancellationToken;
 use asyncband::completion;
 use asyncband::condvar::Condvar;
 use asyncband::event::AutoResetEvent;
@@ -106,6 +109,8 @@ fn public_types_are_send_and_sync() {
     assert_send_and_sync::<OnceCell<u32>>();
     assert_send_and_sync::<OnceMap<String, u32>>();
     assert_send_and_sync::<singleflight::Group<String, u32>>();
+    assert_send_and_sync::<CancellationSource>();
+    assert_send_and_sync::<CancellationToken>();
     assert_send_and_sync::<DrainGate>();
     assert_send_and_sync::<GateGuard<'_>>();
     assert_send_and_sync::<OwnedGateGuard>();
@@ -197,6 +202,10 @@ fn movable_public_types_are_send() {
     assert_send::<oneshot::Receiver<i64>>();
     assert_send::<oneshot::Recv<i64>>();
     assert_send::<pool::unbounded::Object<Cell<u8>>>();
+
+    let (_source, token) = cancellation::new();
+    assert_send_value(token.cancelled());
+    assert_send_value(token.clone().cancelled_owned());
 
     let gate = Arc::new(DrainGate::new());
     assert_send_value(gate.wait());
@@ -324,6 +333,8 @@ fn public_types_are_unpin() {
     assert_unpin::<completion::Completer<i64>>();
     assert_unpin::<completion::Completion<i64>>();
     assert_unpin::<completion::Abandoned>();
+    assert_unpin::<CancellationSource>();
+    assert_unpin::<CancellationToken>();
     assert_unpin::<DrainGate>();
     assert_unpin::<GateGuard<'_>>();
     assert_unpin::<OwnedGateGuard>();
@@ -396,6 +407,10 @@ fn public_types_are_unpin() {
     assert_unpin::<watch::Receiver<i64>>();
     assert_unpin::<watch::SendError<i64>>();
     assert_unpin::<watch::RecvError>();
+
+    let (_source, token) = cancellation::new();
+    assert_unpin_value(token.cancelled());
+    assert_unpin_value(token.clone().cancelled_owned());
 
     let gate = Arc::new(DrainGate::new());
     assert_unpin_value(gate.wait());

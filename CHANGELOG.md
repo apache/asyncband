@@ -30,6 +30,7 @@ All significant changes to this project will be documented in this file.
 ### New features
 
 * Add the opt-in `gate` feature with `gate::DrainGate`, `gate::GateGuard`, and `gate::OwnedGateGuard` to close work admission atomically and wait asynchronously until all in-flight guards have been dropped.
+* Add the opt-in `cancellation` feature with `cancellation::new`, `cancellation::CancellationSource`, and `cancellation::CancellationToken` to request cooperative cancellation, observe it through cloneable read-only tokens, and cascade it to child scopes created with `CancellationToken::child`.
 
 ### Improvements
 

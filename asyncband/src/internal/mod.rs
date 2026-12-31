@@ -21,6 +21,7 @@ use std::task::Waker;
 #[cfg(any(
     feature = "barrier",
     feature = "broadcast",
+    feature = "cancellation",
     feature = "completion",
     feature = "event",
     feature = "gate",
@@ -64,6 +65,7 @@ pub mod grant_waiter;
     feature = "barrier",
     feature = "blocking",
     feature = "broadcast",
+    feature = "cancellation",
     feature = "completion",
     feature = "event",
     feature = "gate",
@@ -166,6 +168,7 @@ pub mod waitlist;
 #[cfg(any(
     feature = "barrier",
     feature = "broadcast",
+    feature = "cancellation",
     feature = "completion",
     feature = "event",
     feature = "gate",
@@ -193,6 +196,7 @@ pub mod waker_batch;
 #[cfg(any(
     feature = "barrier",
     feature = "broadcast",
+    feature = "cancellation",
     feature = "completion",
     feature = "event",
     feature = "gate",
