@@ -23,15 +23,28 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+* Remove the `shutdown` feature and module. Use `latch::Latch` and `waitgroup::WaitGroup` to signal shutdown and wait for participating tasks to finish, or `gate::DrainGate` instead of `WaitGroup` when concurrent work admission must close atomically before draining.
+
+### New features
+
+* Add the opt-in `gate` feature with `gate::DrainGate`, `gate::GateGuard`, and `gate::OwnedGateGuard` to close work admission atomically and wait asynchronously until all in-flight guards have been dropped.
+
 ### Improvements
 
 * Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
 
 ### Performance improvements
 
+* Shrink the futures returned by `pool::bounded::Pool::get` and `pool::unbounded::Pool::get`, especially for large pooled objects.
 * Shrink the futures returned by `mpmc::BoundedSender::{reserve, send}`, `mpmc::UnboundedReceiver::recv`, and `spmc::{BoundedReceiver, UnboundedReceiver}::recv`.
 
-## v0.9.0
+### Bug fixes
+
+* Avoid returning `Full` from `mpsc::BoundedSender::{try_send, try_reserve}` when multiple senders compete while capacity is still available.
+
+## v0.9.0 (2026-12-28)
 
 ### Breaking changes
 

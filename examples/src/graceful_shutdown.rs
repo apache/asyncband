@@ -15,66 +15,58 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Stop a service on Ctrl+C or an administrative request, wait for worker cleanup, and abort the
-//! worker if the shutdown deadline expires.
+//! Stop a sampler on Ctrl+C or at the end of its sampling window. Let the current batch finish,
+//! then abort and reap the worker if it exceeds the grace period.
 
 use std::error::Error;
 use std::time::Duration;
 
-use asyncband::shutdown;
-use asyncband::shutdown::ShutdownGuard;
-use tokio::sync::oneshot;
+use asyncband::oneshot;
+use tokio::time;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let (shutdown, guard) = shutdown::new();
-    let worker = tokio::spawn(run_worker(guard));
+    let (request, stop) = oneshot::channel();
+    let mut worker = tokio::spawn(sample(stop));
 
-    // A real service can give this sender to an administrative endpoint.
-    let (_admin_shutdown_tx, admin_shutdown_rx) = oneshot::channel::<()>();
-    let reason = tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            result?;
-            "Ctrl+C"
-        }
-        result = admin_shutdown_rx => {
-            result?;
-            "an administrative request"
-        }
-    };
-    println!("received {reason}; starting graceful shutdown");
-
-    // Request explicitly before the cancellable timeout. Even if the timeout branch wins before
-    // `shutdown` is polled, workers are guaranteed to observe the request.
-    shutdown.request_shutdown();
-    let completed = tokio::select! {
-        _ = shutdown => true,
-        _ = tokio::time::sleep(Duration::from_secs(30)) => false,
+    let signal = tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal,
+        _ = time::sleep(Duration::from_secs(3)) => Ok(()),
     };
 
-    if !completed {
-        eprintln!("graceful shutdown timed out; aborting the worker");
-        worker.abort();
-    }
-
-    match worker.await {
-        Ok(()) => {}
-        Err(error) if !completed && error.is_cancelled() => {}
+    // Issue the request before starting the deadline. Borrow the handle so a timeout
+    // leaves us able to abort the task and observe its final outcome.
+    let _ = request.send(());
+    let result = match time::timeout(Duration::from_secs(1), &mut worker).await {
+        Ok(result) => result,
+        Err(_) => {
+            worker.abort();
+            worker.await
+        }
+    };
+    match result {
+        Ok(batches) => println!("finished {batches} batches"),
+        Err(error) if error.is_cancelled() => eprintln!("sampler exceeded its grace period"),
         Err(error) => return Err(error.into()),
     }
-
+    signal?;
     Ok(())
 }
 
-async fn run_worker(guard: ShutdownGuard) {
+async fn sample(stop: oneshot::Receiver<()>) -> usize {
+    let mut stop = stop.into_future();
+    let mut ticks = time::interval(Duration::from_millis(500));
+    let mut batches = 0;
     loop {
         tokio::select! {
-            _ = guard.shutdown_requested() => break,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                println!("worker completed another unit of work");
-            }
+            biased;
+            _ = &mut stop => return batches,
+            _ = ticks.tick() => {}
         }
-    }
 
-    println!("worker cleanup complete");
+        // The stop request takes effect between batches. Only the deadline can interrupt a write.
+        time::sleep(Duration::from_millis(100)).await;
+        batches += 1;
+        println!("wrote batch {batches}");
+    }
 }

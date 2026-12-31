@@ -18,6 +18,7 @@
 use std::future::Future;
 use std::future::IntoFuture;
 use std::hint::black_box;
+use std::pin::Pin;
 use std::pin::pin;
 
 use asyncband::barrier;
@@ -25,10 +26,10 @@ use asyncband::completion;
 use asyncband::condvar::Condvar;
 use asyncband::event::AutoResetEvent;
 use asyncband::event::ManualResetEvent;
+use asyncband::gate::DrainGate;
 use asyncband::latch::Latch;
 use asyncband::mutex::Mutex;
 use asyncband::phaser::Phaser;
-use asyncband::shutdown;
 use asyncband::waitgroup::WaitGroup;
 use benchmarks::harness::Runner;
 use benchmarks::implementations;
@@ -167,6 +168,23 @@ pub fn register(runner: &mut Runner) {
             });
         }),
     );
+
+    runner.local("gate/drain-4-observers", 3_400_000, |bencher| {
+        let mut cx = bench_context();
+        bencher.bench_local(|| {
+            let gate = DrainGate::new();
+            let guard = gate.enter().expect("new gate should be open");
+            let mut observers = [gate.wait(), gate.wait(), gate.wait(), gate.wait()];
+            for observer in &mut observers {
+                poll_pending(Pin::new(observer), &mut cx);
+            }
+            gate.close();
+            drop(guard);
+            for observer in &mut observers {
+                poll_pinned_ready(Pin::new(observer), &mut cx);
+            }
+        });
+    });
 
     runner.local("latch/countdown-4-waiters", 3_300_000, |bencher| {
         let mut cx = bench_context();
@@ -315,32 +333,4 @@ pub fn register(runner: &mut Runner) {
             drop(runtime);
         }),
     );
-
-    runner.local("shutdown/signal-and-join-4", 2_300_000, |bencher| {
-        let mut cx = bench_context();
-        bencher.bench_local(|| {
-            let (shutdown, g0) = shutdown::new();
-            let g1 = g0.clone();
-            let g2 = g0.clone();
-            let g3 = g0.clone();
-            {
-                let [f0, f1, f2, f3] = [
-                    g0.shutdown_requested(),
-                    g1.shutdown_requested(),
-                    g2.shutdown_requested(),
-                    g3.shutdown_requested(),
-                ];
-                let mut watchers = [pin!(f0), pin!(f1), pin!(f2), pin!(f3)];
-                for watcher in &mut watchers {
-                    poll_pending(watcher.as_mut(), &mut cx);
-                }
-                shutdown.request_shutdown();
-                for watcher in &mut watchers {
-                    poll_pinned_ready(watcher.as_mut(), &mut cx);
-                }
-            }
-            drop((g0, g1, g2, g3));
-            poll_ready(shutdown, &mut cx);
-        });
-    });
 }

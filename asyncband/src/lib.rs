@@ -65,10 +65,10 @@
 //! |                      | [`Barrier`](barrier::Barrier)                  | `barrier`      | Synchronize a fixed number of participants at a reusable rendezvous.                                          |
 //! |                      | [`ManualResetEvent`](event::ManualResetEvent)  | `event`        | Signal current and future waits until explicitly reset.                                                       |
 //! |                      | [`AutoResetEvent`](event::AutoResetEvent)      | `event`        | Retain one signal and release one waiter per consumed signal.                                                 |
+//! |                      | [`DrainGate`](gate::DrainGate)                 | `gate`         | Close admission atomically and wait until all in-flight guards are dropped.                                   |
 //! |                      | [`Latch`](latch::Latch)                        | `latch`        | Wait until a fixed one-way countdown reaches zero.                                                            |
 //! |                      | [`Phaser`](phaser::Phaser)                     | `phaser`       | Coordinate repeated phases with a dynamic participant set.                                                    |
 //! |                      | [`WaitGroup`](waitgroup::WaitGroup)            | `waitgroup`    | Dynamically register participants and wait until all have completed.                                          |
-//! |                      | [`Shutdown`](shutdown::Shutdown)               | `shutdown`     | Request shutdown and wait until all completion guards are dropped.                                            |
 //! | Work coalescing      | [`Once`](once::Once)                           | `once`         | Complete one asynchronous initialization; cancelled or panicked attempts may be retried.                      |
 //! |                      | [`OnceCell`](once::OnceCell)                   | `once-cell`    | Store one value from an access-time initializer; failed, cancelled, or panicked attempts may be retried.      |
 //! |                      | [`LazyCell`](once::LazyCell)                   | `lazy-cell`    | Initialize one value with a stored function and resume the same in-flight future after caller cancellation.   |
@@ -137,6 +137,8 @@ pub mod completion;
 pub mod condvar;
 #[cfg(feature = "event")]
 pub mod event;
+#[cfg(feature = "gate")]
+pub mod gate;
 #[cfg(feature = "latch")]
 pub mod latch;
 #[cfg(feature = "mpmc")]
@@ -162,8 +164,6 @@ pub mod pool;
 pub mod rwlock;
 #[cfg(feature = "semaphore")]
 pub mod semaphore;
-#[cfg(feature = "shutdown")]
-pub mod shutdown;
 #[cfg(feature = "singleflight")]
 pub mod singleflight;
 #[cfg(feature = "spmc")]

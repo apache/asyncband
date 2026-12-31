@@ -150,13 +150,20 @@ impl<T, M> PoolCore<T, M> {
 impl<T, M: ManageObject<Object = T>> PoolCore<T, M> {
     pub async fn acquire(&self) -> Result<ObjectState<T>, M::Error> {
         loop {
-            match self.pop() {
-                None => return self.create_active().await,
-                Some(state) => {
-                    if let Some(ready) = UnreadyObject::new(self, state).recycle().await {
-                        return Ok(ready);
-                    }
+            let Some(state) = self.pop() else {
+                return self.create_active().await;
+            };
+            let mut unready = UnreadyObject::new(self, state);
+            // INVARIANT: `unready.state` is `Some` until the `take` below.
+            let ObjectState { o, status } = unready.state.as_mut().unwrap();
+            let result = self.manager.is_recyclable(o, status).await;
+            let mut state = unready.state.take().unwrap();
+            match result {
+                Ok(()) => {
+                    state.status.mark_recycled();
+                    return Ok(state);
                 }
+                Err(_) => self.detach_object(&mut state.o),
             }
         }
     }
@@ -205,8 +212,8 @@ impl<T, M: ManageObject<Object = T>> PoolCore<T, M> {
 
 /// Owns an idle object while `ManageObject::is_recyclable` runs during `Pool::get`.
 ///
-/// Completing `recycle` takes ownership to either mark the object recycled or detach it on
-/// rejection; dropping the in-flight future applies [`RecycleCancelledStrategy`].
+/// Once the check completes, `PoolCore::acquire` takes the object out to either mark it recycled or
+/// detach it on rejection. Dropping this guard before then applies [`RecycleCancelledStrategy`].
 struct UnreadyObject<'a, T, M: ManageObject<Object = T>> {
     state: Option<ObjectState<T>>,
     core: &'a PoolCore<T, M>,
@@ -233,29 +240,6 @@ impl<'a, T, M: ManageObject<Object = T>> UnreadyObject<'a, T, M> {
         Self {
             state: Some(state),
             core,
-        }
-    }
-
-    #[inline]
-    async fn recycle(mut self) -> Option<ObjectState<T>> {
-        let result = {
-            // INVARIANT: `state` remains `Some` until `is_recyclable` finishes or `self` drops.
-            let state = self.state.as_mut().unwrap();
-            self.core
-                .manager
-                .is_recyclable(&mut state.o, &state.status)
-                .await
-        };
-        let mut state = self.state.take().unwrap();
-        match result {
-            Ok(()) => {
-                state.status.mark_recycled();
-                Some(state)
-            }
-            Err(_) => {
-                self.core.detach_object(&mut state.o);
-                None
-            }
         }
     }
 }
