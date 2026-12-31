@@ -227,12 +227,12 @@ impl<T> Shared<T> {
         }
     }
 
-    pub async fn reserve(&self) -> Result<(), SendError<()>> {
+    pub fn reserve(&self) -> impl Future<Output = Result<(), SendError<()>>> {
         let mut reserve = Reserve {
             shared: self,
             registered: false,
         };
-        poll_fn(|cx| reserve.poll(cx)).await
+        poll_fn(move |cx| reserve.poll(cx))
     }
 
     pub fn send_reserved(&self, value: T) -> Result<(), SendError<T>> {
@@ -262,12 +262,12 @@ impl<T> Shared<T> {
         Ok(value)
     }
 
-    pub async fn recv(&self) -> Result<T, RecvError> {
+    pub fn recv(&self) -> impl Future<Output = Result<T, RecvError>> {
         let mut recv = Recv {
             shared: self,
             waiter: None,
         };
-        poll_fn(|cx| recv.poll(cx)).await
+        poll_fn(move |cx| recv.poll(cx))
     }
 }
 

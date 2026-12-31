@@ -38,6 +38,7 @@ All significant changes to this project will be documented in this file.
 ### Performance improvements
 
 * Shrink the futures returned by `pool::bounded::Pool::get` and `pool::unbounded::Pool::get`, especially for large pooled objects.
+* Shrink the futures returned by `mpmc::BoundedSender::{reserve, send}`, `mpmc::UnboundedReceiver::recv`, and `spmc::{BoundedReceiver, UnboundedReceiver}::recv`.
 
 ### Bug fixes
 
