@@ -29,11 +29,11 @@ keywords = [
   "coordination",
   "runtime-agnostic",
 ]
+readme = "README.md"
 
 edition.workspace = true
 homepage.workspace = true
 license.workspace = true
-readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 

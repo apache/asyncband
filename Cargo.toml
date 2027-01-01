@@ -23,7 +23,6 @@ resolver = "3"
 edition = "2024"
 homepage = "https://asyncband.apache.org"
 license = "Apache-2.0"
-readme = "README.md"
 repository = "https://github.com/apache/asyncband"
 rust-version = "1.86.0"
 

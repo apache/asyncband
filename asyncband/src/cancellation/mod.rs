@@ -299,6 +299,7 @@ impl Node {
 
         let mut inner = parent.inner.lock();
         if parent.cancelled.load(Ordering::Relaxed) {
+            drop(inner);
             return Arc::new(Node::new(true, None));
         }
         Arc::new_cyclic(|child| {
@@ -350,7 +351,10 @@ impl Node {
                 if !waiters.is_empty() {
                     wake.push(waiters);
                 }
-                pending.extend(children.into_iter().filter_map(|child| child.upgrade()));
+                if !children.is_empty() {
+                    pending.reserve(children.len());
+                    pending.extend(children.into_iter().filter_map(|child| child.upgrade()));
+                }
             }
         }
         drop(inner);
