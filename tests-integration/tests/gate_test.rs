@@ -96,19 +96,18 @@ fn cancellation_releases_only_the_cancelled_registrations() {
     let guard = gate.enter().unwrap();
     gate.close();
     let (waker, wakes) = WakeCounter::new();
-    let baseline = Arc::strong_count(&wakes);
     let mut survivor = gate.wait();
     let mut borrowed = gate.wait();
     let mut owned = gate.clone().wait_owned();
     assert!(poll_with(Pin::new(&mut survivor), &waker).is_pending());
     assert!(poll_with(Pin::new(&mut borrowed), &waker).is_pending());
     assert!(poll_with(Pin::new(&mut owned), &waker).is_pending());
-    assert_eq!(Arc::strong_count(&wakes), baseline + 3);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 4);
     assert_eq!(Arc::strong_count(&gate), 2);
 
     drop(borrowed);
     drop(owned);
-    assert_eq!(Arc::strong_count(&wakes), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 2);
     assert_eq!(Arc::strong_count(&gate), 1);
     assert!(gate.is_closed());
     assert_eq!(gate.in_flight(), 1);
@@ -210,7 +209,6 @@ async fn final_drop_races_registration_and_cancellation() {
     gate.close();
     let start = Arc::new(Barrier::new(3));
     let (cancel_waker, cancelled) = WakeCounter::new();
-    let baseline = Arc::strong_count(&cancelled);
     let mut cancel = gate.clone().wait_owned();
     assert!(poll_with(Pin::new(&mut cancel), &cancel_waker).is_pending());
     let cancellation = tokio::spawn({
@@ -230,13 +228,12 @@ async fn final_drop_races_registration_and_cancellation() {
 
     let mut wait = gate.wait();
     let (waker, wakes) = WakeCounter::new();
-    let registered = Arc::strong_count(&wakes);
     start.wait().await;
     let pending = poll_with(Pin::new(&mut wait), &waker).is_pending();
     release.await.unwrap();
     cancellation.await.unwrap();
     assert_eq!(wakes.count(), usize::from(pending));
-    assert_eq!(Arc::strong_count(&wakes), registered);
-    assert_eq!(Arc::strong_count(&cancelled), baseline);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 1);
+    assert_eq!(WakeCounter::live_wakers(&cancelled), 1);
     assert!(poll_once(Pin::new(&mut wait)).is_ready());
 }

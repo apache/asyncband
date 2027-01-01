@@ -95,15 +95,14 @@ async fn owned_wait_can_move_to_another_task() {
 fn cancelling_an_owned_wait_releases_its_waker_and_latch_handle() {
     let latch = Arc::new(Latch::new(1));
     let (waker, tracker) = WakeCounter::new();
-    let baseline = Arc::strong_count(&tracker);
     let mut wait = Box::pin(latch.clone().wait_owned());
 
     assert!(poll_with(wait.as_mut(), &waker).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 2);
     assert_eq!(Arc::strong_count(&latch), 2);
 
     drop(wait);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 1);
     assert_eq!(Arc::strong_count(&latch), 1);
 
     latch.count_down();
@@ -142,14 +141,13 @@ fn polling_with_a_new_waker_replaces_the_registration() {
     let latch = Latch::new(1);
     let (first_waker, first_wakes) = WakeCounter::new();
     let (second_waker, second_wakes) = WakeCounter::new();
-    let baseline = Arc::strong_count(&first_wakes);
     let mut wait = pin!(latch.wait());
 
     assert!(poll_with(wait.as_mut(), &first_waker).is_pending());
-    assert_eq!(Arc::strong_count(&first_wakes), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&first_wakes), 2);
 
     assert!(poll_with(wait.as_mut(), &second_waker).is_pending());
-    assert_eq!(Arc::strong_count(&first_wakes), baseline);
+    assert_eq!(WakeCounter::live_wakers(&first_wakes), 1);
 
     latch.count_down();
     assert_eq!(first_wakes.count(), 0);

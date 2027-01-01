@@ -27,7 +27,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
+#[cfg(not(miri))]
 use std::time::Duration;
+#[cfg(not(miri))]
 use std::time::Instant;
 
 pub struct DropProbe<T> {
@@ -73,6 +75,9 @@ pub fn spin_until<F>(label: &str, mut f: F)
 where
     F: FnMut() -> bool,
 {
+    #[cfg(miri)]
+    let _ = label;
+    #[cfg(not(miri))]
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut spins = 0usize;
 
@@ -81,6 +86,7 @@ where
             break;
         }
 
+        #[cfg(not(miri))]
         assert!(Instant::now() < deadline, "timed out waiting for {label}");
 
         if spins % 64 == 0 {

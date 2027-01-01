@@ -43,13 +43,7 @@ impl CommandBench {
 
 fn make_bench_cmd(no_run: bool, args: &[String]) -> process::Command {
     let mut cmd = find_command("cargo");
-    cmd.args([
-        "bench",
-        "--workspace",
-        "--all-features",
-        "--bench",
-        "benchmarks",
-    ]);
+    cmd.args(["bench", "--package", "benchmarks", "--bench", "benchmarks"]);
     if no_run {
         cmd.arg("--no-run");
     }

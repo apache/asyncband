@@ -223,13 +223,13 @@ fn waker_replacement_and_cancellation_release_registrations() {
     let mut wait = Box::pin(event.wait());
     for _ in 0..2 {
         assert!(poll_with(wait.as_mut(), &first_waker).is_pending());
-        assert_eq!(Arc::strong_count(&first), 3);
+        assert_eq!(WakeCounter::live_wakers(&first), 2);
     }
     assert!(poll_with(wait.as_mut(), &second_waker).is_pending());
-    assert_eq!(Arc::strong_count(&first), 2);
-    assert_eq!(Arc::strong_count(&second), 3);
+    assert_eq!(WakeCounter::live_wakers(&first), 1);
+    assert_eq!(WakeCounter::live_wakers(&second), 2);
     drop(wait);
-    assert_eq!(Arc::strong_count(&second), 2);
+    assert_eq!(WakeCounter::live_wakers(&second), 1);
     event.set();
     assert_eq!(first.count(), 0);
     assert_eq!(second.count(), 0);

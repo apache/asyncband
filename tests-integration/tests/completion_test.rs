@@ -149,15 +149,14 @@ fn cancelling_a_wait_releases_only_its_waker() {
     let (completer, completion) = completion::new();
     let (cancelled_waker, cancelled_tracker) = WakeCounter::new();
     let (waiting_waker, waiting_tracker) = WakeCounter::new();
-    let baseline = Arc::strong_count(&cancelled_tracker);
     let mut cancelled = Box::pin(completion.wait());
     let mut waiting = pin!(completion.wait());
 
     assert!(poll_with(cancelled.as_mut(), &cancelled_waker).is_pending());
     assert!(poll_with(waiting.as_mut(), &waiting_waker).is_pending());
-    assert_eq!(Arc::strong_count(&cancelled_tracker), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&cancelled_tracker), 2);
     drop(cancelled);
-    assert_eq!(Arc::strong_count(&cancelled_tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&cancelled_tracker), 1);
 
     completer.complete(7).unwrap();
     assert_eq!(cancelled_tracker.count(), 0);
@@ -187,15 +186,14 @@ fn cancelling_after_wake_does_not_consume_the_shared_result() {
 fn cancelling_after_abandonment_does_not_retain_the_waker() {
     let (completer, completion) = completion::new::<usize>();
     let (waker, tracker) = WakeCounter::new();
-    let baseline = Arc::strong_count(&tracker);
     let mut wait = Box::pin(completion.wait());
 
     assert!(poll_with(wait.as_mut(), &waker).is_pending());
     drop(completer);
     assert_eq!(tracker.count(), 1);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 1);
     drop(wait);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 1);
     assert!(FutureExt::block_on(completion.wait()).is_err());
 }
 

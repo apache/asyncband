@@ -122,14 +122,13 @@ fn polling_with_a_new_waker_replaces_the_registration() {
     let barrier = Barrier::new(2);
     let (first_waker, first_wakes) = WakeCounter::new();
     let (second_waker, second_wakes) = WakeCounter::new();
-    let baseline = Arc::strong_count(&first_wakes);
     let mut follower = pin!(barrier.wait());
 
     assert!(poll_with(follower.as_mut(), &first_waker).is_pending());
-    assert_eq!(Arc::strong_count(&first_wakes), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&first_wakes), 2);
 
     assert!(poll_with(follower.as_mut(), &second_waker).is_pending());
-    assert_eq!(Arc::strong_count(&first_wakes), baseline);
+    assert_eq!(WakeCounter::live_wakers(&first_wakes), 1);
 
     assert!(expect_ready(poll_once(pin!(barrier.wait()))).is_leader());
     assert_eq!(first_wakes.count(), 0);

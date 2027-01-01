@@ -636,7 +636,7 @@ pub fn register(runner: &mut Runner) {
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
             let runtime = multi_thread(WORKERS);
             bencher.bench_local(|| {
-                let (tx, rx) = M::bounded::<usize>(64);
+                let (tx, rx) = M::bounded::<usize>(BOUNDED_CAPACITY);
                 run_queue_batch(
                     &runtime,
                     BATCH_MESSAGES,
@@ -655,7 +655,7 @@ pub fn register(runner: &mut Runner) {
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
             let runtime = current_thread();
             bencher.bench_local(|| {
-                let (tx, rx) = M::bounded::<usize>(64);
+                let (tx, rx) = M::bounded::<usize>(BOUNDED_CAPACITY);
                 run_queue_batch(
                     &runtime,
                     BATCH_MESSAGES,
@@ -694,7 +694,7 @@ pub fn register(runner: &mut Runner) {
         implementations!([Asyncband, Tokio, AsyncChannel, Flume], |M, bencher| {
             let runtime = multi_thread(WORKERS);
             bencher.bench_local(|| {
-                let (tx, rx) = M::bounded::<usize>(64);
+                let (tx, rx) = M::bounded::<usize>(BOUNDED_CAPACITY);
                 let senders = vec![tx.clone(), tx.clone(), tx.clone(), tx];
                 run_queue_batch(
                     &runtime,
