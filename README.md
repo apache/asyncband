@@ -63,7 +63,7 @@ Public paths stay direct—such as `asyncband::mutex`, `asyncband::pool`, and `a
 
 ## Examples
 
-The [`examples`](examples) crate includes runnable coordination and shutdown recipes.
+The [`examples`](examples) folder includes runnable asynchronous recipes.
 
 - [Stop a worker between batches](examples/src/graceful_shutdown.rs) or [cancel a blocked request on disconnect](examples/src/cancel_request.rs).
 - [Stop straggler shard scans early or cascade a service shutdown](examples/src/query_fanout.rs).
