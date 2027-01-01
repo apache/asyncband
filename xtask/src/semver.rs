@@ -170,14 +170,13 @@ fn classify_release_type(baseline: &Version, release: &Version) -> SemverRelease
         } else {
             SemverReleaseType::Minor
         }
-    } else if baseline.patch != release.patch {
+    } else {
+        // This covers patch bumps and prerelease advances within the same major.minor.patch.
         match (release.major, release.minor) {
             (0, 0) => SemverReleaseType::Major,
             (0, _) => SemverReleaseType::Minor,
             _ => SemverReleaseType::Patch,
         }
-    } else {
-        SemverReleaseType::Major
     }
 }
 
@@ -209,8 +208,16 @@ mod tests {
     fn classify_release_types_with_cargo_pre_one_semantics() {
         let cases = [
             ("0.0.1", "0.0.2", SemverReleaseType::Major),
+            ("0.0.1-rc.1", "0.0.1-rc.2", SemverReleaseType::Major),
+            ("0.0.1-rc.1", "0.0.1", SemverReleaseType::Major),
             ("0.6.5", "0.6.6", SemverReleaseType::Minor),
             ("0.6.5", "0.7.0", SemverReleaseType::Major),
+            ("0.9.0-rc.1", "0.9.0-rc.2", SemverReleaseType::Minor),
+            ("0.9.0-rc.1", "0.9.0", SemverReleaseType::Minor),
+            ("0.9.0", "0.9.1-rc.1", SemverReleaseType::Minor),
+            ("0.9.0", "0.10.0-rc.1", SemverReleaseType::Major),
+            ("1.2.3-rc.1", "1.2.3-rc.2", SemverReleaseType::Patch),
+            ("1.2.3-rc.1", "1.2.3", SemverReleaseType::Patch),
             ("1.2.3", "1.2.4", SemverReleaseType::Patch),
             ("1.2.3", "1.3.0", SemverReleaseType::Minor),
             ("1.2.3", "2.0.0", SemverReleaseType::Major),
