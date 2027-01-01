@@ -48,6 +48,8 @@ mod tests;
 
 /// Creates a new broadcast channel that retains at most `capacity` messages.
 ///
+/// The channel preallocates storage for `capacity` retained messages.
+///
 /// Every accepted value stays readable by every receiver that was active when it was accepted.
 /// While at least one receiver is active, once retained messages and held [`Permit`]s fill
 /// `capacity`, [`BoundedSender::send`] waits and [`BoundedSender::try_send`] reports
@@ -63,7 +65,7 @@ mod tests;
 ///
 /// # Panics
 ///
-/// Panics if `capacity` is zero.
+/// Panics if `capacity` is zero or the message buffer exceeds the allocation size limit.
 ///
 /// # Examples
 ///
