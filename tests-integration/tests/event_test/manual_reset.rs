@@ -73,14 +73,13 @@ fn polling_with_a_new_waker_replaces_the_registration() {
     let event = ManualResetEvent::new();
     let (first_waker, first) = WakeCounter::new();
     let (second_waker, second) = WakeCounter::new();
-    let baseline = Arc::strong_count(&first);
     let mut wait = pin!(event.wait());
 
     assert!(poll_with(wait.as_mut(), &first_waker).is_pending());
-    assert_eq!(Arc::strong_count(&first), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&first), 2);
 
     assert!(poll_with(wait.as_mut(), &second_waker).is_pending());
-    assert_eq!(Arc::strong_count(&first), baseline);
+    assert_eq!(WakeCounter::live_wakers(&first), 1);
 
     event.set();
     assert_eq!(first.count(), 0);
@@ -248,14 +247,13 @@ fn repeated_set_is_coalesced() {
 fn cancelling_a_waiter_releases_its_waker() {
     let event = ManualResetEvent::new();
     let (waker, tracker) = WakeCounter::new();
-    let baseline = Arc::strong_count(&tracker);
     let mut wait = Box::pin(event.wait());
 
     assert!(poll_with(wait.as_mut(), &waker).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 2);
 
     drop(wait);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 1);
     event.set();
     assert_eq!(tracker.count(), 0);
 }
@@ -264,14 +262,13 @@ fn cancelling_a_waiter_releases_its_waker() {
 fn cancelling_an_owned_waiter_releases_its_waker_and_event_handle() {
     let event = Arc::new(ManualResetEvent::new());
     let (waker, tracker) = WakeCounter::new();
-    let baseline = Arc::strong_count(&tracker);
     let mut wait = Box::pin(event.clone().wait_owned());
 
     assert!(poll_with(wait.as_mut(), &waker).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 2);
 
     drop(wait);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 1);
     assert_eq!(Arc::strong_count(&event), 1);
 
     event.set();

@@ -144,7 +144,6 @@ fn verify_receiver_drop_and_cancellation<S: MpscSender>() {
     let (replacement_waker, replacement_wakes) = WakeCounter::new();
     let (second_waker, second_wakes) = WakeCounter::new();
     let (dropped_after_close_waker, dropped_after_close_wakes) = WakeCounter::new();
-    let cancelled_baseline = Arc::strong_count(&cancelled_wakes);
     {
         let mut cancelled = tx.disconnected();
         let mut wait_a = tx.disconnected();
@@ -156,15 +155,15 @@ fn verify_receiver_drop_and_cancellation<S: MpscSender>() {
         assert!(poll_with(Pin::new(&mut wait_c), &dropped_after_close_waker).is_pending());
 
         drop(cancelled);
-        assert_eq!(Arc::strong_count(&cancelled_wakes), cancelled_baseline);
+        assert_eq!(WakeCounter::live_wakers(&cancelled_wakes), 1);
 
         // Cancelling a disconnect wait leaves the live channel usable.
         tx.send_now(20).unwrap();
         assert_eq!(S::recv_now(&mut rx), Some(20));
 
-        let first_baseline = Arc::strong_count(&first_wakes);
+        assert_eq!(WakeCounter::live_wakers(&first_wakes), 2);
         assert!(poll_with(Pin::new(&mut wait_a), &replacement_waker).is_pending());
-        assert_eq!(Arc::strong_count(&first_wakes), first_baseline - 1);
+        assert_eq!(WakeCounter::live_wakers(&first_wakes), 1);
 
         drop(rx);
         assert_eq!(cancelled_wakes.count() + first_wakes.count(), 0);

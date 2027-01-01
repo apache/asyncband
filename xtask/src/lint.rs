@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::env;
 use std::process;
 
 use clap::Parser;
@@ -54,7 +55,6 @@ fn make_clippy_cmd(fix: bool) -> process::Command {
     cmd.args([
         "+nightly",
         "clippy",
-        "--tests",
         "--all-features",
         "--all-targets",
         "--workspace",
@@ -69,7 +69,9 @@ fn make_clippy_cmd(fix: bool) -> process::Command {
 
 fn make_doc_cmd() -> process::Command {
     let mut cmd = find_command("cargo");
-    cmd.env("RUSTDOCFLAGS", "-D warnings --cfg docsrs");
+    let mut flags = env::var_os("RUSTDOCFLAGS").unwrap_or_default();
+    flags.push(" -D warnings --cfg docsrs");
+    cmd.env("RUSTDOCFLAGS", flags);
     cmd.args([
         "+nightly",
         "doc",

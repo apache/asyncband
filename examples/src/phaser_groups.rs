@@ -171,7 +171,6 @@ async fn run_groups(fail_one_worker: bool) -> Result<(), Box<dyn Error + Send + 
     for round in 1..=ROUNDS {
         if let Err(error) = coordinator.wait().await {
             // After the root is closed, group drivers close their local phasers.
-            root.close();
             let mut failures = 0;
             for task in tasks {
                 let error = task.await.expect("group task panicked").unwrap_err();

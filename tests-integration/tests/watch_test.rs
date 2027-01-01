@@ -229,13 +229,12 @@ fn send_replace_returns_previous_and_publishes_without_receivers() {
 fn cancelling_changed_releases_its_waker_without_consuming() {
     let (tx, mut rx) = watch::channel(0);
     let (waker, tracker) = WakeCounter::new();
-    let baseline = Arc::strong_count(&tracker);
     let mut changed = Box::pin(rx.changed());
 
     assert!(poll_with(changed.as_mut(), &waker).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 2);
     drop(changed);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 1);
 
     tx.send(1).unwrap();
     assert_eq!(tracker.count(), 0);

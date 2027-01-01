@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::env;
 use std::path::Path;
 use std::process;
 
@@ -45,6 +46,7 @@ fn asyncband_features() -> Vec<String> {
     let manifest = Path::new(env!("CARGO_WORKSPACE_DIR")).join("Cargo.toml");
     let Metadata { packages, .. } = MetadataCommand::new()
         .manifest_path(manifest)
+        .no_deps()
         .exec()
         .expect("failed to get cargo metadata");
     let package = packages
@@ -63,7 +65,9 @@ fn asyncband_features() -> Vec<String> {
 
 fn make_check_cmd(features: &[String]) -> process::Command {
     let mut cmd = find_command("cargo");
-    cmd.env("RUSTFLAGS", "-Dwarnings");
+    let mut flags = env::var_os("RUSTFLAGS").unwrap_or_default();
+    flags.push(" -Dwarnings");
+    cmd.env("RUSTFLAGS", flags);
     cmd.args([
         "+nightly",
         "check",

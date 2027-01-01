@@ -78,7 +78,7 @@ impl BroadcastPeer for AsyncbandBounded {
 
     #[inline]
     fn try_recv(rx: &mut Self::Rx) -> usize {
-        *rx.try_recv().unwrap()
+        *black_box(rx.try_recv().unwrap())
     }
 
     async fn send_range(tx: Self::Tx, start: usize, end: usize) {
@@ -90,7 +90,7 @@ impl BroadcastPeer for AsyncbandBounded {
     async fn recv_exact(mut rx: Self::Rx, count: usize) -> usize {
         let mut sum = 0usize;
         for _ in 0..count {
-            sum = sum.wrapping_add(*rx.recv().await.unwrap());
+            sum = sum.wrapping_add(*black_box(rx.recv().await.unwrap()));
         }
         sum
     }
@@ -124,7 +124,7 @@ impl BroadcastPeer for AsyncbandUnbounded {
 
     #[inline]
     fn try_recv(rx: &mut Self::Rx) -> usize {
-        *rx.try_recv().unwrap()
+        *black_box(rx.try_recv().unwrap())
     }
 
     async fn send_range(tx: Self::Tx, start: usize, end: usize) {
@@ -136,7 +136,7 @@ impl BroadcastPeer for AsyncbandUnbounded {
     async fn recv_exact(mut rx: Self::Rx, count: usize) -> usize {
         let mut sum = 0usize;
         for _ in 0..count {
-            sum = sum.wrapping_add(*rx.recv().await.unwrap());
+            sum = sum.wrapping_add(*black_box(rx.recv().await.unwrap()));
         }
         sum
     }
@@ -417,7 +417,7 @@ pub fn register(runner: &mut Runner) {
         implementations!([AsyncbandBounded, AsyncBroadcast], |B, bencher| {
             let runtime = multi_thread(WORKERS);
             bencher.bench_local(|| {
-                let (tx, r0) = B::channel(64);
+                let (tx, r0) = B::channel(BOUNDED_CAPACITY);
                 let receivers = vec![r0, B::subscribe(&tx), B::subscribe(&tx), B::subscribe(&tx)];
                 run_broadcast_batch(
                     &runtime,

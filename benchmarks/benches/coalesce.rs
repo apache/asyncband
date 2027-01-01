@@ -97,7 +97,7 @@ impl OnceCellBench for Asyncband {
         cell: &'a Self::Cell,
         open: &'a Cell<bool>,
     ) -> impl Future<Output = &'a usize> + 'a {
-        cell.get_or_init(async move || GatedValue { open, value: 1 }.await)
+        cell.get_or_init(move || GatedValue { open, value: 1 })
     }
 
     fn get_or_init_ready(cell: &Self::Cell) -> impl Future<Output = &usize> + '_ {
@@ -243,12 +243,9 @@ pub fn register(runner: &mut Runner) {
         bencher.bench_local(|| {
             let open = Cell::new(false);
             let [f0, f1, f2, f3] = array::from_fn(|_| {
-                map.compute(0, async || {
-                    GatedValue {
-                        open: &open,
-                        value: 1,
-                    }
-                    .await
+                map.compute(0, || GatedValue {
+                    open: &open,
+                    value: 1,
                 })
             });
             let mut waiters = [pin!(f0), pin!(f1), pin!(f2), pin!(f3)];
@@ -270,12 +267,9 @@ pub fn register(runner: &mut Runner) {
         bencher.bench_local(|| {
             let open = Cell::new(false);
             let [f0, f1, f2, f3] = array::from_fn(|_| {
-                group.work(0, async || {
-                    GatedValue {
-                        open: &open,
-                        value: 1,
-                    }
-                    .await
+                group.work(0, || GatedValue {
+                    open: &open,
+                    value: 1,
                 })
             });
             let mut waiters = [pin!(f0), pin!(f1), pin!(f2), pin!(f3)];

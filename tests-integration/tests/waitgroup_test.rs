@@ -265,7 +265,7 @@ fn final_worker_and_cancelled_observer_release_their_registration() {
         drop(wait);
     });
     assert!(wakes.count() <= 1);
-    assert_eq!(Arc::strong_count(&wakes), 1);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 0);
 }
 
 #[test]

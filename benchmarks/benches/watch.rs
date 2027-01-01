@@ -111,7 +111,7 @@ impl WatchPeer for Tokio {
     #[inline]
     async fn recv(rx: &mut Self::Rx) -> usize {
         rx.changed().await.unwrap();
-        *rx.borrow_and_update()
+        *rx.borrow()
     }
 }
 

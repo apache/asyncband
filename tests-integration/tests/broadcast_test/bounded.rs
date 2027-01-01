@@ -543,14 +543,13 @@ fn cancelled_recv_releases_its_waker() {
     let (tx, mut rx) = bounded(4);
 
     let (waker, tracker) = WakeCounter::new();
-    let baseline = Arc::strong_count(&tracker);
 
     let mut recv = Box::pin(rx.recv());
     assert!(poll_with(recv.as_mut(), &waker).is_pending());
-    assert_eq!(Arc::strong_count(&tracker), baseline + 1);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 2);
 
     drop(recv);
-    assert_eq!(Arc::strong_count(&tracker), baseline);
+    assert_eq!(WakeCounter::live_wakers(&tracker), 1);
 
     tx.try_send(1).unwrap();
     assert_eq!(tracker.count(), 0);
