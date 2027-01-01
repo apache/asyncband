@@ -90,8 +90,13 @@ pub mod grant_waiter;
 #[allow(dead_code)]
 pub mod mutex;
 
-#[cfg(any(feature = "once-cell", feature = "once-map", feature = "singleflight"))]
-// Keyed primitives use only a subset of the shared cell operations.
+#[cfg(any(
+    feature = "lazy-cell",
+    feature = "once-cell",
+    feature = "once-map",
+    feature = "singleflight",
+))]
+// LazyCell, OnceCell, and keyed primitives use different subsets of the shared cell operations.
 #[allow(dead_code)]
 pub mod once_cell;
 
@@ -132,17 +137,6 @@ pub mod segmented_queue;
 // permit accounting. Single-primitive builds leave part of this API unused.
 #[allow(dead_code)]
 pub mod semaphore;
-
-#[cfg(any(
-    feature = "lazy-cell",
-    feature = "once-cell",
-    feature = "once-map",
-    feature = "singleflight",
-))]
-// `LazyCell` and `OnceCell` use different subsets of `ValueCell`, so single-feature builds leave
-// some operations in the shared implementation unused.
-#[allow(dead_code)]
-pub mod value_cell;
 
 #[cfg(any(
     feature = "broadcast",

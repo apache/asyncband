@@ -20,45 +20,70 @@
 // The Tokio-derived portions remain licensed under the MIT License.
 // Asyncband substantially changed the synchronization model: exclusive initialization and
 // completion notification are delegated to Asyncband's own OnceState rather than a closed
-// semaphore, the cell can be emptied and initialized again, and value storage is delegated to
-// Asyncband's own ValueCell shared with LazyCell.
+// semaphore, the cell can be emptied and initialized again, and the value is stored inline
+// alongside OnceState.
 // Upstream source:
 // https://github.com/tokio-rs/tokio/blob/3911cb8523f190142f61c64b66881c07c0d3e7be/tokio/src/sync/once_cell.rs
 
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+
 use crate::internal::once_state::InitGuard;
 use crate::internal::once_state::OnceState;
-use crate::internal::value_cell::ValueCell;
 
 pub struct OnceCell<T> {
-    value: ValueCell<T>,
+    value: UnsafeCell<MaybeUninit<T>>,
     state: OnceState,
 }
+
+// SAFETY: Moving the cell transfers ownership of any stored `T`.
+unsafe impl<T: Send> Send for OnceCell<T> {}
+
+// SAFETY: `OnceState` grants one writer exclusive access and publishes its write to readers.
+// Initialization can transfer `T` across threads, and readers can share `&T` concurrently.
+unsafe impl<T: Send + Sync> Sync for OnceCell<T> {}
 
 impl<T> OnceCell<T> {
     pub const fn new() -> Self {
         Self {
-            value: ValueCell::empty(),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
             state: OnceState::new(false),
         }
     }
 
     pub const fn from_value(value: T) -> Self {
         Self {
-            value: ValueCell::with_value(value),
+            value: UnsafeCell::new(MaybeUninit::new(value)),
             state: OnceState::new(true),
         }
     }
 
     pub fn initialized(&self) -> bool {
-        self.value.is_published()
+        self.state.is_completed()
+    }
+
+    pub fn state(&self) -> &OnceState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut OnceState {
+        &mut self.state
     }
 
     pub fn get(&self) -> Option<&T> {
-        self.value.get()
+        if !self.state.is_completed() {
+            return None;
+        }
+        // SAFETY: The Acquire load observed publication, and only exclusive access can clear it.
+        Some(unsafe { (*self.value.get()).assume_init_ref() })
     }
 
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        self.value.get_mut()
+        if !self.state.is_completed_mut() {
+            return None;
+        }
+        // SAFETY: Completion guarantees a stored value and `&mut self` gives exclusive access.
+        Some(unsafe { self.value.get_mut().assume_init_mut() })
     }
 
     pub async fn wait(&self) -> &T {
@@ -83,20 +108,17 @@ impl<T> OnceCell<T> {
         };
 
         let value = init().await?;
-        Ok(self.set_value(value, guard))
+        // SAFETY: The guard was acquired from this cell and still owns its empty slot.
+        Ok(unsafe { self.set_value(value, guard) })
     }
 
     pub async fn get_mut_or_try_init<E, F>(&mut self, init: F) -> Result<&mut T, E>
     where
         F: AsyncFnOnce() -> Result<T, E>,
     {
-        // Check the flag before borrowing so the fallback branch can call `set_value_mut`.
-        if self.value.has_value_mut() {
-            debug_assert!(self.state.is_completed());
-            return Ok(self
-                .value
-                .get_mut()
-                .expect("OnceCell initialized value missing"));
+        if self.state.is_completed_mut() {
+            // SAFETY: Completion guarantees a stored value and `&mut self` gives exclusive access.
+            return Ok(unsafe { self.value.get_mut().assume_init_mut() });
         }
 
         self.state.reset_mut();
@@ -110,7 +132,8 @@ impl<T> OnceCell<T> {
         }
 
         match self.state.acquire_init().await {
-            Some(guard) => Ok(self.set_value(value, guard)),
+            // SAFETY: The guard grants exclusive access to this cell's empty slot.
+            Some(guard) => Ok(unsafe { self.set_value(value, guard) }),
             None => Err((
                 self.get().expect("completed OnceCell must contain a value"),
                 value,
@@ -125,7 +148,8 @@ impl<T> OnceCell<T> {
 
         match self.state.acquire_init().await {
             Some(guard) => {
-                self.set_value(value, guard);
+                // SAFETY: The guard grants exclusive access to this cell's empty slot.
+                unsafe { self.set_value(value, guard) };
                 Ok(())
             }
             None => {
@@ -135,27 +159,42 @@ impl<T> OnceCell<T> {
         }
     }
 
-    pub fn into_inner(self) -> Option<T> {
-        self.value.into_inner()
+    pub fn into_inner(mut self) -> Option<T> {
+        self.take()
     }
 
     pub fn take(&mut self) -> Option<T> {
+        if !self.state.is_completed_mut() {
+            return None;
+        }
         self.state.reset_mut();
-        self.value.take()
+        // SAFETY: The slot held a value and resetting the state prevents a second drop.
+        Some(unsafe { self.value.get_mut().assume_init_read() })
     }
 
-    fn set_value(&self, value: T, guard: InitGuard<'_>) -> &T {
-        // SAFETY: `guard` holds exclusive initialization ownership and no value was published
-        // before this attempt began. Publishing before `guard.complete()` ensures woken callers
-        // observe the stored value.
-        let published = unsafe { self.value.publish(value) };
+    /// # Safety
+    ///
+    /// The cell must be empty and `guard` must come from `self.state.acquire_init()`.
+    pub unsafe fn set_value(&self, value: T, guard: InitGuard<'_>) -> &T {
+        // SAFETY: `guard` gives exclusive access to the empty slot until completion publishes it.
+        unsafe { self.value.get().cast::<T>().write(value) };
         guard.complete();
-        published
+        // SAFETY: The initialized value stays immutable for the lifetime of this shared borrow.
+        unsafe { (*self.value.get()).assume_init_ref() }
     }
 
-    fn set_value_mut(&mut self, value: T) -> &mut T {
-        let stored = self.value.init_mut(value);
+    pub fn set_value_mut(&mut self, value: T) -> &mut T {
+        let stored = self.value.get_mut().write(value);
         self.state.complete_mut();
         stored
+    }
+}
+
+impl<T> Drop for OnceCell<T> {
+    fn drop(&mut self) {
+        if self.state.is_completed_mut() {
+            // SAFETY: Only a completed cell still owns an initialized value.
+            unsafe { self.value.get_mut().assume_init_drop() };
+        }
     }
 }

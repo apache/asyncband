@@ -20,8 +20,8 @@
 // The Tokio-derived portions remain licensed under the MIT License.
 // Asyncband substantially changed the synchronization model: exclusive initialization and
 // completion notification are delegated to Asyncband's own OnceState rather than a closed
-// semaphore, the cell can be emptied and initialized again, and value storage is delegated to
-// Asyncband's own ValueCell shared with LazyCell.
+// semaphore, the cell can be emptied and initialized again, and the value is stored inline
+// alongside OnceState.
 // Upstream source:
 // https://github.com/tokio-rs/tokio/blob/3911cb8523f190142f61c64b66881c07c0d3e7be/tokio/src/sync/once_cell.rs
 
