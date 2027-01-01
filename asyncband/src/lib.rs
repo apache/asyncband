@@ -31,7 +31,7 @@
 //! Enable the APIs your application needs:
 //!
 //! ```toml
-//! asyncband = { version = "0.9", features = ["mutex"] }
+//! asyncband = { version = "0.10", features = ["mutex"] }
 //! ```
 //!
 //! Then use the selected APIs directly:
