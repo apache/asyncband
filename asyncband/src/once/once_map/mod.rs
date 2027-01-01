@@ -31,6 +31,10 @@ use crate::internal::coalesce::EntryTable;
 /// [`remove`](Self::remove) and [`discard`](Self::discard) let new callers start fresh work for
 /// the same key while earlier callers finish independently.
 ///
+/// Writes made by the winning computation before it returns happen-before any caller observes
+/// its value through [`compute`](Self::compute), [`try_compute`](Self::try_compute),
+/// [`get`](Self::get), or [`remove`](Self::remove).
+///
 /// Only the caller that ran the computation receives the error from `try_compute`.
 /// To cache both `Ok` and `Err`, use [`compute`](Self::compute) on a `OnceMap<K, Result<T, E>>`.
 ///
@@ -111,6 +115,9 @@ where
     /// cached until removed. Removing an in-flight entry detaches it: existing callers still
     /// receive its result, but that result is not cached in the map.
     ///
+    /// Writes made by the winning computation before it returns happen-before this call
+    /// observes its value.
+    ///
     /// # Cancellation
     ///
     /// Joining an in-flight entry drops the duplicate `key` before waiting. Dropping a waiting call
@@ -148,6 +155,9 @@ where
     /// key share an active computation and receive clones of its successful result. Values are
     /// cached until removed. Removing an in-flight entry detaches it: existing callers still
     /// receive its result, but that result is not cached in the map.
+    ///
+    /// Writes made by the winning computation before it returns happen-before this call
+    /// observes its value.
     ///
     /// # Errors
     ///
@@ -209,12 +219,11 @@ where
         drop(self.table.remove(key));
     }
 
-    /// Evicts `key` from the map and returns its stored value if computation had completed.
+    /// Evicts `key` and returns the stored value if the computation completed before eviction.
     ///
-    /// Moves the value out without cloning when no other caller still holds a reference to the
-    /// evicted entry. Otherwise, returns a clone of the completed value.
+    /// The value may be returned without cloning if no other caller still holds the entry.
     ///
-    /// Returns [`None`] when `key` is absent or its computation is still in flight. Detaching an
+    /// Returns [`None`] if `key` is absent or still in flight at eviction. Detaching an
     /// in-flight entry leaves callers that already joined that attempt unaffected while preventing
     /// its result from being stored in the map. Use [`discard`](Self::discard) to evict an entry
     /// without returning or cloning its value.
@@ -227,6 +236,6 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.table.remove(key)?.into_value()
+        self.table.remove_ready(key)?.into_value()
     }
 }

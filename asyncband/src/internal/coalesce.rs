@@ -202,6 +202,22 @@ where
             .cloned()
     }
 
+    pub fn remove_ready<Q>(&self, key: &Q) -> Option<Arc<Entry<K, V>>>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let hash = self.hasher.hash_one(key);
+        let mut entries = self.entries.lock();
+        let occupied = entries
+            .find_entry(hash, |entry| entry.key.borrow() == key)
+            .ok()?;
+        let (entry, _) = occupied.remove();
+        let ready = entry.cell.initialized();
+        drop(entries);
+        if ready { Some(entry) } else { None }
+    }
+
     pub fn remove<Q>(&self, key: &Q) -> Option<Arc<Entry<K, V>>>
     where
         K: Borrow<Q>,
@@ -301,6 +317,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::future::pending;
     use std::hash::BuildHasherDefault;
     use std::hash::Hasher;
@@ -377,6 +394,38 @@ mod tests {
         let lookup = table.find_ready(&1);
         assert!(lookup.is_none());
         drop(guard);
+        assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn remove_ready_drops_pending_key_outside_lock_and_returns_completed_entry() {
+        let table = Rc::new(EntryTable::<_, _, RandomState>::from_populated_iter([(
+            KeyWithDrop {
+                key: "ready",
+                on_drop: None,
+            },
+            42,
+        )]));
+        let dropped = Rc::new(Cell::new(false));
+        let on_drop = {
+            let table = Rc::clone(&table);
+            let dropped = Rc::clone(&dropped);
+            move || {
+                assert_eq!(table.len(), 1);
+                dropped.set(true);
+            }
+        };
+        let guard = table.get_or_insert(KeyWithDrop {
+            key: "pending",
+            on_drop: Some(Box::new(on_drop)),
+        });
+        // Leave the table as the sole owner without triggering guard cleanup.
+        drop(guard.into_entry());
+        assert!(table.remove_ready("pending").is_none());
+        assert!(dropped.get());
+
+        let entry = table.remove_ready("ready").unwrap();
+        assert_eq!(entry.cell.get(), Some(&42));
         assert_eq!(table.len(), 0);
     }
 

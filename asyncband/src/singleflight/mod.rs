@@ -44,6 +44,10 @@ use crate::internal::coalesce::EntryTable;
 /// Different keys run independently. A group neither caches completed results nor limits overall
 /// concurrency.
 ///
+/// Writes made by the winning computation before it returns happen-before any caller on
+/// the same flight observes its result. Update external caches inside `func` before returning
+/// so later flights can see the updates.
+///
 /// # Deadlocks
 ///
 /// Key comparisons and [`Borrow::borrow`] run while the group is locked. They must not reenter
@@ -97,8 +101,9 @@ where
 
     /// Returns the shared computation's value for `key`.
     ///
-    /// Moves the value out without cloning when no other caller still holds a reference to the
-    /// completed entry. Otherwise, returns a clone of the completed value.
+    /// The value may be returned without cloning if no other caller still holds the entry.
+    /// Writes made by the winning computation before it returns happen-before this call
+    /// observes its result.
     ///
     /// Callers that join the same in-flight entry share its successful result. Once `func`
     /// completes successfully, the entry is removed so later calls can start new work.
@@ -162,8 +167,9 @@ where
 
     /// Returns the shared computation's value for `key`.
     ///
-    /// Moves the value out without cloning when no other caller still holds a reference to the
-    /// completed entry. Otherwise, returns a clone of the completed value.
+    /// The value may be returned without cloning if no other caller still holds the entry.
+    /// Writes made by the winning computation before it returns happen-before this call
+    /// observes its result.
     ///
     /// Callers that join the same in-flight entry share its successful result. Once `func`
     /// completes successfully, the entry is removed so later calls can start new work.
