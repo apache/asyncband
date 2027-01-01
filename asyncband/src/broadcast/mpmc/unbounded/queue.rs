@@ -499,11 +499,12 @@ impl<T> DrainGuard<'_, T> {
     }
 
     #[inline(always)]
-    fn reclaim_slot(shared: &Shared<T>, slot: &MsgSlot<T>) -> Option<Arc<T>> {
-        let mut slot_state = slot.state.load(Ordering::Acquire);
-        if slot_state == 0 {
-            slot_state = shared.wait_for_inflight_slot(slot);
-        }
+    fn reclaim_slot(slot: &MsgSlot<T>) -> Option<Arc<T>> {
+        let slot_state = slot.state.load(Ordering::Acquire);
+        assert_ne!(
+            slot_state, 0,
+            "unread slot must be published before receiver removal"
+        );
         // SAFETY: `slot_state` is non-zero and loaded with `Acquire`, and this dropped
         // receiver owned one unread share of `slot`.
         unsafe { slot.reclaim_unread(slot_state) }
@@ -516,7 +517,7 @@ impl<T> DrainGuard<'_, T> {
             let start = self.cursor as usize;
             let stop = inline_end as usize;
             for slot in &shared.first_slots[start..stop] {
-                let msg = Self::reclaim_slot(shared, slot);
+                let msg = Self::reclaim_slot(slot);
                 // Advance before dropping the payload so unwinding resumes at the next unread slot.
                 self.cursor += 1;
                 if let Some(msg) = msg {
@@ -543,7 +544,7 @@ impl<T> DrainGuard<'_, T> {
             let start = (self.cursor - seg.base) as usize;
             let stop = (self.end - seg.base).min(SEG_CAP as u64) as usize;
             for slot in &seg.slots[start..stop] {
-                let msg = Self::reclaim_slot(shared, slot);
+                let msg = Self::reclaim_slot(slot);
                 self.cursor += 1;
                 if let Some(msg) = msg {
                     self.reclaimed += 1;
@@ -1110,7 +1111,7 @@ impl<T> Shared<T> {
             // A single inline slot leaves no cleanup to resume if its payload unwinds.
             if end <= INLINE_CAP as u64 && cursor + 1 == end {
                 let slot = &self.first_slots[cursor as usize];
-                if let Some(msg) = DrainGuard::reclaim_slot(self, slot) {
+                if let Some(msg) = DrainGuard::reclaim_slot(slot) {
                     self.reclaimed.fetch_add(1, Ordering::Release);
                     drop(msg);
                 }

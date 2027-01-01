@@ -234,10 +234,9 @@ impl<M: ManageObject> Pool<M> {
             let reservation = {
                 let slots = self.core.slots.lock();
                 let idle_count = slots.idle_count();
-                // Idle objects occupy pool slots without holding permits. Keep `idle_count`
-                // stable while reserving capacity and serialize replenishments; concurrent
-                // checkouts already hold a permit before inspecting the idle queue or creating an
-                // object.
+                // Idle objects occupy pool slots without holding permits. Holding `slots` keeps
+                // `idle_count` stable while we check capacity and reserve one permit. After we
+                // unlock, replenishers and checkouts can create objects concurrently.
                 if idle_count >= target_idle
                     || self.permits.available_permits() <= idle_count
                     || !self.permits.try_acquire(1)
