@@ -64,25 +64,44 @@ impl<K, V, S> fmt::Debug for Group<K, V, S> {
     }
 }
 
-impl<K, V, S> Default for Group<K, V, S>
-where
-    K: Eq + Hash,
-    V: Clone,
-    S: BuildHasher + Default,
-{
+impl<K, V, S: Default> Default for Group<K, V, S> {
     fn default() -> Self {
         Self::with_hasher(S::default())
     }
 }
 
-impl<K, V> Group<K, V, RandomState>
-where
-    K: Eq + Hash,
-    V: Clone,
-{
+impl<K, V> Group<K, V, RandomState> {
     /// Creates a new [`Group`] with the default hasher.
     pub fn new() -> Self {
         Self::with_hasher(RandomState::new())
+    }
+}
+
+impl<K, V, S> Group<K, V, S> {
+    /// Creates a new [`Group`] with the given hasher.
+    pub const fn with_hasher(hasher: S) -> Self {
+        Self {
+            table: EntryTable::with_hasher(hasher),
+        }
+    }
+}
+
+impl<K, V, S> Group<K, V, S>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+{
+    /// Detaches any in-flight entry for `key` from the group.
+    ///
+    /// Callers that already joined the detached entry continue waiting for its outcome, while later
+    /// calls to [`work`](Self::work) or [`try_work`](Self::try_work) for an equivalent key start a
+    /// separate entry immediately. Has no effect if `key` has no active entry.
+    pub fn forget<Q>(&self, key: &Q)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        drop(self.table.remove(key));
     }
 }
 
@@ -92,13 +111,6 @@ where
     V: Clone,
     S: BuildHasher,
 {
-    /// Creates a new [`Group`] with the given hasher.
-    pub const fn with_hasher(hasher: S) -> Self {
-        Self {
-            table: EntryTable::with_hasher(hasher),
-        }
-    }
-
     /// Returns the shared computation's value for `key`.
     ///
     /// The value may be returned without cloning if no other caller still holds the entry.
@@ -242,18 +254,5 @@ where
             .into_entry()
             .into_value()
             .expect("completed singleflight entry must contain a value"))
-    }
-
-    /// Detaches any in-flight entry for `key` from the group.
-    ///
-    /// Callers that already joined the detached entry continue waiting for its outcome, while later
-    /// calls to [`work`](Self::work) or [`try_work`](Self::try_work) for an equivalent key start a
-    /// separate entry immediately. Has no effect if `key` has no active entry.
-    pub fn forget<Q>(&self, key: &Q)
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        drop(self.table.remove(key));
     }
 }
