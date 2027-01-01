@@ -44,6 +44,7 @@ All significant changes to this project will be documented in this file.
 ### Bug fixes
 
 * Drop a panicked `once::LazyCell` initialization future immediately when poisoning the cell instead of retaining it until the cell itself is dropped.
+* Ensure `once::OnceMap::remove` returns `None` when detaching an in-flight computation even if that attempt completes concurrently.
 * Avoid returning `Full` from `mpsc::BoundedSender::{try_send, try_reserve}` when multiple senders compete while capacity is still available.
 
 ## v0.9.0 (2026-12-28)
