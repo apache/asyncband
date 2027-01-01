@@ -23,6 +23,7 @@ use std::future::ready;
 use std::marker::PhantomPinned;
 use std::mem;
 use std::panic::AssertUnwindSafe;
+use std::panic::UnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::Pin;
 use std::pin::pin;
@@ -42,6 +43,7 @@ use tests_integration::assert_completes_without_deadlock;
 use tests_integration::expect_ready;
 use tests_integration::poll_once;
 use tests_integration::poll_with;
+use tests_integration::waker_on_wake;
 use tokio::sync::Notify;
 
 struct DropPanic;
@@ -188,6 +190,19 @@ fn ready_on_second_poll() -> impl Future<Output = u32> {
 }
 
 #[test]
+fn shared_force_is_unwind_safe_and_releases_initializer_borrows() {
+    fn run<F: Future + UnwindSafe>(future: F) -> F::Output {
+        expect_ready(poll_once(pin!(future)))
+    }
+
+    let input = String::from("ready");
+    let lazy = LazyCell::new(|| poll_fn(|_| Poll::Ready(input.len())));
+    assert_eq!(*run(LazyCell::force(&lazy)), input.len());
+    assert_eq!(*run(LazyCell::force_pin(Pin::new(&lazy))), input.len());
+    drop(input);
+}
+
+#[test]
 fn unrelated_unwind_does_not_poison_pending_attempt() {
     let lazy = LazyCell::new(ready_on_second_poll);
     let mut force = Box::pin(LazyCell::force(&lazy));
@@ -257,6 +272,52 @@ fn initializer_poll_panic_permanently_poisons_cell() {
     assert_panics_on_poll(LazyCell::force(&lazy));
     assert_panics_on_poll(LazyCell::force_mut(&mut lazy));
     assert_eq!(attempts.get(), 1);
+}
+
+#[test]
+fn panicked_attempt_drops_during_unwind_before_waking_waiters() {
+    struct Resource(Arc<AtomicBool>);
+
+    impl Drop for Resource {
+        fn drop(&mut self) {
+            self.0.store(thread::panicking(), Ordering::Release);
+        }
+    }
+
+    fn attempt(resource: Resource) -> impl Future<Output = ()> {
+        let mut started = false;
+        poll_fn(move |_| {
+            let _ = &resource;
+            if started {
+                panic!("attempt panic");
+            }
+            started = true;
+            Poll::Pending
+        })
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let lazy = pin!(LazyCell::from_future(attempt(Resource(dropped.clone()))));
+    let mut leader = pin!(LazyCell::force_pin(lazy.as_ref()));
+    assert!(poll_once(leader.as_mut()).is_pending());
+
+    let dropped_at_wake = Arc::new(AtomicBool::new(false));
+    let waker = waker_on_wake({
+        let dropped_at_wake = dropped_at_wake.clone();
+        move || dropped_at_wake.store(dropped.load(Ordering::Acquire), Ordering::Release)
+    });
+    let mut waiter = pin!(LazyCell::force_pin(lazy.as_ref()));
+    assert!(poll_with(waiter.as_mut(), &waker).is_pending());
+    assert_panics_on_poll(leader.as_mut());
+    assert!(dropped_at_wake.load(Ordering::Acquire));
+    assert_panics_on_poll(waiter.as_mut());
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut lazy = pin!(LazyCell::from_future(attempt(Resource(dropped.clone()))));
+    let mut leader = pin!(LazyCell::force_pin_mut(lazy.as_mut()));
+    assert!(poll_once(leader.as_mut()).is_pending());
+    assert_panics_on_poll(leader.as_mut());
+    assert!(dropped.load(Ordering::Acquire));
 }
 
 #[test]

@@ -19,7 +19,7 @@
 //!
 //! Unlike a fixed-permit semaphore, this state machine separates exclusive initializer selection
 //! from completion notification: an aborted attempt hands leadership to at most one queued
-//! candidate in FIFO order, while successful completion broadcasts to every waiting candidate and
+//! candidate in FIFO order, while completion or poisoning broadcasts to every waiting candidate and
 //! observer at once.
 
 use std::future::Future;
@@ -43,10 +43,16 @@ const UNINIT: u8 = 0;
 const RUNNING: u8 = 1 << 0;
 const HAS_WAITERS: u8 = 1 << 1;
 const COMPLETE: u8 = 1 << 2;
+const POISONED: u8 = 1 << 3;
 const MAX_RETAINED_OVERFLOW_CAPACITY: usize = 8;
 
+#[inline]
+fn is_terminal(state: u8) -> bool {
+    state & (COMPLETE | POISONED) != 0
+}
+
 enum TryBegin {
-    Completed,
+    Terminal,
     Leading,
     Contended,
 }
@@ -264,6 +270,26 @@ impl OnceState {
     }
 
     #[inline]
+    pub fn is_completed_mut(&mut self) -> bool {
+        *self.state.get_mut() == COMPLETE
+    }
+
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.state.load(Ordering::Acquire) == POISONED
+    }
+
+    #[inline]
+    pub fn is_poisoned_mut(&mut self) -> bool {
+        *self.state.get_mut() == POISONED
+    }
+
+    #[inline]
+    fn is_terminal(&self) -> bool {
+        is_terminal(self.state.load(Ordering::Acquire))
+    }
+
+    #[inline]
     pub fn complete_mut(&mut self) {
         debug_assert_eq!(
             *self.state.get_mut() & HAS_WAITERS,
@@ -271,6 +297,16 @@ impl OnceState {
             "exclusive initialization must reset queued waiters before completing"
         );
         *self.state.get_mut() = COMPLETE;
+    }
+
+    #[inline]
+    pub fn poison_mut(&mut self) {
+        debug_assert_eq!(
+            *self.state.get_mut() & HAS_WAITERS,
+            0,
+            "exclusive initialization must reset queued waiters before poisoning"
+        );
+        *self.state.get_mut() = POISONED;
     }
 
     #[inline]
@@ -299,8 +335,8 @@ impl OnceState {
     fn try_begin_init(&self) -> TryBegin {
         let mut s = self.state.load(Ordering::Acquire);
         loop {
-            if s == COMPLETE {
-                return TryBegin::Completed;
+            if is_terminal(s) {
+                return TryBegin::Terminal;
             }
             if s & RUNNING != 0 {
                 return TryBegin::Contended;
@@ -318,23 +354,24 @@ impl OnceState {
     }
 
     #[inline]
-    fn complete_init(&self) {
+    fn finish_init(&self, terminal: u8) {
+        debug_assert!(is_terminal(terminal));
         if self
             .state
-            .compare_exchange(RUNNING, COMPLETE, Ordering::Release, Ordering::Relaxed)
+            .compare_exchange(RUNNING, terminal, Ordering::Release, Ordering::Relaxed)
             .is_ok()
         {
             return;
         }
 
-        self.complete_init_slow();
+        self.finish_init_slow(terminal);
     }
 
     #[cold]
-    fn complete_init_slow(&self) {
+    fn finish_init_slow(&self, terminal: u8) {
         let mut waiters = self.waiters.lock();
         let drained = mem::take(&mut *waiters);
-        self.state.store(COMPLETE, Ordering::Release);
+        self.state.store(terminal, Ordering::Release);
         drop(waiters);
         drained.wake_all();
     }
@@ -380,8 +417,8 @@ impl OnceState {
     fn reclaim_if_unused(&self, waiters: &mut Waiters) -> Option<Box<OverflowWaiters>> {
         let (all_empty, retired_overflow) = waiters.reclaim_unused();
         if all_empty {
-            // COMPLETE never sets HAS_WAITERS. While the bit is set, complete_init and
-            // abort_init need this lock to reach COMPLETE or UNINIT. A relaxed RMW
+            // Terminal states never set HAS_WAITERS. While the bit is set, finish_init and
+            // abort_init need this lock to reach a terminal state or UNINIT. A relaxed RMW
             // preserves any concurrent acquisition of RUNNING.
             self.state.fetch_and(!HAS_WAITERS, Ordering::Relaxed);
         }
@@ -398,7 +435,14 @@ impl InitGuard<'_> {
     pub fn complete(self) {
         let once = self.once;
         mem::forget(self);
-        once.complete_init();
+        once.finish_init(COMPLETE);
+    }
+
+    #[inline]
+    pub fn poison(self) {
+        let once = self.once;
+        mem::forget(self);
+        once.finish_init(POISONED);
     }
 }
 
@@ -435,11 +479,11 @@ impl<'a> Future for AcquireInit<'a> {
         let once = this.once;
         let guard = match this.phase {
             AcquirePhase::New => match once.try_begin_init() {
-                TryBegin::Completed => None,
+                TryBegin::Terminal => None,
                 TryBegin::Leading => Some(InitGuard { once }),
                 TryBegin::Contended => ready!(this.poll_contended(cx)),
             },
-            AcquirePhase::Registered(_) if once.is_completed() => None,
+            AcquirePhase::Registered(_) if once.is_terminal() => None,
             AcquirePhase::Registered(key) => ready!(this.poll_registered(key, cx)),
             AcquirePhase::Done => panic!("Once initialization polled after completion"),
         };
@@ -455,7 +499,7 @@ impl<'a> AcquireInit<'a> {
         let mut waiters = once.waiters.lock();
         let mut s = once.state.load(Ordering::Acquire);
         loop {
-            if s == COMPLETE {
+            if is_terminal(s) {
                 return Poll::Ready(None);
             }
             if s & RUNNING == 0 {
@@ -499,7 +543,7 @@ impl<'a> AcquireInit<'a> {
     ) -> Poll<Option<InitGuard<'a>>> {
         let once = self.once;
         let mut waiters = once.waiters.lock();
-        if once.is_completed() {
+        if once.is_terminal() {
             return Poll::Ready(None);
         }
 
@@ -524,7 +568,7 @@ impl<'a> AcquireInit<'a> {
     fn drop_registered(&self, key: WaiterKey<WaiterId>) {
         let once = self.once;
         let mut waiters = once.waiters.lock();
-        if once.is_completed() {
+        if once.is_terminal() {
             return;
         }
 
@@ -548,7 +592,7 @@ impl Drop for AcquireInit<'_> {
         let AcquirePhase::Registered(key) = self.phase else {
             return;
         };
-        if !self.once.is_completed() {
+        if !self.once.is_terminal() {
             self.drop_registered(key);
         }
     }
@@ -565,7 +609,7 @@ impl Future for OnceWait<'_> {
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        if this.once.is_completed() {
+        if this.once.is_terminal() {
             this.key = None;
             return Poll::Ready(());
         }
@@ -579,7 +623,7 @@ impl OnceWait<'_> {
         let Self { once, key } = self;
         let mut waiters = once.waiters.lock();
         if let Some(k) = key {
-            if once.is_completed() {
+            if once.is_terminal() {
                 *key = None;
                 return Poll::Ready(());
             }
@@ -592,7 +636,7 @@ impl OnceWait<'_> {
 
         let mut s = once.state.load(Ordering::Acquire);
         while s & HAS_WAITERS == 0 {
-            if s == COMPLETE {
+            if is_terminal(s) {
                 return Poll::Ready(());
             }
             match once.state.compare_exchange_weak(
@@ -615,7 +659,7 @@ impl OnceWait<'_> {
     fn drop_registered(&self, key: WaiterKey<WakerToken>) {
         let once = self.once;
         let mut waiters = once.waiters.lock();
-        if once.is_completed() {
+        if once.is_terminal() {
             return;
         }
 
@@ -633,7 +677,7 @@ impl Drop for OnceWait<'_> {
         let Some(key) = self.key.take() else {
             return;
         };
-        if !self.once.is_completed() {
+        if !self.once.is_terminal() {
             self.drop_registered(key);
         }
     }

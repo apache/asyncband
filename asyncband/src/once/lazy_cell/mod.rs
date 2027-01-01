@@ -26,14 +26,12 @@ use std::mem;
 use std::panic::RefUnwindSafe;
 use std::panic::UnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
+use crate::internal::once_cell::OnceCell;
 use crate::internal::once_state::InitGuard;
 use crate::internal::once_state::OnceState;
-use crate::internal::value_cell::ValueCell;
 
 /// A thread-safe value initialized by a stored asynchronous function on first access.
 ///
@@ -116,15 +114,13 @@ use crate::internal::value_cell::ValueCell;
 /// # }
 /// ```
 pub struct LazyCell<T, Fut, F = fn() -> Fut> {
-    value: ValueCell<T>,
+    cell: OnceCell<T>,
     state: UnsafeCell<State<F, Fut>>,
-    once: OnceState,
-    poisoned: AtomicBool,
 }
 
-// SAFETY: Shared references read `T` only after `ValueCell::publish` and access `state` only while
-// holding exclusive leadership from `OnceState`. Moving or resuming `F` and `Fut` across threads
-// requires `Send`, while concurrent `&T` access requires `T: Send + Sync`.
+// SAFETY: `OnceState` grants exclusive access to `state` and publishes `T` before shared reads.
+// Moving or resuming `F` and `Fut` across threads requires `Send`, while concurrent `&T` access
+// requires `T: Send + Sync`.
 unsafe impl<T: Send + Sync, Fut: Send, F: Send> Sync for LazyCell<T, Fut, F> {}
 
 // Keep mutually exclusive phases in an enum so an inline future shares storage with its
@@ -173,10 +169,8 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
         Fut: Future<Output = T>,
     {
         Self {
-            value: ValueCell::empty(),
+            cell: OnceCell::new(),
             state: UnsafeCell::new(State::Initializer(initializer)),
-            once: OnceState::new(false),
-            poisoned: AtomicBool::new(false),
         }
     }
 
@@ -186,7 +180,7 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
     /// when the cell is uninitialized, initializing, or poisoned.
     #[inline]
     pub fn get(this: &Self) -> Option<&T> {
-        this.value.get()
+        this.cell.get()
     }
 
     /// Returns an exclusive reference to the initialized value, if available.
@@ -195,12 +189,12 @@ impl<T, Fut, F> LazyCell<T, Fut, F> {
     /// or poisoned.
     #[inline]
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
-        this.value.get_mut()
+        this.cell.get_mut()
     }
 
     #[inline]
     fn assert_unpoisoned(&self) {
-        if self.poisoned.load(Ordering::Acquire) {
+        if self.cell.state().is_poisoned() {
             panic_poisoned();
         }
     }
@@ -334,7 +328,7 @@ where
         }
         this_ref.assert_unpoisoned();
 
-        let Some(guard) = this_ref.once.acquire_init().await else {
+        let Some(guard) = this_ref.cell.state().acquire_init().await else {
             if let Some(value) = Self::get(this_ref) {
                 return value;
             }
@@ -342,23 +336,33 @@ where
             unreachable!("completed LazyCell must contain a value or be poisoned");
         };
 
-        let attempt_guard = AttemptGuard {
-            guard: Some(guard),
-            poisoned: &this_ref.poisoned,
-        };
-        let value = poll_fn(|cx| {
-            // SAFETY: `attempt_guard` holds exclusive ownership of `this_ref.state`, and `this`
+        struct PoisonOnUnwind<'a, 'b>(&'a mut Option<InitGuard<'b>>);
+
+        impl Drop for PoisonOnUnwind<'_, '_> {
+            #[cold]
+            fn drop(&mut self) {
+                if let Some(guard) = self.0.take() {
+                    guard.poison();
+                }
+            }
+        }
+
+        // Arm poisoning only during a poll. Cancellation between polls hands off the attempt.
+        let mut guard = Some(guard);
+        let (value, guard) = poll_fn(move |cx| {
+            let poison = PoisonOnUnwind(&mut guard);
+            // SAFETY: `guard` holds exclusive ownership of `this_ref.state`, and `this`
             // remains pinned for the duration of the returned future.
             let state = unsafe { Pin::new_unchecked(&mut *this_ref.state.get()) };
-            poll_pinned_attempt(state, &this_ref.poisoned, cx)
+            let poll = poll_pinned_attempt(state, cx);
+            mem::forget(poison);
+            poll.map(|value| (value, guard.take()))
         })
         .await;
 
-        // SAFETY: `attempt_guard` still holds exclusive initialization ownership and no value has
-        // been published yet. Publishing before `complete()` ensures woken callers observe it.
-        let published = unsafe { this_ref.value.publish(value) };
-        attempt_guard.complete();
-        published
+        let guard = guard.expect("successful attempt must retain initialization ownership");
+        // SAFETY: The guard was acquired from this cell and still owns its empty slot.
+        unsafe { this_ref.cell.set_value(value, guard) }
     }
 
     /// Initializes the pinned cell if needed and returns mutable access to its value.
@@ -395,41 +399,47 @@ where
         // SAFETY: We do not move the structurally pinned future through this reference. The stored
         // value is not structurally pinned and may be accessed normally.
         let this: &'a mut Self = unsafe { Pin::get_unchecked_mut(this) };
-        if this.value.has_value_mut() {
-            debug_assert!(this.once.is_completed());
+        if this.cell.state_mut().is_completed_mut() {
             return this
-                .value
+                .cell
                 .get_mut()
-                .expect("LazyCell value missing while initialized");
+                .expect("completed LazyCell must contain a value");
         }
-        if *this.poisoned.get_mut() {
+        if this.cell.state_mut().is_poisoned_mut() {
             panic_poisoned();
         }
 
-        this.once.reset_mut();
+        struct PoisonOnUnwind<'a>(&'a mut OnceState);
+
+        impl Drop for PoisonOnUnwind<'_> {
+            #[cold]
+            fn drop(&mut self) {
+                self.0.poison_mut();
+            }
+        }
+
+        this.cell.state_mut().reset_mut();
         let value = poll_fn(|cx| {
+            let poison = PoisonOnUnwind(this.cell.state_mut());
             // SAFETY: Exclusive access to the pinned cell pins its state in place for this call.
             let state = unsafe { Pin::new_unchecked(this.state.get_mut()) };
-            poll_pinned_attempt(state, &this.poisoned, cx)
+            let poll = poll_pinned_attempt(state, cx);
+            mem::forget(poison);
+            poll
         })
         .await;
-        let stored = this.value.init_mut(value);
-        this.once.complete_mut();
-        stored
+        this.cell.set_value_mut(value)
     }
 }
 
 fn poll_pinned_attempt<T, F, Fut>(
     mut state: Pin<&mut State<F, Fut>>,
-    poisoned: &AtomicBool,
     cx: &mut Context<'_>,
 ) -> Poll<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = T>,
 {
-    // A panic during creation, polling, or destruction of the completed future poisons the cell.
-    let poison = PoisonOnUnwind(poisoned);
     // SAFETY: Inspect the discriminant without borrowing the whole suspended future as shared.
     // Only the initializer can be moved out, since the attempt is structurally pinned.
     let slot = unsafe { state.as_mut().get_unchecked_mut() };
@@ -440,18 +450,30 @@ where
         state.set(State::Attempt(initializer()));
     }
 
+    struct ClearAttemptOnUnwind<'a, F, Fut>(Pin<&'a mut State<F, Fut>>);
+
+    impl<F, Fut> Drop for ClearAttemptOnUnwind<'_, F, Fut> {
+        #[cold]
+        fn drop(&mut self) {
+            self.0.set(State::Empty);
+        }
+    }
+
+    // Drop a panicked attempt before the caller publishes poison and wakes waiters.
+    let mut clear_attempt = ClearAttemptOnUnwind(state.as_mut());
     // SAFETY: The attempt stays pinned across polls and is dropped in place by `Pin::set`.
     let attempt = unsafe {
-        let State::Attempt(attempt) = state.as_mut().get_unchecked_mut() else {
+        let State::Attempt(attempt) = clear_attempt.0.as_mut().get_unchecked_mut() else {
             unreachable!("uninitialized LazyCell must have an active attempt");
         };
         Pin::new_unchecked(attempt)
     };
     let poll = attempt.poll(cx);
+    // Disarm before dropping a completed future since its destructor may itself panic.
+    mem::forget(clear_attempt);
     if poll.is_ready() {
         state.set(State::Empty);
     }
-    mem::forget(poison);
     poll
 }
 
@@ -482,24 +504,20 @@ where
     /// before forcing it when `Fut` is not `Unpin`.
     pub const fn from_future(future: Fut) -> Self {
         Self {
-            value: ValueCell::empty(),
+            cell: OnceCell::new(),
             state: UnsafeCell::new(State::Attempt(future)),
-            once: OnceState::new(false),
-            poisoned: AtomicBool::new(false),
         }
     }
 }
 
 // A value constructor never creates or polls an attempt. `Pending<T>` supplies the required
-// `Future<Output = T>` shape without reserving another `T` beside the initialized `ValueCell`.
+// `Future<Output = T>` shape without reserving another `T` beside the stored value.
 impl<T> LazyCell<T, Pending<T>> {
     /// Creates a new `LazyCell` that already contains `value`.
     pub const fn from_value(value: T) -> Self {
         Self {
-            value: ValueCell::with_value(value),
+            cell: OnceCell::from_value(value),
             state: UnsafeCell::new(State::Empty),
-            once: OnceState::new(true),
-            poisoned: AtomicBool::new(false),
         }
     }
 }
@@ -522,42 +540,6 @@ impl<T: UnwindSafe, Fut: UnwindSafe, F: UnwindSafe> UnwindSafe for LazyCell<T, F
 impl<T: RefUnwindSafe + UnwindSafe, Fut: UnwindSafe, F: UnwindSafe> RefUnwindSafe
     for LazyCell<T, Fut, F>
 {
-}
-
-struct AttemptGuard<'a> {
-    guard: Option<InitGuard<'a>>,
-    poisoned: &'a AtomicBool,
-}
-
-impl AttemptGuard<'_> {
-    #[inline]
-    fn complete(mut self) {
-        if let Some(guard) = self.guard.take() {
-            guard.complete();
-        }
-    }
-}
-
-impl Drop for AttemptGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        if let Some(guard) = self.guard.take() {
-            if self.poisoned.load(Ordering::Acquire) {
-                // Poisoning is terminal: broadcast completion so every queued caller wakes at once
-                // and observes the poisoned state rather than stalling behind one successor.
-                guard.complete();
-            }
-        }
-    }
-}
-
-struct PoisonOnUnwind<'a>(&'a AtomicBool);
-
-impl Drop for PoisonOnUnwind<'_> {
-    #[cold]
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
 }
 
 #[cold]
