@@ -23,6 +23,8 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.10.0
+
 ### Breaking changes
 
 * Remove the `shutdown` feature and module. Use `cancellation::new` and `cancellation::CancellationToken` for cooperative stop signals and cascading child scopes (or `latch::Latch` for a single shared signal), together with `waitgroup::WaitGroup` to wait for participating tasks to finish, or `gate::DrainGate` instead of `WaitGroup` when concurrent work admission must close atomically before draining.
