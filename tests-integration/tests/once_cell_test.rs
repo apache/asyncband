@@ -16,9 +16,14 @@
 // under the License.
 
 use std::future::pending;
+use std::mem;
 use std::pin::pin;
+#[cfg(miri)]
+use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+#[cfg(miri)]
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -97,6 +102,24 @@ async fn cancelled_initialization_can_be_retried() {
     drop(first);
 
     assert_eq!(*cell.get_or_init(async || 2).await, 2);
+}
+
+#[test]
+fn take_recovers_from_a_forgotten_initializer() {
+    let mut cell = OnceCell::new();
+    let mut first = Box::pin(cell.get_or_init(async || pending::<u8>().await));
+
+    assert!(poll_once(first.as_mut()).is_pending());
+    // Keep the intentionally leaked allocation reachable for Miri's leak checker.
+    #[cfg(miri)]
+    {
+        static LEAKED: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+        LEAKED.store(ptr::from_ref(&*first).cast_mut().cast(), Ordering::Relaxed);
+    }
+    mem::forget(first);
+
+    assert_eq!(cell.take(), None);
+    assert_eq!(expect_ready(poll_once(pin!(cell.set(2)))), Ok(()));
 }
 
 #[test]
