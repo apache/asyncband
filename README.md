@@ -31,7 +31,7 @@ under the License.
 [docs-url]: https://docs.rs/asyncband
 [msrv-badge]: https://img.shields.io/badge/MSRV-1.86-green?logo=rust
 [license-badge]: https://img.shields.io/crates/l/asyncband
-[license-url]: LICENSE
+[license-url]: https://github.com/apache/asyncband/blob/main/LICENSE
 [actions-badge]: https://github.com/apache/asyncband/actions/workflows/ci.yml/badge.svg
 [actions-url]: https://github.com/apache/asyncband/actions/workflows/ci.yml
 
@@ -39,7 +39,7 @@ under the License.
 
 Apache Asyncband™ is a focused collection of composable, runtime-agnostic concurrency building blocks for async Rust. It provides synchronization, initialization, task coordination, channels, resource reuse, and workload control without choosing an executor for the application.
 
-Asyncband's async APIs build on standard Rust `Future` and `Waker` contracts without binding to a concrete executor, I/O reactor, or OS timer driver, and compose directly with native `async`/`await` control flow rather than callback or combinator chains. Applications can poll its futures on Tokio, async-std, smol, or a custom executor; see [DESIGN.md](DESIGN.md) for the project's architectural guidelines.
+Asyncband's async APIs build on standard Rust `Future` and `Waker` contracts without binding to a concrete executor, I/O reactor, or OS timer driver, and compose directly with native `async`/`await` control flow rather than callback or combinator chains. Applications can poll its futures on Tokio, async-std, smol, or a custom executor; see [DESIGN.md](https://github.com/apache/asyncband/blob/main/DESIGN.md) for the project's architectural guidelines.
 
 ## Getting started
 
@@ -61,18 +61,9 @@ async fn increment() {
 
 Public paths stay direct—such as `asyncband::mutex`, `asyncband::pool`, and `asyncband::once::OnceCell`—while Cargo features keep unused implementations out of the build.
 
-## Examples
-
-The [`examples`](examples) folder includes runnable asynchronous recipes.
-
-- [Stop a worker between batches](examples/src/graceful_shutdown.rs) or [cancel a blocked request on disconnect](examples/src/cancel_request.rs).
-- [Stop straggler shard scans early or cascade a service shutdown](examples/src/query_fanout.rs).
-- [Drain sessions before closing a journal](examples/src/drain_sessions.rs) or [stop local and forwarded writes in stages](examples/src/drain_node.rs).
-- [Keep a lease alive through listener shutdown](examples/src/server_lifecycle.rs) or [stop sibling tasks after a failure](examples/src/component_failure.rs).
-
 ## Benchmarks
 
-Use `cargo x bench` to run fixed workloads measured in milliseconds. See the [benchmark guide](benchmarks/README.md) for filtering, repeated comparisons, workload sizes, and timing boundaries.
+Use `cargo x bench` to run fixed workloads measured in milliseconds. See the [benchmark guide](https://github.com/apache/asyncband/blob/main/benchmarks/README.md) for filtering, repeated comparisons, workload sizes, and timing boundaries.
 
 ## API map
 
@@ -153,11 +144,11 @@ The policy is that the minimum Rust version required to use this crate can be in
 
 Questions, bug reports, and feature requests are welcome through [GitHub issues](https://github.com/apache/asyncband/issues) and [GitHub discussions](https://github.com/apache/asyncband/discussions). Visit the [Apache Asyncband website](https://asyncband.apache.org/) for engineering blog posts and verified downloads, and the [community guide](https://asyncband.apache.org/community/) for public mailing lists, governance, voting rules, and other ways to participate.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) to build, test, and contribute to Asyncband. All project participation is governed by the [Apache Software Foundation Code of Conduct](https://www.apache.org/foundation/policies/conduct.html).
+See [CONTRIBUTING.md](https://github.com/apache/asyncband/blob/main/CONTRIBUTING.md) to build, test, and contribute to Asyncband. All project participation is governed by the [Apache Software Foundation Code of Conduct](https://www.apache.org/foundation/policies/conduct.html).
 
 ## Security
 
-Report suspected vulnerabilities privately to [security@apache.org](mailto:security@apache.org), with "Asyncband" in the subject. Follow the [ASF vulnerability reporting process](https://security.apache.org/report/) and see [SECURITY-THREAT-MODEL.md](SECURITY-THREAT-MODEL.md) for scope details.
+Report suspected vulnerabilities privately to [security@apache.org](mailto:security@apache.org), with "Asyncband" in the subject. Follow the [ASF vulnerability reporting process](https://security.apache.org/report/) and see [SECURITY-THREAT-MODEL.md](https://github.com/apache/asyncband/blob/main/SECURITY-THREAT-MODEL.md) for scope details.
 
 ## Branding
 
@@ -169,6 +160,6 @@ For more details, see the [Apache Product Name Usage Guide](https://www.apache.o
 
 ## License and Trademarks
 
-This project is licensed under [Apache License, Version 2.0](LICENSE); the license file also records incorporated third-party works and their terms.
+This project is licensed under [Apache License, Version 2.0](https://github.com/apache/asyncband/blob/main/LICENSE); the license file also records incorporated third-party works and their terms.
 
 Apache Asyncband, Asyncband, Apache, the Apache logo, and the Apache Asyncband project logo are either registered trademarks or trademarks of The Apache Software Foundation in the United States and/or other countries. All other marks mentioned may be trademarks or registered trademarks of their respective owners.
