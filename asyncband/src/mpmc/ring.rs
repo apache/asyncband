@@ -327,6 +327,9 @@ impl<T> Shared<T> {
     ///
     /// The caller must return one outstanding reservation for this queue.
     pub unsafe fn release_reserved(&self) {
+        if !self.has_receivers() {
+            return;
+        }
         let wake = self.release(&mut self.consumer.lock());
         if let Some(waker) = wake {
             waker.wake();

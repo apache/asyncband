@@ -366,7 +366,7 @@ impl<T> BoundedSender<T> {
             fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<()> {
                 let unretained;
                 let retired_waiter;
-                let mut wakers = WakerBatch::new();
+                let mut wakers;
                 {
                     let mut inner = self.wait.shared.inner.lock();
                     if inner.log.has_receivers() && !inner.has_capacity(self.wait.shared.capacity) {
@@ -391,6 +391,7 @@ impl<T> BoundedSender<T> {
                         .waiter
                         .take()
                         .map(|id| inner.send_waiters.waiters.remove(id));
+                    wakers = WakerBatch::new();
                     inner.waiters.drain_into(&mut wakers);
                 }
                 wakers.wake_all();

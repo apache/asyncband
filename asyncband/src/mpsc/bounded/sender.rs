@@ -334,7 +334,6 @@ impl<T> SendValue<'_, T> {
         // ownership moves into the ring, so moving the completed future remains sound for `Box<T>`
         // (including on pre-1.96 toolchains) and `&mut T`.
         if unsafe { shared.publish_from_ptr(self.value.as_ptr()) } {
-            self.shared = None;
             Poll::Ready(Ok(()))
         } else {
             unsafe { self.finish_disconnected() }

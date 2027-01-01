@@ -104,7 +104,6 @@ where
             let hash = hasher.hash_one(&key);
             if let Some(stored) = entries.find_mut(hash, |stored| stored.key.eq(&key)) {
                 let stored = Arc::get_mut(stored).expect("building entry must be unique");
-                stored.hash = hash;
                 stored.key = key;
                 stored.cell = OnceCell::from_value(value);
             } else {
