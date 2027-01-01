@@ -35,6 +35,7 @@ All significant changes to this project will be documented in this file.
 ### Improvements
 
 * Relax `Sync` bounds so `completion::Completer<T>` can be shared across threads for any `T`, and `RwLockWriteGuard` and `RwLockUpgradableReadGuard` can be shared when `T: Sync` without requiring `T: Send`.
+* Relax trait bounds on `once::OnceMap` and `singleflight::Group` constructors, `Default`, `FromIterator` (`OnceMap`), `OnceMap::discard`, and `Group::forget` so callers can construct or detach entries without requiring `V: Clone` (or key/hasher bounds on constructors).
 
 ### Performance improvements
 

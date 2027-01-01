@@ -33,6 +33,18 @@ use tests_integration::assert_completes_without_deadlock;
 use tests_integration::poll_once;
 use tokio::sync::oneshot;
 
+#[test]
+fn constructors_and_forget_support_non_clone_values() {
+    struct Key;
+    struct Value;
+
+    let _ = Group::<Key, Value>::new();
+    let _ = Group::<Key, Value, _>::with_hasher(());
+    let _ = Group::<Key, Value, ()>::default();
+
+    Group::<&str, Value>::new().forget("key");
+}
+
 #[tokio::test]
 async fn supports_non_clone_key() {
     #[derive(Hash, PartialEq, Eq)]

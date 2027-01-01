@@ -63,7 +63,6 @@ impl<K, V, S> fmt::Debug for OnceMap<K, V, S> {
 impl<K, V, S> FromIterator<(K, V)> for OnceMap<K, V, S>
 where
     K: Eq + Hash,
-    V: Clone,
     S: BuildHasher + Default,
 {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
@@ -73,25 +72,44 @@ where
     }
 }
 
-impl<K, V, S> Default for OnceMap<K, V, S>
-where
-    K: Eq + Hash,
-    V: Clone,
-    S: BuildHasher + Default,
-{
+impl<K, V, S: Default> Default for OnceMap<K, V, S> {
     fn default() -> Self {
         Self::with_hasher(S::default())
     }
 }
 
-impl<K, V> OnceMap<K, V, RandomState>
-where
-    K: Eq + Hash,
-    V: Clone,
-{
+impl<K, V> OnceMap<K, V, RandomState> {
     /// Creates a new [`OnceMap`] with the default hasher.
     pub fn new() -> Self {
         Self::with_hasher(RandomState::new())
+    }
+}
+
+impl<K, V, S> OnceMap<K, V, S> {
+    /// Creates a new [`OnceMap`] with the given hasher.
+    pub const fn with_hasher(hasher: S) -> Self {
+        Self {
+            table: EntryTable::with_hasher(hasher),
+        }
+    }
+}
+
+impl<K, V, S> OnceMap<K, V, S>
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+{
+    /// Evicts `key` from the map without returning or cloning any stored value.
+    ///
+    /// Detaching an in-flight entry leaves callers that already joined that attempt unaffected,
+    /// while preventing its result from being stored in the map and allowing later calls to start
+    /// fresh work. Use [`remove`](Self::remove) to retrieve a completed value when evicting it.
+    pub fn discard<Q>(&self, key: &Q)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        drop(self.table.remove(key));
     }
 }
 
@@ -101,13 +119,6 @@ where
     V: Clone,
     S: BuildHasher,
 {
-    /// Creates a new [`OnceMap`] with the given hasher.
-    pub const fn with_hasher(hasher: S) -> Self {
-        Self {
-            table: EntryTable::with_hasher(hasher),
-        }
-    }
-
     /// Returns a clone of the stored or newly computed value for `key`.
     ///
     /// A stored value is returned without invoking `func`. Otherwise, callers for an equivalent
@@ -204,19 +215,6 @@ where
     {
         let entry = self.table.find_ready(key)?;
         entry.cell.get().cloned()
-    }
-
-    /// Evicts `key` from the map without returning or cloning any stored value.
-    ///
-    /// Detaching an in-flight entry leaves callers that already joined that attempt unaffected,
-    /// while preventing its result from being stored in the map and allowing later calls to start
-    /// fresh work. Use [`remove`](Self::remove) to retrieve a completed value when evicting it.
-    pub fn discard<Q>(&self, key: &Q)
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        drop(self.table.remove(key));
     }
 
     /// Evicts `key` and returns the stored value if the computation completed before eviction.

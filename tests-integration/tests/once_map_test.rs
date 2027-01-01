@@ -38,6 +38,22 @@ use tests_integration::poll_with;
 use tests_integration::waker_on_drop;
 use tokio::sync::oneshot;
 
+#[test]
+fn constructors_and_discard_support_non_clone_values() {
+    struct Key;
+    struct Value;
+
+    let _ = OnceMap::<Key, Value>::new();
+    let _ = OnceMap::<Key, Value, _>::with_hasher(());
+    let _ = OnceMap::<Key, Value, ()>::default();
+
+    let (sender, receiver) = oneshot::channel::<()>();
+    let map = OnceMap::<_, _>::from_iter([("key", receiver)]);
+    assert!(!sender.is_closed());
+    map.discard("key");
+    assert!(sender.is_closed());
+}
+
 #[tokio::test]
 async fn concurrent_compute_runs_once() {
     let map = OnceMap::new();
