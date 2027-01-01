@@ -157,10 +157,11 @@ impl<T> OnceCell<T> {
     }
 
     pub fn take(&mut self) -> Option<T> {
-        if !self.state.is_completed_mut() {
+        let initialized = self.state.is_completed_mut();
+        self.state.reset_mut();
+        if !initialized {
             return None;
         }
-        self.state.reset_mut();
         // SAFETY: The slot held a value and resetting the state prevents a second drop.
         Some(unsafe { self.value.get_mut().assume_init_read() })
     }

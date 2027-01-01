@@ -16,6 +16,7 @@
 // under the License.
 
 use std::future::pending;
+use std::mem;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -272,6 +273,55 @@ fn taking_the_value_allows_reinitialization() {
             expect_ready(poll_once(pin!(cell.get_or_init(async || value + 1)))),
             &(value + 1)
         );
+    }
+}
+
+#[cfg_attr(miri, ignore = "intentionally leaks boxed futures via mem::forget")]
+#[test]
+fn taking_an_empty_cell_clears_forgotten_initializers_and_observers() {
+    let mut cell = OnceCell::new();
+    let mut leader = Box::pin(cell.get_or_init(async || pending::<u8>().await));
+    let mut queued = Box::pin(cell.set(1));
+    let (waker, wakes) = WakeCounter::new();
+    assert!(poll_once(leader.as_mut()).is_pending());
+    assert!(poll_with(queued.as_mut(), &waker).is_pending());
+    mem::forget(leader);
+    mem::forget(queued);
+    drop(waker);
+
+    assert_eq!(cell.take(), None);
+    assert_eq!(WakeCounter::live_wakers(&wakes), 0);
+    assert_eq!(expect_ready(poll_once(pin!(cell.set(2)))), Ok(()));
+    assert_eq!(wakes.count(), 0);
+
+    let mut cell = OnceCell::new();
+    let mut leader = Box::pin(cell.get_or_init(async || pending::<u8>().await));
+    let mut granted = Box::pin(cell.set(1));
+    assert!(poll_once(leader.as_mut()).is_pending());
+    assert!(poll_once(granted.as_mut()).is_pending());
+    drop(leader);
+    mem::forget(granted);
+
+    assert_eq!(cell.take(), None);
+    assert_eq!(expect_ready(poll_once(pin!(cell.set(2)))), Ok(()));
+
+    let mut cell = OnceCell::new();
+    let mut observers = Vec::new();
+    for _ in 0..4 {
+        let (waker, wakes) = WakeCounter::new();
+        let mut observer = Box::pin(cell.wait());
+        assert!(poll_with(observer.as_mut(), &waker).is_pending());
+        mem::forget(observer);
+        observers.push(wakes);
+    }
+
+    assert_eq!(cell.take(), None);
+    for wakes in &observers {
+        assert_eq!(WakeCounter::live_wakers(wakes), 0);
+    }
+    assert_eq!(expect_ready(poll_once(pin!(cell.set(2)))), Ok(()));
+    for wakes in observers {
+        assert_eq!(wakes.count(), 0);
     }
 }
 
